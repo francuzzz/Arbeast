@@ -1,0 +1,79 @@
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from .auth import require_token
+from .config import get_settings
+from .exchanges import close_all
+from .journal import configure as configure_journal
+from .executor import stop_all
+from .alerts import stop_all as stop_alerts
+from .hunter import reconcile_rounds, stop_all as stop_hunters
+from .protection import stop_all as stop_guards
+from .routers import (
+    account,
+    executor,
+    market,
+    pnl,
+    position,
+    protection,
+    scanner,
+    hunter,
+    spread,
+)
+
+
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        # Круги, оставшиеся открытыми после прошлой остановки, иначе висели бы
+        # в истории вечно. Сверка не критична — биржа может быть недоступна.
+        closed = await reconcile_rounds()
+        if closed:
+            logger.info("история охоты: досчитано кругов после перезапуска — %s", closed)
+    except Exception as exc:
+        logger.warning("сверка истории охоты не выполнена: %s", exc)
+    yield
+    await stop_hunters()
+    await stop_alerts()
+    await stop_guards()
+    await stop_all()
+    await close_all()
+
+
+app = FastAPI(title="Arbeast", version="0.1.0", lifespan=lifespan)
+configure_journal(get_settings().journal_path)
+app.state.web_token = get_settings().web_token
+app.middleware("http")(require_token)
+app.add_middleware(
+    CORSMiddleware,
+    # Через туннель страница открывается с чужого домена, а защищает нас токен,
+    # а не origin: браузерная политика тут ничего не добавляет.
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.include_router(market.router)
+app.include_router(account.router)
+app.include_router(spread.router)
+app.include_router(executor.router)
+app.include_router(position.router)
+app.include_router(protection.router)
+app.include_router(scanner.router)
+app.include_router(pnl.router)
+app.include_router(hunter.router)
+
+
+@app.get("/api/health")
+async def health() -> dict:
+    s = get_settings()
+    return {
+        "status": "ok",
+        "binance": {"testnet": s.binance_testnet, "keys": bool(s.binance_api_key)},
+        "aster": {"testnet": s.aster_testnet, "keys": bool(s.aster_signer)},
+    }

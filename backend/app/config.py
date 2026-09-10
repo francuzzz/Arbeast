@@ -1,0 +1,48 @@
+import os
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Все секреты берутся из .env, боевые ключи сюда не кладём."""
+
+    model_config = SettingsConfigDict(
+        env_file=os.getenv("ENV_FILE", ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Binance USDS-M futures
+    binance_testnet: bool = True
+    binance_api_key: str = ""
+    binance_api_secret: str = ""
+    # переопределение хоста, если Binance снова переедет
+    binance_base_url: str = ""
+
+    # Aster futures. На testnet работает только V3 (EIP-712),
+    # поэтому нужен адрес основного кошелька, адрес API-кошелька и его приватный ключ.
+    aster_testnet: bool = True
+    aster_user: str = ""
+    aster_signer: str = ""
+    aster_private_key: str = ""
+    # V1 (HMAC, только mainnet) — оставлено для будущего боевого режима
+    aster_api_key: str = ""
+    aster_api_secret: str = ""
+
+    # Общий секрет для доступа к API снаружи. Пусто — проверка выключена.
+    web_token: str = ""
+
+    # Предохранитель: исполнитель откажется работать на боевой бирже, пока не снят
+    allow_mainnet: bool = False
+
+    # Журнал охоты: история кругов охотника, переживающая перезапуск
+    journal_path: str = "data/hunts.jsonl"
+
+    http_timeout: float = 15.0
+    recv_window: int = 5000
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

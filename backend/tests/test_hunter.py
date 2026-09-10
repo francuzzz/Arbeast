@@ -1,0 +1,427 @@
+"""Охотник: отбор кандидатов и ограничители автономного входа."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from decimal import Decimal
+
+from fake_exchange import FakeExchange
+
+from app.exchanges.base import Income
+
+from app.exchanges import register_adapter, reset_adapters
+from app.hunter import Hunter, HunterConfig, HunterLoop, HunterStatus
+
+D = Decimal
+
+
+def setup_function() -> None:
+    reset_adapters()
+
+
+def make_pair(spread: str = "1.0"):
+    """Пара с широким спредом: нетто выходит около 0.84% при комиссии 0.16%."""
+    a = FakeExchange("binance", price=D("100.0"))
+    b = FakeExchange("aster", price=D("100.0") + D(spread))
+    register_adapter("binance", a)
+    register_adapter("aster", b)
+    return a, b
+
+
+def config(**kw) -> HunterConfig:
+    base = dict(
+        min_round_pct=D("0.5"),
+        notional=D("100"),
+        symbols=["BTCUSDT"],
+        max_positions=3,
+        poll_interval_sec=0.02,
+        take_profit_usdt=D("1"),      # план выхода обязателен
+        stop_loss_usdt=D("1"),
+    )
+    base.update(kw)
+    return HunterConfig(**base)
+
+
+async def hunt(cfg: HunterConfig, seconds: float = 0.35) -> Hunter:
+    hunter = Hunter(id="hunttest", config=cfg)
+    loop = HunterLoop(hunter)
+    task = asyncio.create_task(loop.run())
+    await asyncio.sleep(seconds)
+    loop.stop()
+    await task
+    return hunter
+
+
+async def test_enters_when_spread_is_above_threshold():
+    a, b = make_pair(spread="1.0")
+    hunter = await hunt(config())
+
+    assert hunter.shots, f"широкий спред обязан дать вход: {hunter.log}"
+    shot = hunter.shots[0]
+    assert shot.symbol == "BTCUSDT"
+    assert shot.net_pct >= D("0.5")
+    assert shot.job_id and shot.guard_id, "к позиции должна быть привязана защита"
+
+
+async def test_stays_out_when_spread_is_below_threshold():
+    make_pair(spread="0.05")   # нетто заведомо ниже порога
+    hunter = await hunt(config())
+    assert hunter.shots == []
+
+
+async def test_never_enters_the_same_pair_twice():
+    """Главная защита от гонки.
+
+    Вход асинхронный, позиция появляется на бирже через секунды. Без отметки
+    «пара занята» каждый следующий тик сканера заходил бы в неё снова.
+    """
+    make_pair(spread="1.0")
+    hunter = await hunt(config(), seconds=0.5)   # десятки тиков по 0.02 с
+
+    symbols = [s.symbol for s in hunter.shots]
+    assert symbols == ["BTCUSDT"], f"ожидали один вход, получили {symbols}"
+
+
+async def test_respects_max_positions():
+    """Больше заданного числа пар одновременно охотник не открывает."""
+    a = FakeExchange("binance", price=D("100.0"))
+    b = FakeExchange("aster", price=D("101.0"))
+    # два инструмента с одинаково широким спредом
+    for ex in (a, b):
+        original = ex.load_markets
+
+        async def two_markets(force: bool = False, _ex=ex, _orig=original):
+            markets = await _orig(force)
+            second = markets["BTCUSDT"]
+            return {**markets, "ETHUSDT": second.__class__(**{**second.__dict__, "symbol": "ETHUSDT"})}
+
+        ex.load_markets = two_markets  # type: ignore[assignment]
+    register_adapter("binance", a)
+    register_adapter("aster", b)
+
+    hunter = await hunt(config(symbols=["BTCUSDT", "ETHUSDT"], max_positions=1), seconds=0.4)
+    assert len(hunter.busy) <= 1
+    assert len(hunter.shots) == 1, f"лимит нарушен: {[s.symbol for s in hunter.shots]}"
+
+
+async def test_refuses_to_hunt_without_exit_plan():
+    """Без порогов выхода охотник набирал бы позиции и бросал их."""
+    make_pair()
+    cfg = config()
+    cfg.take_profit_usdt = None
+    cfg.stop_loss_usdt = None
+    cfg.take_profit_pct = None
+    cfg.stop_loss_pct = None
+
+    hunter = await hunt(cfg, seconds=0.15)
+    assert hunter.status is HunterStatus.FAILED
+    assert "плана закрытия" in (hunter.error or "")
+    assert hunter.shots == []
+
+
+async def test_threshold_is_converted_from_round_to_gross_for_executor():
+    """Охотник меряет за круг, исполнитель — в валовом; порог обязан пересчитаться.
+
+    За круг из валового вычтены и комиссии, и обратный переход через спред.
+    Отдавая порог исполнителю, оба вычета надо вернуть — иначе он ждал бы
+    валовый 0.5% там, где охотник нашёл 0.5% за круг, и вход бы не состоялся.
+    """
+    from app.executor import get_job
+    from app.scanner import scan
+
+    make_pair(spread="1.0")
+    hunter = await hunt(config(min_round_pct=D("0.5")))
+
+    assert hunter.shots
+    job = get_job(hunter.shots[0].job_id)
+    assert job is not None
+
+    row = (await scan("binance", "aster", D("100"), symbols=["BTCUSDT"]))[0]
+    assert job.config.trigger_spread_pct == D("0.5") + row.fee_pct + row.exit_cost_pct
+    # Порог для исполнителя обязан быть строго выше, чем при старом расчёте
+    # по нетто: там стоимость выхода не учитывалась вовсе.
+    assert job.config.trigger_spread_pct > D("0.5") + row.fee_pct
+
+
+# --- размер позиции и плечо ---
+
+
+def test_margin_sizing_splits_budget_between_two_legs():
+    """Маржа задаётся на позицию, а ног у неё две — на разных биржах.
+
+    Половина бюджета работает в лонге, половина в шорте, и каждая половина
+    растягивается плечом в номинал своей ноги.
+    """
+    cfg = config(margin_per_position=D("300"), leverage=5, max_positions=4)
+
+    assert cfg.leg_notional == D("750")           # 300 / 2 * 5
+    assert cfg.margin_per_leg == D("150")
+    assert cfg.margin_budget_per_exchange == D("600")   # 150 на каждую из 4 позиций
+    assert cfg.liquidation_move_pct == D("20")          # 100 / 5
+
+
+def test_notional_sizing_stays_untouched_without_margin_budget():
+    cfg = config(notional=D("100"), leverage=5)
+    assert cfg.leg_notional == D("100")
+    assert cfg.margin_per_leg == D("20")
+
+
+def test_leverage_above_own_limit_is_rejected():
+    cfg = config(leverage=10, max_leverage=5)
+    try:
+        cfg.validate()
+    except ValueError as exc:
+        assert "10x" in str(exc) and "5x" in str(exc)
+    else:
+        raise AssertionError("плечо выше собственного потолка обязано отклоняться")
+
+
+def test_own_limit_cannot_exceed_hard_ceiling():
+    """Потолок задаётся из интерфейса, поэтому он же и проверяется.
+
+    Иначе ограничение было бы декоративным: достаточно поднять его самому.
+    """
+    cfg = config(leverage=1, max_leverage=100)
+    try:
+        cfg.validate()
+    except ValueError as exc:
+        assert "потолк" in str(exc)
+    else:
+        raise AssertionError("потолок плеча обязан быть неподнимаемым")
+
+
+async def test_refuses_to_hunt_when_margin_is_short_for_even_one_leg():
+    a, _ = make_pair(spread="1.0")
+    a.balance = _fixed_balance(D("5"))            # на ногу нужно 50
+
+    hunter = await hunt(config(margin_per_position=D("100"), leverage=1), seconds=0.2)
+
+    assert hunter.status is HunterStatus.FAILED
+    assert hunter.shots == [], "без маржи вход невозможен, ордеров быть не должно"
+    assert "заходить нечем" in (hunter.error or "")
+
+
+async def test_warns_but_hunts_when_margin_covers_only_part_of_the_plan():
+    a, _ = make_pair(spread="1.0")
+    a.balance = _fixed_balance(D("120"))          # хватит на 2 ноги из 3
+
+    hunter = await hunt(config(margin_per_position=D("100"), leverage=1, max_positions=3))
+
+    assert hunter.shots, "нехватка на весь план не повод не заходить вовсе"
+    assert any("хватит на 2 позиций" in line for line in hunter.log)
+
+
+async def test_scan_uses_size_derived_from_margin():
+    make_pair(spread="1.0")
+    hunter = await hunt(config(margin_per_position=D("40"), leverage=10))
+
+    assert hunter.shots
+    # 40 / 2 * 10 = 200 USDT номинала при цене 100 — две единицы
+    assert hunter.shots[0].qty == D("2")
+
+
+def _fixed_balance(free: Decimal):
+    async def balance() -> dict[str, Decimal]:
+        return {"USDT": free}
+
+    return balance
+
+
+# --- журнал охоты ---
+
+
+async def test_entry_is_written_to_the_journal(tmp_path):
+    """Вход попадает в журнал сразу, а не после закрытия круга.
+
+    Иначе перезапуск посреди позиции стёр бы сам факт входа — а именно так
+    первая живая охота и потеряла свою историю.
+    """
+    from app import journal
+
+    journal.configure(tmp_path / "hunts.jsonl")
+    make_pair(spread="1.0")
+
+    hunter = await hunt(config(margin_per_position=D("100"), leverage=3))
+
+    assert hunter.shots
+    rounds = journal.load_rounds()
+    assert len(rounds) == 1
+    r = rounds[0]
+    assert r.symbol == "BTCUSDT"
+    assert r.id == hunter.shots[0].job_id
+    assert r.leverage == 3 and r.leg_notional == D("150")
+    assert not r.is_closed, "круг закрывается только когда позиции не станет"
+
+
+def test_pair_is_freed_when_the_close_job_ends_not_when_the_guard_fires():
+    """Сработавший сторож — ещё не свободная пара, но и не занятая навсегда.
+
+    Статус TRIGGERED у сторожа конечный: он таким и остаётся после закрытия.
+    Пока занятость снималась по нему, пара оставалась занятой до перезапуска
+    процесса, и охотник переставал заходить в неё вообще.
+    """
+    import time as time_mod
+
+    from app import executor as executor_mod
+    from app import protection as protection_mod
+    from app.executor import JobStatus, SpreadJob, SpreadJobConfig
+    from app.protection import Guard, GuardConfig, GuardStatus
+    from app.hunter import HunterShot
+
+    def job(job_id: str, status: JobStatus) -> SpreadJob:
+        j = SpreadJob(
+            id=job_id,
+            config=SpreadJobConfig(symbol="BTCUSDT", total_qty=D("1"), part_qty=D("1")),
+        )
+        j.status = status
+        return j
+
+    entry, close = job("entry", JobStatus.DONE), job("close", JobStatus.FILLING)
+    guard = Guard(id="g", config=GuardConfig(symbol="BTCUSDT"))
+    guard.status, guard.job_id = GuardStatus.TRIGGERED, "close"
+
+    executor_mod._jobs.update({"entry": entry, "close": close})
+    protection_mod._guards["g"] = guard
+    try:
+        loop = HunterLoop(Hunter(id="h", config=config()))
+        shot = HunterShot(
+            ts=time_mod.time() - 1000,     # таймаут входа давно позади
+            symbol="BTCUSDT",
+            net_pct=D("1"),
+            gross_pct=D("1"),
+            qty=D("1"),
+            long_exchange="binance",
+            short_exchange="aster",
+            job_id="entry",
+            guard_id="g",
+        )
+
+        assert loop._still_busy(shot) is True, "закрытие ещё идёт — пара занята"
+        close.status = JobStatus.DONE
+        assert loop._still_busy(shot) is False, "закрытие кончилось — пара свободна"
+    finally:
+        executor_mod._jobs.pop("entry", None)
+        executor_mod._jobs.pop("close", None)
+        protection_mod._guards.pop("g", None)
+
+
+async def test_reconcile_closes_rounds_left_open_by_a_restart(tmp_path):
+    """Круг, переживший перезапуск с уже закрытой позицией, досчитывается.
+
+    Иначе он остался бы в истории как «в позиции» навсегда: закрыть его было
+    некому — охотник, который это делает, умер вместе с процессом.
+    """
+    from app import journal
+    from app.hunter import reconcile_rounds
+
+    journal.configure(tmp_path / "hunts.jsonl")
+    make_pair(spread="1.0")     # позиций у площадок нет — значит круг закрыт
+
+    journal.record_entry(
+        round_id="stale",
+        hunter_id="s1",
+        symbol="BTCUSDT",
+        long_exchange="binance",
+        short_exchange="aster",
+        qty=D("1"),
+        leg_notional=D("100"),
+        leverage=3,
+        entry_net_pct=D("0.5"),
+        entry_gross_pct=D("0.66"),
+    )
+
+    assert await reconcile_rounds() == 1
+
+    r = journal.load_rounds()[0]
+    assert r.is_closed
+    assert r.exit_reason and "сверка" in r.exit_reason
+
+
+async def test_reconcile_leaves_a_live_position_alone():
+    """Позиция на месте — круг ещё идёт, дописывать нечего."""
+    from app import journal
+    from app.hunter import reconcile_rounds
+
+    a = FakeExchange("binance", price=D("100"), open_position_qty=D("1"))
+    b = FakeExchange("aster", price=D("101"), open_position_qty=D("-1"))
+    register_adapter("binance", a)
+    register_adapter("aster", b)
+
+    journal.record_entry(
+        round_id="live",
+        hunter_id="s1",
+        symbol="BTCUSDT",
+        long_exchange="binance",
+        short_exchange="aster",
+        qty=D("1"),
+        leg_notional=D("100"),
+        leverage=3,
+        entry_net_pct=D("0.5"),
+        entry_gross_pct=D("0.66"),
+    )
+
+    assert await reconcile_rounds() == 0
+    assert not journal.load_rounds()[0].is_closed
+
+
+async def test_reconciled_round_is_dated_by_the_exchange_not_by_the_restart():
+    """Длительность круга — сколько стояла позиция, а не сколько лежал бэкенд."""
+    from app import journal
+    from app.hunter import reconcile_rounds
+
+    a, b = make_pair(spread="1.0")
+    entry_ts = time.time() - 3600      # круг был час назад
+    closed_ms = int((entry_ts + 120) * 1000)   # позиция простояла две минуты
+    a.income_rows = [
+        Income(
+            exchange="binance",
+            symbol="BTCUSDT",
+            income_type="REALIZED_PNL",
+            amount=D("1"),
+            asset="USDT",
+            time=closed_ms,
+        )
+    ]
+    journal.record_entry(
+        round_id="stale",
+        hunter_id="s1",
+        symbol="BTCUSDT",
+        long_exchange="binance",
+        short_exchange="aster",
+        qty=D("1"),
+        leg_notional=D("100"),
+        leverage=3,
+        entry_net_pct=D("0.5"),
+        entry_gross_pct=D("0.66"),
+        ts=entry_ts,
+    )
+
+    await reconcile_rounds()
+    r = journal.load_rounds()[0]
+
+    # Позиция закрылась тогда же, когда биржа начислила по ней последнее —
+    # а не сейчас, в момент сверки.
+    assert r.exit_ts == closed_ms / 1000
+    assert abs(r.duration_sec - 120) < 0.01
+
+
+async def test_stays_out_when_the_way_out_costs_more_than_the_edge():
+    """Порог охотника — за круг, а не по нетто.
+
+    Широкий стакан одной из бирж съедает преимущество на выходе: по нетто вход
+    выглядит выгодным, а закрыться дороже, чем зашли. Раньше охотник в такие
+    входы шёл — и получал позицию, сразу стоящую в минусе.
+    """
+    from app.scanner import scan
+
+    a = FakeExchange("binance", price=D("100.0"), tick=D("1.0"))
+    b = FakeExchange("aster", price=D("101.0"), tick=D("0.02"))
+    register_adapter("binance", a)
+    register_adapter("aster", b)
+
+    row = (await scan("binance", "aster", D("100"), symbols=["BTCUSDT"]))[0]
+    assert row.net_pct > D("0.3"), "по старой метрике порог был бы взят"
+
+    hunter = await hunt(config(min_round_pct=D("0.3")))
+    assert hunter.shots == [], f"вход, который дороже закрыть, чем открыть: {hunter.log}"

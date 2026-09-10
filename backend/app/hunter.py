@@ -1,0 +1,602 @@
+"""Охотник: ищет спред по всем парам и заходит сам.
+
+Сканер уже находит расхождения, исполнитель уже умеет заходить парой, сторож
+уже умеет закрывать по порогу. Охотник связывает их: увидел спред выше порога —
+запустил вход и сразу повесил на позицию TP/SL.
+
+Автономная торговля требует ограничителей, и здесь их два рода.
+
+**Политика** — сколько позиций держать одновременно: это решает трейдер.
+
+**Корректность** — то, без чего бот сломается независимо от настроек:
+
+* Вход запускается асинхронно, а позиция появляется на бирже через секунды.
+  Пока её не видно, следующий тик сканера зашёл бы в ту же пару ещё раз, и так
+  каждые несколько секунд. Поэтому пара помечается занятой сразу при запуске
+  входа, а не когда позиция доедет до биржи.
+* Между сканом и постановкой ордеров спред может исчезнуть. Поэтому порог
+  передаётся исполнителю: он проверяет его ещё раз в момент входа и не заходит
+  вслепую по устаревшему замеру.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from dataclasses import dataclass, field
+from decimal import Decimal
+from enum import Enum
+
+from . import journal
+from .exchanges import ExchangeError, get_adapter
+from .executor import OrderStyle, SpreadJobConfig, get_job, start_job
+from .pnl import pnl_report
+from .positions import spread_position
+from .protection import (
+    GuardConfig,
+    GuardStatus,
+    get_guard,
+    start_guard,
+    stop_guard,
+    validate_thresholds,
+)
+from .scanner import ScanRow, scan
+
+logger = logging.getLogger(__name__)
+
+ZERO = Decimal(0)
+MAX_CONSECUTIVE_FAILURES = 10
+MAX_EVENTS = 200
+
+# Потолок плеча, который нельзя поднять из интерфейса.
+#
+# Позиция дельта-нейтральна, но ноги стоят на разных биржах, и убыток одной не
+# покрывается прибылью другой, пока позиция открыта: деньги лежат на чужом
+# счёте. Движение цены примерно на 100/L процентов ликвидирует убыточную ногу —
+# и прибыль второй остаётся невостребованной. Поэтому плечо здесь ограничивает
+# не доходность, а то, переживёт ли позиция всплеск.
+HARD_MAX_LEVERAGE = 20
+
+# Сколько ждём, что вход состоится, прежде чем освободить пару. Спред живёт
+# недолго: если за это время не залилось, ловить в нём уже нечего.
+ENTRY_TIMEOUT_SEC = 60.0
+
+
+class HunterStatus(str, Enum):
+    HUNTING = "HUNTING"
+    STOPPED = "STOPPED"
+    FAILED = "FAILED"
+
+
+@dataclass
+class HunterConfig:
+    # Порог входа по спреду за круг: за вычетом комиссий И обратного перехода
+    # через спред на выходе. Порог по одному только нетто был приглашением
+    # зайти туда, откуда выход дороже входа.
+    min_round_pct: Decimal = Decimal("0.24")
+    # Размер задаётся одним из двух способов. Номинал — сколько встанет в рынок;
+    # маржа — сколько своих денег под это заморозится. Второй способ понятнее,
+    # потому что бюджет у трейдера в марже, а не в номинале, и при плече номинал
+    # получается кратно больше.
+    notional: Decimal = Decimal("100")
+    margin_per_position: Decimal | None = None
+    exchange_a: str = "binance"
+    exchange_b: str = "aster"
+    symbols: list[str] | None = None
+    # Политика: сколько пар держать открытыми одновременно
+    max_positions: int = 3
+    order_style: OrderStyle = "IOC"
+    max_slippage_pct: Decimal = Decimal("0.05")
+    # Плечо задаётся всегда: без явной установки биржа возьмёт то, что осталось
+    # в настройках символа (у Binance по умолчанию 20x), и размер позиции
+    # перестал бы соответствовать заявленной марже.
+    leverage: int = 3
+    max_leverage: int = 10
+    parts: int = 1
+    interval_sec: float = 0.0
+    poll_interval_sec: float = 2.0
+    # Пороги для сторожа, который вешается на каждую позицию
+    take_profit_pct: Decimal | None = None
+    take_profit_usdt: Decimal | None = None
+    stop_loss_pct: Decimal | None = None
+    stop_loss_usdt: Decimal | None = None
+    guard_order_style: OrderStyle = "MARKET"
+
+    @property
+    def has_exit_plan(self) -> bool:
+        return any(
+            v is not None
+            for v in (
+                self.take_profit_pct,
+                self.take_profit_usdt,
+                self.stop_loss_pct,
+                self.stop_loss_usdt,
+            )
+        )
+
+    @property
+    def leg_notional(self) -> Decimal:
+        """Номинал одной ноги.
+
+        Маржа задаётся на позицию целиком, потому что «поза» здесь парная:
+        половина бюджета уходит в лонг на одной бирже, половина в шорт на
+        другой. Отсюда деление пополам.
+        """
+        if self.margin_per_position is None:
+            return self.notional
+        return self.margin_per_position * self.leverage / 2
+
+    @property
+    def margin_per_leg(self) -> Decimal:
+        """Сколько своих денег занимает одна нога на своей бирже."""
+        return self.leg_notional / self.leverage
+
+    @property
+    def margin_budget_per_exchange(self) -> Decimal:
+        """Верхняя граница занятой маржи на каждой из бирж.
+
+        Маржа не переливается между площадками, поэтому лимит считается для
+        каждой отдельно, а не на сумму.
+        """
+        return self.margin_per_leg * self.max_positions
+
+    @property
+    def liquidation_move_pct(self) -> Decimal:
+        """Движение цены, примерно ликвидирующее убыточную ногу.
+
+        Оценка сверху: поддерживающая маржа биржи сработает чуть раньше.
+        """
+        return Decimal(100) / self.leverage
+
+    def validate(self) -> None:
+        """Проверяет настройки до первого ордера. Бросает ValueError."""
+        if not self.has_exit_plan:
+            raise ValueError(
+                "не задан ни один порог выхода — охотник набирал бы позиции "
+                "без плана закрытия"
+            )
+        validate_thresholds(
+            self.take_profit_pct,
+            self.take_profit_usdt,
+            self.stop_loss_pct,
+            self.stop_loss_usdt,
+        )
+        if self.leverage < 1:
+            raise ValueError("плечо не может быть меньше 1")
+        if self.leverage > self.max_leverage:
+            raise ValueError(
+                f"плечо {self.leverage}x выше собственного ограничения {self.max_leverage}x"
+            )
+        if self.max_leverage > HARD_MAX_LEVERAGE:
+            raise ValueError(
+                f"ограничение плеча {self.max_leverage}x выше потолка {HARD_MAX_LEVERAGE}x: "
+                "ноги стоят на разных биржах, и убыточную ликвидирует раньше, "
+                "чем пригодится прибыль второй"
+            )
+        if self.margin_per_position is not None and self.margin_per_position <= 0:
+            raise ValueError("маржа на позицию должна быть положительной")
+        if self.leg_notional <= 0:
+            raise ValueError("размер позиции получился нулевым")
+
+
+@dataclass
+class HunterShot:
+    """Один автоматический вход."""
+
+    ts: float
+    symbol: str
+    net_pct: Decimal
+    gross_pct: Decimal
+    qty: Decimal
+    long_exchange: str
+    short_exchange: str
+    job_id: str
+    guard_id: str | None = None
+
+
+@dataclass
+class Hunter:
+    id: str
+    config: HunterConfig
+    status: HunterStatus = HunterStatus.HUNTING
+    error: str | None = None
+    scanned_at: float = 0.0
+    best_now: ScanRow | None = None
+    shots: list[HunterShot] = field(default_factory=list)
+    log: list[str] = field(default_factory=list)
+    started_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    task: asyncio.Task | None = field(default=None, repr=False)
+    # Пары, по которым вход запущен или позиция ещё жива: symbol -> shot
+    busy: dict[str, HunterShot] = field(default_factory=dict)
+
+    def note(self, message: str) -> None:
+        self.log.append(f"{time.strftime('%H:%M:%S')} {message}")
+        del self.log[:-MAX_EVENTS]
+
+
+class HunterLoop:
+    def __init__(self, hunter: Hunter) -> None:
+        self.hunter = hunter
+        self.cfg = hunter.config
+        self._stop = asyncio.Event()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    async def run(self) -> None:
+        hunter, cfg = self.hunter, self.cfg
+        failures = 0
+        try:
+            cfg.validate()
+            hunter.note(
+                f"охота: за круг ≥ {cfg.min_round_pct}%, нога {cfg.leg_notional} USDT "
+                f"при {cfg.leverage}x (маржа {cfg.margin_per_leg} USDT на ногу), "
+                f"не больше {cfg.max_positions} позиций"
+            )
+            await self._check_budget()
+
+            while not self._stop.is_set():
+                await self._release_finished()
+
+                try:
+                    rows = await scan(
+                        cfg.exchange_a, cfg.exchange_b, cfg.leg_notional, cfg.symbols
+                    )
+                except ExchangeError as exc:
+                    failures += 1
+                    hunter.note(f"скан не прошёл ({exc}), попытка {failures}")
+                    if failures >= MAX_CONSECUTIVE_FAILURES:
+                        raise
+                    await self._sleep(cfg.poll_interval_sec)
+                    continue
+                failures = 0
+
+                hunter.scanned_at = time.time()
+                hunter.best_now = rows[0] if rows else None
+
+                for row in rows:
+                    if row.round_net_pct < cfg.min_round_pct:
+                        break  # список отсортирован — дальше только хуже
+                    if not self._can_take(row):
+                        continue
+                    await self._shoot(row)
+
+                await self._sleep(cfg.poll_interval_sec)
+            hunter.status = HunterStatus.STOPPED
+            hunter.note("охота остановлена")
+        except asyncio.CancelledError:
+            hunter.status = HunterStatus.STOPPED
+            raise
+        except Exception as exc:
+            hunter.status = HunterStatus.FAILED
+            hunter.error = str(exc) or type(exc).__name__
+            hunter.note(f"ошибка: {hunter.error}")
+        finally:
+            hunter.finished_at = time.time()
+
+    # --- бюджет ---
+
+    async def _check_budget(self) -> None:
+        """Хватает ли свободной маржи на биржах под заявленный план.
+
+        Нехватку на весь план считаем предупреждением: охотник отработает
+        меньшим числом позиций. А вот если не хватает даже на одну, заходить
+        нечем — это ошибка, и узнать о ней лучше сразу, а не отказом биржи
+        посреди входа, когда одна нога уже стоит.
+        """
+        cfg, hunter = self.cfg, self.hunter
+        need_one, need_all = cfg.margin_per_leg, cfg.margin_budget_per_exchange
+
+        for name in (cfg.exchange_a, cfg.exchange_b):
+            try:
+                free = (await get_adapter(name).balance()).get("USDT", ZERO)
+            except ExchangeError as exc:
+                # Баланс — проверка удобства, а не условие работы: не смогли
+                # спросить, значит идём дальше, биржа откажет сама.
+                hunter.note(f"{name}: баланс не проверить ({exc})")
+                continue
+
+            if free < need_one:
+                raise ValueError(
+                    f"{name}: свободно {free:.2f} USDT, на одну ногу нужно "
+                    f"{need_one:.2f} — заходить нечем"
+                )
+            if free < need_all:
+                fits = int(free / need_one)
+                hunter.note(
+                    f"{name}: свободно {free:.2f} USDT — хватит на {fits} позиций "
+                    f"из {cfg.max_positions}"
+                )
+
+    # --- отбор ---
+
+    def _can_take(self, row: ScanRow) -> bool:
+        hunter, cfg = self.hunter, self.cfg
+        if row.symbol in hunter.busy:
+            return False
+        if len(hunter.busy) >= cfg.max_positions:
+            return False
+        if not row.is_fillable:
+            # Спред красивый, но стакан не вмещает нужный объём — заходить нечем
+            hunter.note(
+                f"{row.symbol}: за круг {row.round_net_pct:.4f}%, но стакан не вмещает объём"
+            )
+            return False
+        return True
+
+    async def _release_finished(self) -> None:
+        """Освобождает пары, по которым позиция уже закрыта.
+
+        Занятость снимается по сторожу: он сам останавливается, когда позиции
+        не стало. Так не нужно опрашивать биржи отдельно.
+        """
+        for symbol, shot in list(self.hunter.busy.items()):
+            if self._still_busy(shot):
+                continue
+            self.hunter.busy.pop(symbol, None)
+            self.hunter.note(f"{symbol}: позиция закрыта, пара снова свободна")
+            await self._close_round(shot)
+
+    async def _close_round(self, shot: HunterShot) -> None:
+        """Записывает в журнал, чем кончился круг и сколько он принёс.
+
+        Итог берётся из начислений бирж, а не из наших процентов: процент
+        показывает качество входа, а сколько получилось денег после комиссий и
+        прохода по стакану, знает только биржа.
+        """
+        cfg, hunter = self.cfg, self.hunter
+        job = get_job(shot.job_id)
+        filled = bool(job and job.filled_qty > 0)
+
+        guard = get_guard(shot.guard_id) if shot.guard_id else None
+        reason = (
+            (guard.reason if guard and guard.reason else None)
+            or ("позиция закрыта" if filled else "вход не состоялся")
+        )
+
+        net = realized = funding = None
+        commissions: dict[str, Decimal] = {}
+        if filled:
+            try:
+                # Секундой раньше входа: комиссия за вход приходит тем же
+                # мгновением, и точное равенство отрезало бы её.
+                report = await pnl_report(
+                    shot.symbol,
+                    cfg.exchange_a,
+                    cfg.exchange_b,
+                    since_ms=int(shot.ts * 1000) - 1000,
+                )
+                net, realized, funding = report.net, report.realized, report.funding
+                commissions = report.commission_by_asset
+            except ExchangeError as exc:
+                hunter.note(f"{shot.symbol}: итог круга не посчитан ({exc})")
+
+        journal.record_exit(
+            round_id=shot.job_id,
+            reason=reason,
+            filled=filled,
+            net_usdt=net,
+            realized_usdt=realized,
+            funding_usdt=funding,
+            commissions=commissions,
+        )
+        if net is not None:
+            hunter.note(f"{shot.symbol}: круг закрыт, итог {net:.4f} USDT — {reason}")
+
+    def _still_busy(self, shot: HunterShot) -> bool:
+        if shot.guard_id:
+            guard = get_guard(shot.guard_id)
+            if guard is not None and guard.status is GuardStatus.WATCHING:
+                return True
+            if guard is not None and guard.status is GuardStatus.TRIGGERED:
+                # Сторож сработал и запустил закрытие. Статус TRIGGERED у него
+                # конечный — он таким и останется навсегда, поэтому занятость
+                # снимаем не по нему, а по задаче закрытия: пока она идёт, пара
+                # занята, а как закончилась — свободна. Раньше проверка шла по
+                # самому статусу, и пара оставалась занятой до перезапуска:
+                # охотник молча переставал заходить в неё вообще.
+                close_job = get_job(guard.job_id) if guard.job_id else None
+                return close_job is not None and close_job.status.value in (
+                    "WAITING",
+                    "FILLING",
+                )
+
+        job = get_job(shot.job_id)
+        if job is not None and job.status.value in ("WAITING", "FILLING"):
+            return True
+
+        # Вход не состоялся и сторожа нет — держать пару занятой незачем,
+        # но и мгновенно перезаходить не стоит: даём спреду устояться.
+        return time.time() - shot.ts < ENTRY_TIMEOUT_SEC
+
+    # --- выстрел ---
+
+    async def _shoot(self, row: ScanRow) -> None:
+        hunter, cfg = self.hunter, self.cfg
+        qty = row.qty
+        parts = max(1, cfg.parts)
+
+        job = start_job(
+            SpreadJobConfig(
+                symbol=row.symbol,
+                total_qty=qty,
+                part_qty=qty / parts,
+                exchange_a=cfg.exchange_a,
+                exchange_b=cfg.exchange_b,
+                # Порог передаём исполнителю: между сканом и ордерами спред мог
+                # исчезнуть, и заходить по устаревшему замеру нельзя. Исполнитель
+                # сравнивает с валовым спредом, а у охотника порог за круг —
+                # поэтому возвращаем обратно и комиссии, и стоимость выхода.
+                trigger_spread_pct=cfg.min_round_pct + row.fee_pct + row.exit_cost_pct,
+                direction=row.direction,  # type: ignore[arg-type]
+                order_style=cfg.order_style,
+                max_slippage_pct=cfg.max_slippage_pct,
+                leverage=cfg.leverage,
+                interval_sec=cfg.interval_sec,
+                # Спред живёт недолго: не дождались — отпускаем пару
+                timeout_sec=ENTRY_TIMEOUT_SEC,
+            )
+        )
+
+        shot = HunterShot(
+            ts=time.time(),
+            symbol=row.symbol,
+            net_pct=row.net_pct,
+            gross_pct=row.gross_pct,
+            qty=qty,
+            long_exchange=row.long_exchange,
+            short_exchange=row.short_exchange,
+            job_id=job.id,
+        )
+        # Помечаем пару занятой сразу, до того как позиция доедет до биржи
+        hunter.busy[row.symbol] = shot
+        hunter.shots.append(shot)
+        del hunter.shots[:-MAX_EVENTS]
+
+        hunter.note(
+            f"{row.symbol}: вход {qty} ({row.long_exchange}→{row.short_exchange}), "
+            f"за круг {row.round_net_pct:.4f}%, задача {job.id[:8]}"
+        )
+        journal.record_entry(
+            round_id=job.id,
+            hunter_id=hunter.id,
+            symbol=row.symbol,
+            long_exchange=row.long_exchange,
+            short_exchange=row.short_exchange,
+            qty=qty,
+            leg_notional=cfg.leg_notional,
+            leverage=cfg.leverage,
+            entry_net_pct=row.net_pct,
+            entry_gross_pct=row.gross_pct,
+            entry_round_pct=row.round_net_pct,
+            ts=shot.ts,
+        )
+
+        guard = start_guard(
+            GuardConfig(
+                symbol=row.symbol,
+                exchange_a=cfg.exchange_a,
+                exchange_b=cfg.exchange_b,
+                take_profit_pct=cfg.take_profit_pct,
+                take_profit_usdt=cfg.take_profit_usdt,
+                stop_loss_pct=cfg.stop_loss_pct,
+                stop_loss_usdt=cfg.stop_loss_usdt,
+                order_style=cfg.guard_order_style,
+            )
+        )
+        shot.guard_id = guard.id
+        hunter.note(f"{row.symbol}: защита {guard.id[:8]} поставлена")
+
+    async def _sleep(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def reconcile_rounds() -> int:
+    """Досчитывает круги, оставшиеся открытыми после остановки процесса.
+
+    Круг закрывает живой охотник, а он живёт только пока жив процесс. Если
+    бэкенд перезапустили с открытой позицией, запись о закрытии сделать некому,
+    и круг навсегда остался бы в истории как «в позиции».
+
+    Поэтому при старте сверяемся с биржей: позиции нет — значит круг давно
+    закончился, считаем итог по начислениям и дописываем. Позиция жива — круг
+    тоже, трогать нечего.
+    """
+    closed = 0
+    for r in journal.load_rounds():
+        if r.is_closed:
+            continue
+        try:
+            pos = await spread_position(
+                r.symbol, r.long_exchange, r.short_exchange, with_funding_history=False
+            )
+        except ExchangeError as exc:
+            logger.warning("сверка круга %s пропущена: %s", r.symbol, exc)
+            continue
+        if pos.is_open:
+            continue
+
+        report = None
+        try:
+            report = await pnl_report(
+                r.symbol,
+                r.long_exchange,
+                r.short_exchange,
+                since_ms=int(r.entry_ts * 1000) - 1000,
+            )
+        except ExchangeError as exc:
+            logger.warning("итог круга %s не посчитан: %s", r.symbol, exc)
+
+        # Момент закрытия берём у биржи — время последнего начисления по этому
+        # инструменту. Время сверки взять было бы проще, но тогда «в позиции»
+        # показывало бы не сколько позиция стояла, а сколько бэкенд лежал.
+        rows = [row for leg in (report.legs if report else []) for row in leg.rows]
+        exit_ts = max((row.time for row in rows), default=0) / 1000 or None
+
+        journal.record_exit(
+            round_id=r.id,
+            reason="закрыт вне охоты (сверка при старте)",
+            filled=bool(report and report.trades),
+            net_usdt=report.net if report else None,
+            realized_usdt=report.realized if report else None,
+            funding_usdt=report.funding if report else None,
+            commissions=report.commission_by_asset if report else None,
+            ts=exit_ts,
+        )
+        closed += 1
+    return closed
+
+
+# --- реестр ---
+
+# Состояние охоты и её рабочий цикл держим врозь: наружу отдаётся первое,
+# останавливается второе.
+_hunters: dict[str, Hunter] = {}
+_loops: dict[str, HunterLoop] = {}
+
+
+def start_hunter(config: HunterConfig) -> Hunter:
+    hunter = Hunter(id=uuid.uuid4().hex, config=config)
+    loop = HunterLoop(hunter)
+    _hunters[hunter.id] = hunter
+    _loops[hunter.id] = loop
+    hunter.task = asyncio.create_task(loop.run())
+    return hunter
+
+
+def get_hunter(hunter_id: str) -> Hunter | None:
+    return _hunters.get(hunter_id)
+
+
+def list_hunters() -> list[Hunter]:
+    return sorted(_hunters.values(), key=lambda h: h.started_at, reverse=True)
+
+
+def stop_hunter(hunter_id: str, stop_guards: bool = False) -> bool:
+    loop = _loops.get(hunter_id)
+    if loop is None:
+        return False
+    loop.stop()
+    if stop_guards:
+        # Снять защиту вместе с охотой просят редко: обычно позиции остаются
+        # под присмотром, даже когда охота закончена.
+        for shot in _hunters[hunter_id].shots:
+            if shot.guard_id:
+                stop_guard(shot.guard_id)
+    return True
+
+
+async def stop_all() -> None:
+    for loop in _loops.values():
+        loop.stop()
+    tasks = [h.task for h in _hunters.values() if h.task and not h.task.done()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)

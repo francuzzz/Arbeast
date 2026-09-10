@@ -1,0 +1,86 @@
+import type { SpreadQuote } from "../lib/api";
+import { n, pct, signColor, countdown, exLabel } from "../lib/format";
+
+export function SpreadTable({ quote }: { quote: SpreadQuote | null }) {
+  if (!quote) {
+    return (
+      <div className="rounded border border-bg-border bg-bg-panel p-4 text-sm text-text-dim">
+        Загрузка спреда…
+      </div>
+    );
+  }
+
+  const legs = [quote.legs.a, quote.legs.b];
+  const best = quote.best;
+
+  return (
+    <div className="rounded border border-bg-border bg-bg-panel overflow-hidden">
+      <div className="grid grid-cols-[1fr_1fr_1fr_1fr_1fr_1fr] gap-x-3 px-3 py-1.5 text-[11px] uppercase tracking-wide text-text-faint border-b border-bg-border">
+        <div>Спред</div>
+        <div>Биржа</div>
+        <div>Цена</div>
+        <div>Индекс</div>
+        <div>Фандинг</div>
+        <div>Ф 24ч / APR</div>
+      </div>
+
+      {legs.map((leg, i) => (
+        <div
+          key={leg.exchange}
+          className="grid grid-cols-[1fr_1fr_1fr_1fr_1fr_1fr] gap-x-3 px-3 py-1.5 text-sm items-center border-b border-bg-border last:border-0"
+        >
+          <div className="num text-text-dim">
+            {i === 0 ? (
+              <span className={signColor(best.spreadPct)}>{pct(best.spreadPct, 4)}</span>
+            ) : (
+              <span className="text-text-faint">
+                нетто {pct(best.netSpreadPct, 4)} · за круг{" "}
+                <span className={signColor(best.roundNetSpreadPct)}>
+                  {pct(best.roundNetSpreadPct, 4)}
+                </span>
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 capitalize">
+            <span className={leg.exchange === best.longExchange ? "text-up" : "text-down"}>
+              {leg.exchange === best.longExchange ? "▲" : "▼"}
+            </span>
+            {exLabel(leg.exchange)}
+            <StreamDot source={leg.source} ageMs={leg.bookAgeMs} />
+          </div>
+          <div className="num">${n(leg.last, 4)}</div>
+          <div className="num text-text-dim">${n(leg.indexPrice, 4)}</div>
+          <div className={`num ${signColor(leg.funding.ratePct)}`}>
+            {pct(leg.funding.ratePct, 4)}{" "}
+            <span className="text-text-faint">/{leg.funding.intervalHours}ч</span>
+          </div>
+          <div className="num text-text-dim">
+            {pct(leg.funding.rate24hPct, 3)}{" "}
+            <span className="text-text-faint">apr {n(leg.funding.aprPct, 1)}%</span>
+          </div>
+        </div>
+      ))}
+
+      <div className="flex items-center justify-between px-3 py-1.5 text-xs bg-bg-raised/50 text-text-dim">
+        <span>
+          комиссия круга <span className="num text-text">{pct(best.feePct, 2)}</span>
+          {best.feesEstimated && <span className="text-accent ml-1">оценка</span>}
+        </span>
+        <span>
+          след. фандинг через{" "}
+          <span className="num text-text">{countdown(legs[0].funding.nextFundingTime)}</span>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function StreamDot({ source, ageMs }: { source: string; ageMs: number }) {
+  const fresh = source === "ws" && ageMs < 2000;
+  return (
+    <span
+      className={`h-1.5 w-1.5 rounded-full ${fresh ? "bg-up" : "bg-accent"}`}
+      title={source === "ws" ? `ws, ${ageMs}мс` : "rest (откат со стрима)"}
+    />
+  );
+}

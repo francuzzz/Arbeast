@@ -1,0 +1,147 @@
+"""Управление заливкой спреда."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from ..executor import SpreadJob, SpreadJobConfig, get_job, list_jobs, start_job, stop_job
+
+router = APIRouter(prefix="/api/executor", tags=["executor"])
+
+
+class StartRequest(BaseModel):
+    symbol: str
+    totalQty: Decimal = Field(gt=0)
+    partQty: Decimal = Field(gt=0)
+    exchangeA: str = "binance"
+    exchangeB: str = "aster"
+    intervalSec: float = Field(default=1.0, ge=0)
+    triggerSpreadPct: Decimal = Decimal("0.05")
+    direction: str | None = None
+    orderStyle: str = "IOC"
+    maxSlippagePct: Decimal = Decimal("0.02")
+    leverage: int | None = None
+    pollIntervalSec: float = Field(default=0.05, gt=0)
+    timeoutSec: float | None = None
+    reduceOnly: bool = False
+    makerExchange: str | None = None
+    makerTimeoutSec: float = Field(default=30.0, gt=0)
+    makerPollSec: float = Field(default=0.3, gt=0)
+    repegTicks: int = Field(default=1, ge=0)
+    makerImproveTicks: int = Field(default=1, ge=0)
+    maxEmptyParts: int = Field(default=3, ge=1)
+
+
+def _job_json(job: SpreadJob) -> dict:
+    cfg = job.config
+    return {
+        "id": job.id,
+        "status": job.status.value,
+        "symbol": cfg.symbol,
+        "exchanges": [cfg.exchange_a, cfg.exchange_b],
+        "totalQty": str(cfg.total_qty),
+        "partQty": str(cfg.part_qty),
+        "triggerSpreadPct": str(cfg.trigger_spread_pct),
+        "orderStyle": cfg.order_style,
+        "reduceOnly": cfg.reduce_only,
+        "direction": cfg.direction,
+        "metricLabel": job.metric_label,
+        "lastMetricPct": str(job.last_metric_pct) if job.last_metric_pct is not None else None,
+        "lastMetricNetPct": (
+            str(job.last_metric_net_pct) if job.last_metric_net_pct is not None else None
+        ),
+        "makerExchange": cfg.maker_exchange,
+        "filledQty": str(job.filled_qty),
+        "progressPct": str(
+            (job.filled_qty / cfg.total_qty * 100).quantize(Decimal("0.01"))
+            if cfg.total_qty
+            else 0
+        ),
+        "avgBuyPrice": str(job.avg_buy_price),
+        "avgSellPrice": str(job.avg_sell_price),
+        "avgSpreadPct": str(job.avg_spread_pct),
+        "avgFeePct": str(job.avg_fee_pct),
+        "avgNetSpreadPct": str(job.avg_net_spread_pct),
+        "residualDelta": str(job.residual_delta),
+        "parts": len(job.fills),
+        "error": job.error,
+        "startedAt": job.started_at,
+        "finishedAt": job.finished_at,
+        "fills": [
+            {
+                "index": f.index,
+                "ts": f.ts,
+                "direction": f.direction,
+                "longExchange": f.long_exchange,
+                "shortExchange": f.short_exchange,
+                "buyPrice": str(f.buy_price),
+                "buyQty": str(f.buy_qty),
+                "sellPrice": str(f.sell_price),
+                "sellQty": str(f.sell_qty),
+                "spreadPct": str(f.spread_pct),
+                "realizedSpreadPct": str(f.realized_spread_pct),
+                "realizedNetSpreadPct": str(f.realized_net_spread_pct),
+                "feePct": str(f.fee_pct),
+                "residualDelta": str(f.residual_delta),
+            }
+            for f in job.fills
+        ],
+        "log": job.log[-50:],
+    }
+
+
+@router.post("/start")
+async def start(req: StartRequest) -> dict:
+    if req.partQty > req.totalQty:
+        raise HTTPException(status_code=400, detail="partQty больше totalQty")
+    if req.orderStyle not in ("IOC", "MARKET", "MAKER"):
+        raise HTTPException(
+            status_code=400, detail="orderStyle должен быть IOC, MARKET или MAKER"
+        )
+
+    config = SpreadJobConfig(
+        symbol=req.symbol.upper(),
+        total_qty=req.totalQty,
+        part_qty=req.partQty,
+        exchange_a=req.exchangeA,
+        exchange_b=req.exchangeB,
+        interval_sec=req.intervalSec,
+        trigger_spread_pct=req.triggerSpreadPct,
+        direction=req.direction,  # type: ignore[arg-type]
+        order_style=req.orderStyle,  # type: ignore[arg-type]
+        max_slippage_pct=req.maxSlippagePct,
+        leverage=req.leverage,
+        poll_interval_sec=req.pollIntervalSec,
+        timeout_sec=req.timeoutSec,
+        reduce_only=req.reduceOnly,
+        maker_exchange=req.makerExchange,
+        maker_timeout_sec=req.makerTimeoutSec,
+        maker_poll_sec=req.makerPollSec,
+        repeg_ticks=req.repegTicks,
+        maker_improve_ticks=req.makerImproveTicks,
+        max_empty_parts=req.maxEmptyParts,
+    )
+    return _job_json(start_job(config))
+
+
+@router.get("/jobs")
+async def jobs() -> list[dict]:
+    return [_job_json(j) for j in list_jobs()]
+
+
+@router.get("/jobs/{job_id}")
+async def job(job_id: str) -> dict:
+    found = get_job(job_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="задача не найдена")
+    return _job_json(found)
+
+
+@router.post("/jobs/{job_id}/stop")
+async def stop(job_id: str) -> dict:
+    if not stop_job(job_id):
+        raise HTTPException(status_code=404, detail="задача не найдена")
+    return {"stopped": job_id}

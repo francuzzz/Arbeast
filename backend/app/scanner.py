@@ -1,0 +1,215 @@
+"""Сканер спредов по всем парам, торгуемым на обеих биржах.
+
+Спред зависит от объёма: на верхушке стакана он один, а на реальном размере
+позиции заметно другой — VWAP съедает глубину. Поэтому сканер считает спред
+не «по лучшей цене», а на заданном номинале, том самом, которым собираются
+заходить. Иначе список кандидатов вводит в заблуждение.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from decimal import Decimal
+
+from .exchanges import get_adapter, get_stream
+from .spread import SpreadSide, quote_spread
+
+logger = logging.getLogger(__name__)
+
+ZERO = Decimal(0)
+# Сколько пар считаем одновременно. На прогретых стримах расчёт почти бесплатен,
+# но при откате на REST это 4 запроса к биржам на пару — тогда важно не частить.
+SCAN_CONCURRENCY = 6
+PRICE_TTL_SEC = 60.0
+SYMBOLS_TTL_SEC = 600.0
+
+
+@dataclass(frozen=True)
+class ReferenceQuote:
+    """Третья площадка для сравнения — без участия в расчёте спреда пары.
+
+    Нужна, чтобы видеть фандинг и цену на площадке, которая в паре не
+    участвует, — в том числе на такой, где торговать нельзя вовсе.
+    """
+
+    exchange: str
+    mark_price: Decimal
+    funding_24h_pct: Decimal
+    funding_rate_pct: Decimal
+    funding_interval_hours: int
+    # Отклонение цены справочной площадки от длинной ноги пары
+    price_diff_pct: Decimal
+
+
+@dataclass(frozen=True)
+class ScanRow:
+    symbol: str
+    direction: str
+    long_exchange: str
+    short_exchange: str
+    qty: Decimal
+    notional: Decimal
+    gross_pct: Decimal
+    fee_pct: Decimal
+    net_pct: Decimal
+    # Обратный переход через спред при закрытии — вход по исполнимым ценам его
+    # не учитывает, а платить придётся
+    exit_cost_pct: Decimal
+    round_net_pct: Decimal
+    funding_24h_pct: Decimal
+    fillable_qty: Decimal
+    source: str
+    book_age_ms: int
+    reference: ReferenceQuote | None = None
+
+    @property
+    def is_fillable(self) -> bool:
+        return self.fillable_qty >= self.qty
+
+
+_symbols_cache: dict[tuple[str, str], tuple[float, list[str]]] = {}
+_price_cache: dict[tuple[str, str], tuple[float, Decimal]] = {}
+
+
+async def shared_symbols(exchange_a: str, exchange_b: str) -> list[str]:
+    """Инструменты, которые торгуются на обеих биржах."""
+    key = (exchange_a, exchange_b)
+    hit = _symbols_cache.get(key)
+    now = time.time()
+    if hit and now - hit[0] < SYMBOLS_TTL_SEC:
+        return hit[1]
+
+    a, b = await asyncio.gather(
+        get_adapter(exchange_a).load_markets(), get_adapter(exchange_b).load_markets()
+    )
+    shared = sorted(set(a) & set(b))
+    _symbols_cache[key] = (now, shared)
+    return shared
+
+
+async def _reference_price(exchange: str, symbol: str) -> Decimal:
+    """Цена для пересчёта номинала в количество.
+
+    Берётся из стрима, если он прогрет, иначе разово по REST — точность здесь
+    не важна, нужен лишь порядок величины для расчёта объёма.
+    """
+    stream = get_stream(exchange)
+    book = stream.book(symbol) if stream is not None else None
+    if book is not None and book.best_bid and book.best_ask:
+        return (book.best_bid + book.best_ask) / 2
+
+    key = (exchange, symbol)
+    hit = _price_cache.get(key)
+    now = time.time()
+    if hit and now - hit[0] < PRICE_TTL_SEC:
+        return hit[1]
+
+    price = (await get_adapter(exchange).ticker(symbol)).price
+    _price_cache[key] = (now, price)
+    return price
+
+
+async def _reference(exchange: str, symbol: str, long_price: Decimal) -> ReferenceQuote | None:
+    """Данные справочной площадки. None, если инструмента там нет."""
+    adapter = get_adapter(exchange)
+    try:
+        await adapter.market(symbol)
+        funding = await adapter.funding(symbol)
+    except Exception:
+        # Инструмент есть не везде — это норма, а не ошибка скана
+        return None
+
+    mark = funding.mark_price
+    diff = (mark - long_price) / long_price * Decimal(100) if long_price else ZERO
+    return ReferenceQuote(
+        exchange=exchange,
+        mark_price=mark,
+        funding_24h_pct=funding.rate_24h * Decimal(100),
+        funding_rate_pct=funding.rate * Decimal(100),
+        funding_interval_hours=funding.interval_hours,
+        price_diff_pct=diff,
+    )
+
+
+async def _scan_one(
+    symbol: str,
+    exchange_a: str,
+    exchange_b: str,
+    notional: Decimal,
+    reference: str | None = None,
+) -> ScanRow | None:
+    adapter = get_adapter(exchange_a)
+    market = await adapter.market(symbol)
+    price = await _reference_price(exchange_a, symbol)
+    if price <= 0:
+        return None
+
+    qty = market.round_qty(notional / price)
+    if qty < market.min_qty:
+        qty = market.min_qty
+    if qty * price < market.min_notional:
+        # Номинал ниже минимального ордера биржи — заходить всё равно нельзя.
+        return None
+
+    quote = await quote_spread(symbol, exchange_a, exchange_b, qty)
+    side: SpreadSide = quote.best
+
+    ref = None
+    if reference and reference not in (exchange_a, exchange_b):
+        ref = await _reference(reference, symbol, side.buy_price)
+
+    return ScanRow(
+        symbol=symbol,
+        direction=side.direction,
+        long_exchange=side.long_exchange,
+        short_exchange=side.short_exchange,
+        qty=qty,
+        notional=qty * price,
+        gross_pct=side.spread_pct,
+        fee_pct=side.fee_pct,
+        net_pct=side.net_spread_pct,
+        exit_cost_pct=side.exit_cost_pct,
+        round_net_pct=side.round_net_pct,
+        funding_24h_pct=side.funding_24h_pct,
+        fillable_qty=side.fillable_qty,
+        source=quote.a.source if quote.a.source == quote.b.source else "mixed",
+        book_age_ms=max(quote.a.book_age_ms, quote.b.book_age_ms),
+        reference=ref,
+    )
+
+
+async def scan(
+    exchange_a: str = "binance",
+    exchange_b: str = "aster",
+    notional: Decimal = Decimal("100"),
+    symbols: list[str] | None = None,
+    reference: str | None = None,
+) -> list[ScanRow]:
+    """Спреды по всем общим парам на заданном номинале, лучшие сверху.
+
+    `reference` — третья площадка для сравнения фандинга. В расчёт спреда она
+    не входит: её данные идут отдельной колонкой.
+    """
+    targets = symbols or await shared_symbols(exchange_a, exchange_b)
+    limiter = asyncio.Semaphore(SCAN_CONCURRENCY)
+
+    async def one(sym: str) -> ScanRow | None:
+        async with limiter:
+            try:
+                return await _scan_one(sym, exchange_a, exchange_b, notional, reference)
+            except Exception as exc:
+                # Одна нерабочая пара не должна ронять весь список: сканер
+                # обходит полтора десятка инструментов, и любой из них может
+                # временно отвалиться (делистинг, обрыв стрима, пустой стакан).
+                logger.warning("скан %s пропущен: %s", sym, exc)
+                return None
+
+    rows = await asyncio.gather(*(one(s) for s in targets))
+    return sorted(
+        # Сортируем по метрике круга: она честнее нетто, потому что учитывает
+        # ещё и обратный переход через спред.
+        (r for r in rows if r is not None), key=lambda r: r.round_net_pct, reverse=True
+    )

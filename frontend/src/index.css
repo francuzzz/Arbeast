@@ -1,0 +1,23 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html, body, #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-bg text-text bg-[#0b0c0f];
+    font-feature-settings: "tnum";
+  }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #2a2e37 transparent;
+  }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: #2a2e37; border-radius: 4px; }
+}
+
+@layer utilities {
+  .num { font-variant-numeric: tabular-nums; @apply font-mono; }
+}

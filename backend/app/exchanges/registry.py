@@ -1,0 +1,76 @@
+"""Реестр адаптеров: по одному живому клиенту на биржу за процесс."""
+
+from __future__ import annotations
+
+from ..config import get_settings
+from .aster import AsterFutures
+from .base import ExchangeAdapter, ExchangeError
+from .stream import MarketStream
+
+_adapters: dict[str, ExchangeAdapter] = {}
+_streams: dict[str, MarketStream] = {}
+
+
+def _build(name: str) -> ExchangeAdapter:
+    s = get_settings()
+    if name == "binance":
+        from .binance import BinanceFutures
+
+        return BinanceFutures(
+            api_key=s.binance_api_key,
+            api_secret=s.binance_api_secret,
+            testnet=s.binance_testnet,
+            timeout=s.http_timeout,
+            recv_window=s.recv_window,
+            base_url=s.binance_base_url,
+        )
+    if name == "aster":
+        return AsterFutures(
+            user=s.aster_user,
+            signer=s.aster_signer,
+            private_key=s.aster_private_key,
+            testnet=s.aster_testnet,
+            timeout=s.http_timeout,
+        )
+    raise ExchangeError(name, "неизвестная биржа")
+
+
+def register_adapter(name: str, adapter: ExchangeAdapter) -> None:
+    """Подменяет адаптер — используется в тестах."""
+    _adapters[name.lower()] = adapter
+
+
+def reset_adapters() -> None:
+    _adapters.clear()
+    _streams.clear()
+
+
+def get_adapter(name: str) -> ExchangeAdapter:
+    name = name.lower()
+    if name not in _adapters:
+        _adapters[name] = _build(name)
+    return _adapters[name]
+
+
+def get_stream(name: str) -> MarketStream | None:
+    """Живой стакан биржи. None, если у адаптера нет адреса стрима."""
+    name = name.lower()
+    if name not in _streams:
+        adapter = get_adapter(name)
+        if not adapter.ws_url:
+            return None
+        _streams[name] = MarketStream(name, adapter.ws_url)
+    return _streams[name]
+
+
+def list_adapters() -> list[str]:
+    return ["binance", "aster"]
+
+
+async def close_all() -> None:
+    for stream in _streams.values():
+        await stream.close()
+    _streams.clear()
+    for adapter in _adapters.values():
+        await adapter.close()
+    _adapters.clear()

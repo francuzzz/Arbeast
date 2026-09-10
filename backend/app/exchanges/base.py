@@ -1,0 +1,309 @@
+"""Общий интерфейс биржи: обе биржи говорят на диалекте Binance USDS-M futures."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from typing import Any, Literal
+
+Side = Literal["BUY", "SELL"]
+OrderType = Literal["LIMIT", "MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"]
+TimeInForce = Literal["GTC", "IOC", "FOK", "GTX"]
+
+
+class ExchangeError(RuntimeError):
+    """Ошибка, возвращённая биржей (или транспортом)."""
+
+    def __init__(self, exchange: str, message: str, code: int | None = None):
+        self.exchange = exchange
+        self.code = code
+        super().__init__(f"[{exchange}] {message}" + (f" (code={code})" if code else ""))
+
+
+@dataclass(frozen=True)
+class Market:
+    """Торговые ограничения по инструменту — из них считаем допустимые цену и объём."""
+
+    symbol: str
+    base: str
+    quote: str
+    tick_size: Decimal
+    step_size: Decimal
+    min_qty: Decimal
+    max_qty: Decimal
+    min_notional: Decimal
+    price_precision: int
+    qty_precision: int
+
+    def round_price(self, price: Decimal | float | str) -> Decimal:
+        p = Decimal(str(price))
+        return (p / self.tick_size).quantize(Decimal(1), rounding=ROUND_HALF_UP) * self.tick_size
+
+    def round_qty(self, qty: Decimal | float | str) -> Decimal:
+        """Объём всегда вниз: округление вверх легко упирается в баланс."""
+        q = Decimal(str(qty))
+        return (q / self.step_size).quantize(Decimal(1), rounding=ROUND_DOWN) * self.step_size
+
+    def validate(self, price: Decimal, qty: Decimal) -> str | None:
+        """Возвращает причину отказа или None, если ордер проходит фильтры."""
+        if qty < self.min_qty:
+            return f"qty {qty} < minQty {self.min_qty}"
+        if self.max_qty and qty > self.max_qty:
+            return f"qty {qty} > maxQty {self.max_qty}"
+        if price * qty < self.min_notional:
+            return f"notional {price * qty} < minNotional {self.min_notional}"
+        return None
+
+
+@dataclass(frozen=True)
+class Ticker:
+    symbol: str
+    price: Decimal
+
+
+@dataclass(frozen=True)
+class OrderBook:
+    symbol: str
+    bids: list[tuple[Decimal, Decimal]]
+    asks: list[tuple[Decimal, Decimal]]
+
+    @property
+    def best_bid(self) -> Decimal | None:
+        return self.bids[0][0] if self.bids else None
+
+    @property
+    def best_ask(self) -> Decimal | None:
+        return self.asks[0][0] if self.asks else None
+
+
+@dataclass(frozen=True)
+class Funding:
+    """Ставка фандинга. Интервал у бирж разный (1/3/8 часов), поэтому для
+    сравнения приводим к суточной ставке."""
+
+    symbol: str
+    rate: Decimal                 # ставка за один интервал, доля (0.0001 = 0.01%)
+    interval_hours: int
+    next_funding_time: int        # ms
+    mark_price: Decimal
+    index_price: Decimal
+
+    @property
+    def rate_24h(self) -> Decimal:
+        return self.rate * (Decimal(24) / Decimal(self.interval_hours or 8))
+
+    @property
+    def rate_apr(self) -> Decimal:
+        return self.rate_24h * Decimal(365)
+
+
+@dataclass(frozen=True)
+class Fees:
+    """Ставки комиссий долей от объёма (0.0004 = 0.04%).
+
+    Aster списывает комиссию в собственном токене, но ставка всё равно
+    выражена в доле от номинала сделки.
+    """
+
+    symbol: str
+    maker: Decimal
+    taker: Decimal
+    estimated: bool = False   # True, если ставку не удалось запросить и взята типовая
+
+
+DEFAULT_FEES = (Decimal("0.0002"), Decimal("0.0004"))
+
+
+@dataclass(frozen=True)
+class Income:
+    """Строка истории начислений: фандинг, комиссия, реализованный PnL."""
+
+    exchange: str
+    symbol: str
+    income_type: str
+    amount: Decimal
+    asset: str
+    time: int
+
+
+@dataclass(frozen=True)
+class Order:
+    exchange: str
+    symbol: str
+    order_id: str
+    client_order_id: str
+    side: Side
+    type: str
+    status: str
+    price: Decimal
+    qty: Decimal
+    filled_qty: Decimal
+    avg_price: Decimal
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True)
+class Position:
+    exchange: str
+    symbol: str
+    qty: Decimal            # >0 long, <0 short
+    entry_price: Decimal
+    mark_price: Decimal
+    unrealized_pnl: Decimal
+    leverage: Decimal
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def side(self) -> str:
+        if self.qty > 0:
+            return "LONG"
+        if self.qty < 0:
+            return "SHORT"
+        return "FLAT"
+
+
+class ExchangeAdapter(ABC):
+    """Минимальный набор операций, которого хватает для набора и разгрузки позиции."""
+
+    name: str
+
+    def __init__(self) -> None:
+        self._markets: dict[str, Market] = {}
+
+    # --- public ---
+
+    @abstractmethod
+    async def load_markets(self, force: bool = False) -> dict[str, Market]: ...
+
+    @abstractmethod
+    async def ticker(self, symbol: str) -> Ticker: ...
+
+    @abstractmethod
+    async def order_book(self, symbol: str, limit: int = 20) -> OrderBook: ...
+
+    # --- private ---
+
+    @abstractmethod
+    async def funding(self, symbol: str) -> Funding: ...
+
+    @abstractmethod
+    async def fees(self, symbol: str) -> "Fees": ...
+
+    @abstractmethod
+    async def income(
+        self,
+        symbol: str | None = None,
+        income_type: str | None = None,
+        start_time: int | None = None,
+        limit: int = 100,
+    ) -> list["Income"]: ...
+
+    @abstractmethod
+    async def balance(self) -> dict[str, Decimal]: ...
+
+    @abstractmethod
+    async def positions(self, symbol: str | None = None) -> list[Position]: ...
+
+    @abstractmethod
+    async def open_orders(self, symbol: str | None = None) -> list[Order]: ...
+
+    @abstractmethod
+    async def place_order(
+        self,
+        symbol: str,
+        side: Side,
+        qty: Decimal,
+        type: OrderType = "LIMIT",
+        price: Decimal | None = None,
+        time_in_force: TimeInForce = "GTC",
+        reduce_only: bool = False,
+        client_order_id: str | None = None,
+        stop_price: Decimal | None = None,
+    ) -> Order: ...
+
+    @abstractmethod
+    async def get_order(self, symbol: str, order_id: str) -> Order: ...
+
+    @abstractmethod
+    async def cancel_order(self, symbol: str, order_id: str) -> None: ...
+
+    @abstractmethod
+    async def cancel_all(self, symbol: str) -> None: ...
+
+    @abstractmethod
+    async def set_leverage(self, symbol: str, leverage: int) -> None: ...
+
+    @abstractmethod
+    async def close(self) -> None: ...
+
+    # --- общее ---
+
+    async def market(self, symbol: str) -> Market:
+        if not self._markets:
+            await self.load_markets()
+        if symbol not in self._markets:
+            raise ExchangeError(self.name, f"unknown symbol {symbol}")
+        return self._markets[symbol]
+
+    @property
+    def has_credentials(self) -> bool:
+        return False
+
+    @property
+    def is_testnet(self) -> bool:
+        return True
+
+    @property
+    def read_only(self) -> bool:
+        """Площадка только для данных: торговать через неё нельзя.
+
+        Бывают биржи, чьи котировки полезны сканеру, а торгового API нет вовсе.
+        Ногой позиции такая площадка быть не может, и исполнитель обязан
+        отказать заранее, а не упасть на середине парного входа, оставив
+        вторую ногу голой.
+        """
+        return False
+
+    @property
+    def ws_url(self) -> str:
+        """Адрес объединённого WebSocket-стрима биржи."""
+        return ""
+
+
+def parse_markets(payload: dict[str, Any]) -> dict[str, Market]:
+    """Разбор exchangeInfo. Формат у Binance и Aster совпадает."""
+    markets: dict[str, Market] = {}
+    for s in payload.get("symbols", []):
+        if s.get("status") not in (None, "TRADING"):
+            continue
+        if s.get("contractType") not in (None, "PERPETUAL"):
+            continue
+        filters = {f["filterType"]: f for f in s.get("filters", [])}
+        price_f = filters.get("PRICE_FILTER", {})
+        lot_f = filters.get("LOT_SIZE", {})
+        notional_f = filters.get("MIN_NOTIONAL", {})
+        try:
+            markets[s["symbol"]] = Market(
+                symbol=s["symbol"],
+                base=s.get("baseAsset", ""),
+                quote=s.get("quoteAsset", ""),
+                tick_size=Decimal(price_f.get("tickSize", "0.01")),
+                step_size=Decimal(lot_f.get("stepSize", "0.001")),
+                min_qty=Decimal(lot_f.get("minQty", "0")),
+                max_qty=Decimal(lot_f.get("maxQty", "0")),
+                min_notional=Decimal(str(notional_f.get("notional", "0"))),
+                price_precision=int(s.get("pricePrecision", 2)),
+                qty_precision=int(s.get("quantityPrecision", 3)),
+            )
+        except (KeyError, ValueError):
+            continue
+    return markets
+
+
+DEPTH_LIMITS = (5, 10, 20, 50, 100, 500, 1000)
+
+
+def valid_depth(limit: int) -> int:
+    """Обе биржи принимают только фиксированные значения глубины стакана."""
+    return next((d for d in DEPTH_LIMITS if d >= limit), DEPTH_LIMITS[-1])

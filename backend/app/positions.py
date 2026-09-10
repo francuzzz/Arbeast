@@ -1,0 +1,387 @@
+"""Сводная позиция по спреду: обе ноги, ценовой PNL, фандинг и его прогноз.
+
+Главный вопрос по открытой позиции — «держать или закрывать». Поэтому здесь
+считается не только текущее состояние, но и результат немедленного закрытия
+по реальному стакану с учётом комиссий, а также сколько часов фандинга нужно,
+чтобы этот результат вытянуть в плюс.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass
+from decimal import Decimal
+
+from .exchanges import ExchangeAdapter, ExchangeError, Funding, Income, Position, get_adapter
+from .spread import LegQuote, cached_funding, quote_spread
+
+ZERO = Decimal(0)
+DAY_MS = 24 * 60 * 60 * 1000
+
+
+def _dec(raw: dict, key: str) -> Decimal | None:
+    """Аккуратный разбор числа из сырого ответа биржи: поля есть не у всех."""
+    value = raw.get(key)
+    if value in (None, "", "0", 0):
+        # Ноль в liquidationPrice у Binance означает «ликвидации нет»,
+        # а не «ликвидация по нулю» — поэтому ноль тоже считаем отсутствием.
+        return None
+    try:
+        parsed = Decimal(str(value))
+    except (ArithmeticError, ValueError):
+        return None
+    return parsed or None
+
+
+@dataclass(frozen=True)
+class LegPosition:
+    exchange: str
+    position: Position | None
+    funding: Funding
+    funding_paid: Decimal      # уже начисленный фандинг за период (может быть отрицательным)
+
+    @property
+    def qty(self) -> Decimal:
+        return self.position.qty if self.position else ZERO
+
+    @property
+    def entry_price(self) -> Decimal:
+        return self.position.entry_price if self.position else ZERO
+
+    @property
+    def mark_price(self) -> Decimal:
+        return self.position.mark_price if self.position else ZERO
+
+    @property
+    def notional(self) -> Decimal:
+        if not self.position:
+            return ZERO
+        return abs(self.position.qty) * self.position.mark_price
+
+    @property
+    def unrealized_pnl(self) -> Decimal:
+        return self.position.unrealized_pnl if self.position else ZERO
+
+    # --- поля из сырого ответа биржи: набор отличается, поэтому всё опционально ---
+
+    @property
+    def liquidation_price(self) -> Decimal | None:
+        return _dec(self.position.raw, "liquidationPrice") if self.position else None
+
+    @property
+    def liquidation_distance_pct(self) -> Decimal | None:
+        """На сколько процентов цена должна уйти до ликвидации этой ноги."""
+        liq = self.liquidation_price
+        if liq is None or not self.mark_price:
+            return None
+        return abs(self.mark_price - liq) / self.mark_price * Decimal(100)
+
+    @property
+    def break_even_price(self) -> Decimal | None:
+        """Цена безубытка с учётом уже уплаченных комиссий (отдаёт Binance)."""
+        return _dec(self.position.raw, "breakEvenPrice") if self.position else None
+
+    @property
+    def margin_type(self) -> str | None:
+        return self.position.raw.get("marginType") if self.position else None
+
+    @property
+    def update_time(self) -> int:
+        if not self.position:
+            return 0
+        try:
+            return int(self.position.raw.get("updateTime", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    # --- фандинг ---
+
+    @property
+    def funding_next(self) -> Decimal:
+        """Сколько начислят в ближайшую выплату: длинная позиция платит, короткая получает."""
+        if not self.position or self.position.qty == 0:
+            return ZERO
+        sign = Decimal(-1) if self.position.qty > 0 else Decimal(1)
+        return sign * self.funding.rate * self.notional
+
+    @property
+    def funding_24h(self) -> Decimal:
+        if not self.position or self.position.qty == 0:
+            return ZERO
+        sign = Decimal(-1) if self.position.qty > 0 else Decimal(1)
+        return sign * self.funding.rate_24h * self.notional
+
+
+@dataclass(frozen=True)
+class CloseEstimate:
+    """Что получится, если закрыть позицию прямо сейчас по стакану.
+
+    Считается по исполнимым ценам на нужный объём, а не по последней цене:
+    длинная нога продаётся по бидам, короткая выкупается по аскам.
+    """
+
+    qty: Decimal
+    sell_price: Decimal        # по чём уходит длинная нога
+    buy_price: Decimal         # по чём выкупается короткая
+    fillable_qty: Decimal      # сколько реально влезает в стакан
+    mark_pnl: Decimal          # «бумажный» результат по марк-цене, как показывает биржа
+    slippage_cost: Decimal     # во сколько обходится проход по стакану
+    gross_pnl: Decimal         # до комиссий закрытия
+    fee_cost: Decimal          # тейкерские комиссии обеих ног на закрытие
+    net_pnl: Decimal           # gross - fee_cost
+    net_pct: Decimal           # net_pnl в % от номинала входа
+
+    @property
+    def is_partial(self) -> bool:
+        """Стакана не хватает на весь объём — закрытие придётся дробить."""
+        return self.fillable_qty < self.qty
+
+    @property
+    def slippage_dominates(self) -> bool:
+        """Проскальзывание больше комиссий — значит позиция крупнее стакана.
+
+        Это главный сигнал: комиссии предсказуемы, а проход по тонкому стакану
+        может стоить в разы больше и съесть весь спред.
+        """
+        return self.slippage_cost > self.fee_cost
+
+
+@dataclass(frozen=True)
+class SpreadPosition:
+    symbol: str
+    legs: list[LegPosition]
+    exit_spread_pct: Decimal
+    since_ms: int
+    entry_spread_pct: Decimal = ZERO
+    close: CloseEstimate | None = None
+
+    @property
+    def is_open(self) -> bool:
+        return any(leg.qty != 0 for leg in self.legs)
+
+    @property
+    def net_delta(self) -> Decimal:
+        """Непокрытая часть позиции. У ровного спреда должна быть около нуля."""
+        return sum((leg.qty for leg in self.legs), ZERO)
+
+    @property
+    def notional(self) -> Decimal:
+        return sum((leg.notional for leg in self.legs), ZERO) / Decimal(2)
+
+    @property
+    def price_pnl(self) -> Decimal:
+        return sum((leg.unrealized_pnl for leg in self.legs), ZERO)
+
+    @property
+    def funding_pnl(self) -> Decimal:
+        return sum((leg.funding_paid for leg in self.legs), ZERO)
+
+    @property
+    def total_pnl(self) -> Decimal:
+        return self.price_pnl + self.funding_pnl
+
+    @property
+    def funding_next(self) -> Decimal:
+        return sum((leg.funding_next for leg in self.legs), ZERO)
+
+    @property
+    def funding_24h_forecast(self) -> Decimal:
+        """Прогноз фандинга на сутки при текущих ставках и объёме."""
+        return sum((leg.funding_24h for leg in self.legs), ZERO)
+
+    @property
+    def next_funding_time(self) -> int:
+        times = [leg.funding.next_funding_time for leg in self.legs if leg.funding.next_funding_time]
+        return min(times) if times else 0
+
+    @property
+    def hours_to_funding_breakeven(self) -> Decimal | None:
+        """Сколько часов держать, чтобы фандинг покрыл убыток от закрытия.
+
+        None, если закрывать уже выгодно, либо если фандинг играет против нас
+        и ждать бессмысленно — держать позицию тогда только дороже.
+        """
+        if self.close is None or self.close.net_pnl >= 0:
+            return None
+        per_day = self.funding_24h_forecast
+        if per_day <= 0:
+            return None
+        return -self.close.net_pnl / per_day * Decimal(24)
+
+    @property
+    def opened_at(self) -> int:
+        """Момент последнего изменения позиции по данным бирж."""
+        times = [leg.update_time for leg in self.legs if leg.update_time]
+        return min(times) if times else 0
+
+
+async def _leg(
+    adapter: ExchangeAdapter, symbol: str, since_ms: int, with_funding_history: bool = True
+) -> LegPosition:
+    market = await adapter.market(symbol)
+    # История начислений — самый тяжёлый запрос (до 1000 строк на ногу).
+    # Сторожу TP/SL она не нужна, а опрашивается он в цикле, поэтому отключаема.
+    history = (
+        _funding_income(adapter, symbol, since_ms, market.quote)
+        if with_funding_history
+        else _zero()
+    )
+    positions, funding, incomes = await asyncio.gather(
+        adapter.positions(symbol),
+        cached_funding(adapter, symbol),
+        history,
+    )
+    return LegPosition(
+        exchange=adapter.name,
+        position=positions[0] if positions else None,
+        funding=funding,
+        funding_paid=incomes,
+    )
+
+
+async def _zero() -> Decimal:
+    return ZERO
+
+
+async def _funding_income(
+    adapter: ExchangeAdapter, symbol: str, since_ms: int, quote: str
+) -> Decimal:
+    """Сумма фандинга в валюте котировки.
+
+    Начисления приходят в разных активах — Aster, например, списывает комиссию
+    в токене ASTER. Складывать их в одну сумму нельзя, поэтому берём только
+    строки в котируемой валюте.
+    """
+    try:
+        rows: list[Income] = await adapter.income(
+            symbol=symbol, income_type="FUNDING_FEE", start_time=since_ms, limit=1000
+        )
+    except ExchangeError:
+        return ZERO
+    return sum((r.amount for r in rows if r.asset == quote), ZERO)
+
+
+def _close_estimate(
+    qty: Decimal,
+    long_leg: LegPosition,
+    short_leg: LegPosition,
+    long_quote: LegQuote,
+    short_quote: LegQuote,
+) -> CloseEstimate:
+    sell_price, sell_filled = long_quote.sell_price(qty)
+    buy_price, buy_filled = short_quote.buy_price(qty)
+
+    gross = qty * ((sell_price - long_leg.entry_price) + (short_leg.entry_price - buy_price))
+
+    # То же самое, но по марк-цене: столько показывает биржа в «нереализованном
+    # PnL». Разница с gross — цена прохода по стакану, и на тонкой книге она
+    # бывает в разы больше комиссий.
+    mark_pnl = qty * (
+        (long_leg.mark_price - long_leg.entry_price)
+        + (short_leg.entry_price - short_leg.mark_price)
+    )
+
+    # Закрытие — две тейкерские сделки; комиссии входа уже уплачены и в PnL не входят.
+    fee_cost = qty * (sell_price * long_quote.fees.taker + buy_price * short_quote.fees.taker)
+    net = gross - fee_cost
+    entry_notional = qty * long_leg.entry_price
+
+    return CloseEstimate(
+        qty=qty,
+        sell_price=sell_price,
+        buy_price=buy_price,
+        fillable_qty=min(sell_filled, buy_filled),
+        mark_pnl=mark_pnl,
+        slippage_cost=mark_pnl - gross,
+        gross_pnl=gross,
+        fee_cost=fee_cost,
+        net_pnl=net,
+        net_pct=(net / entry_notional * Decimal(100)) if entry_notional else ZERO,
+    )
+
+
+async def open_symbols(exchange_a: str, exchange_b: str) -> list[str]:
+    """Инструменты, по которым хоть на одной ноге есть позиция.
+
+    Спрашиваем биржи без фильтра по символу — два запроса вместо обхода всего
+    списка инструментов.
+    """
+    async def one(exchange: str) -> set[str]:
+        try:
+            return {p.symbol for p in await get_adapter(exchange).positions() if p.qty != 0}
+        except ExchangeError:
+            return set()
+
+    a, b = await asyncio.gather(one(exchange_a), one(exchange_b))
+    return sorted(a | b)
+
+
+async def spread_positions(
+    exchange_a: str = "binance",
+    exchange_b: str = "aster",
+    with_funding_history: bool = True,
+) -> list[SpreadPosition]:
+    """Все открытые парные позиции, самые крупные сверху."""
+    symbols = await open_symbols(exchange_a, exchange_b)
+    if not symbols:
+        return []
+
+    found = await asyncio.gather(
+        *(
+            spread_position(sym, exchange_a, exchange_b, with_funding_history=with_funding_history)
+            for sym in symbols
+        ),
+        return_exceptions=True,
+    )
+    positions = [p for p in found if isinstance(p, SpreadPosition) and p.is_open]
+    return sorted(positions, key=lambda p: p.notional, reverse=True)
+
+
+async def spread_position(
+    symbol: str,
+    exchange_a: str = "binance",
+    exchange_b: str = "aster",
+    since_ms: int | None = None,
+    with_funding_history: bool = True,
+) -> SpreadPosition:
+    """Снимок парной позиции. since_ms — с какого момента считать фандинг."""
+    since_ms = since_ms or int(time.time() * 1000) - 7 * DAY_MS
+
+    a, b = await asyncio.gather(
+        _leg(get_adapter(exchange_a), symbol, since_ms, with_funding_history),
+        _leg(get_adapter(exchange_b), symbol, since_ms, with_funding_history),
+    )
+
+    exit_spread = ZERO
+    entry_spread = ZERO
+    close: CloseEstimate | None = None
+
+    qty = min(abs(a.qty), abs(b.qty))
+    if qty > 0:
+        long_leg, short_leg = (a, b) if a.qty > 0 else (b, a)
+        if long_leg.entry_price:
+            entry_spread = (
+                (short_leg.entry_price - long_leg.entry_price) / long_leg.entry_price * Decimal(100)
+            )
+
+        # Выход зеркален входу: длинную ногу продаём по биду, короткую выкупаем по аску.
+        quote = await quote_spread(symbol, exchange_a, exchange_b, qty)
+        side = next(
+            (s for s in quote.sides if s.short_exchange == long_leg.exchange), quote.sides[0]
+        )
+        exit_spread = side.spread_pct
+
+        quotes = {quote.a.exchange: quote.a, quote.b.exchange: quote.b}
+        close = _close_estimate(
+            qty, long_leg, short_leg, quotes[long_leg.exchange], quotes[short_leg.exchange]
+        )
+
+    return SpreadPosition(
+        symbol=symbol,
+        legs=[a, b],
+        exit_spread_pct=exit_spread,
+        since_ms=since_ms,
+        entry_spread_pct=entry_spread,
+        close=close,
+    )
