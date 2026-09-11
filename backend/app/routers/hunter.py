@@ -7,7 +7,7 @@ from decimal import Decimal
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from ..journal import Round, load_rounds, summarize
+from ..journal import HuntSummary, Round, load_rounds, summarize
 from ..routers.scanner import _row_json
 from ..hunter import (
     HARD_MAX_LEVERAGE,
@@ -33,6 +33,8 @@ class HunterRequest(BaseModel):
     maxPositions: int = Field(default=3, ge=1, le=20)
     orderStyle: str = "IOC"
     maxSlippagePct: Decimal = Decimal("0.05")
+    dryRun: bool = False
+    maxExitCostPct: Decimal | None = Field(default=None, gt=0)
     leverage: int = Field(default=3, ge=1, le=HARD_MAX_LEVERAGE)
     maxLeverage: int = Field(default=10, ge=1, le=HARD_MAX_LEVERAGE)
     parts: int = Field(default=1, ge=1)
@@ -65,6 +67,10 @@ def _json(s: Hunter) -> dict:
         "exchanges": [cfg.exchange_a, cfg.exchange_b],
         "maxPositions": cfg.max_positions,
         "orderStyle": cfg.order_style,
+        "dryRun": cfg.dry_run,
+        "maxExitCostPct": (
+            str(cfg.max_exit_cost_pct) if cfg.max_exit_cost_pct is not None else None
+        ),
         "takeProfitPct": str(cfg.take_profit_pct) if cfg.take_profit_pct is not None else None,
         "takeProfitUsdt": str(cfg.take_profit_usdt) if cfg.take_profit_usdt is not None else None,
         "stopLossPct": str(cfg.stop_loss_pct) if cfg.stop_loss_pct is not None else None,
@@ -108,6 +114,8 @@ async def start(req: HunterRequest) -> dict:
         max_positions=req.maxPositions,
         order_style=req.orderStyle,  # type: ignore[arg-type]
         max_slippage_pct=req.maxSlippagePct,
+        dry_run=req.dryRun,
+        max_exit_cost_pct=req.maxExitCostPct,
         leverage=req.leverage,
         max_leverage=req.maxLeverage,
         parts=req.parts,
@@ -145,12 +153,29 @@ def _round_json(r: Round) -> dict:
         "exitTs": r.exit_ts,
         "exitReason": r.exit_reason,
         "isClosed": r.is_closed,
+        "dry": r.dry,
         "filled": r.filled,
         "durationSec": r.duration_sec,
         "netUsdt": str(r.net_usdt) if r.net_usdt is not None else None,
         "realizedUsdt": str(r.realized_usdt) if r.realized_usdt is not None else None,
         "fundingUsdt": str(r.funding_usdt) if r.funding_usdt is not None else None,
         "commissions": {a: str(v) for a, v in r.commissions.items()},
+    }
+
+
+def _summary_json(s: HuntSummary) -> dict:
+    return {
+        "rounds": s.rounds,
+        "closed": s.closed,
+        "unfilled": s.unfilled,
+        "wins": s.wins,
+        "losses": s.losses,
+        "winRatePct": str(s.win_rate_pct),
+        "netUsdt": str(s.net_usdt),
+        "bestUsdt": str(s.best_usdt) if s.best_usdt is not None else None,
+        "worstUsdt": str(s.worst_usdt) if s.worst_usdt is not None else None,
+        "commissions": {a: str(v) for a, v in s.commissions.items()},
+        "avgDurationSec": s.avg_duration_sec,
     }
 
 
@@ -162,22 +187,14 @@ async def history(limit: int = Query(default=100, ge=1, le=1000)) -> dict:
     # «итог всех кругов» в интерфейсе означал бы «итог последних limit кругов»
     # и молча начал бы врать, как только кругов станет больше страницы.
     rounds = load_rounds()
-    s = summarize(rounds)
+    # Круги следопыта считаются отдельно: сложить их с настоящими значило бы
+    # приписать себе деньги, которых не было.
+    s = summarize([r for r in rounds if not r.dry])
+    paper = summarize([r for r in rounds if r.dry])
     return {
         "rounds": [_round_json(r) for r in rounds[:limit]],
-        "summary": {
-            "rounds": s.rounds,
-            "closed": s.closed,
-            "unfilled": s.unfilled,
-            "wins": s.wins,
-            "losses": s.losses,
-            "winRatePct": str(s.win_rate_pct),
-            "netUsdt": str(s.net_usdt),
-            "bestUsdt": str(s.best_usdt) if s.best_usdt is not None else None,
-            "worstUsdt": str(s.worst_usdt) if s.worst_usdt is not None else None,
-            "commissions": {a: str(v) for a, v in s.commissions.items()},
-            "avgDurationSec": s.avg_duration_sec,
-        },
+        "summary": _summary_json(s),
+        "paperSummary": _summary_json(paper),
     }
 
 

@@ -425,3 +425,163 @@ async def test_stays_out_when_the_way_out_costs_more_than_the_edge():
 
     hunter = await hunt(config(min_round_pct=D("0.3")))
     assert hunter.shots == [], f"вход, который дороже закрыть, чем открыть: {hunter.log}"
+
+
+# --- фильтр по стоимости выхода ---
+
+
+async def test_wide_book_pair_is_skipped_when_exit_cost_is_capped():
+    """Стоимость выхода уже вычтена из метрики — дело не в арифметике.
+
+    На широкой книге хуже всего известна именно цена выхода, и позицию по FET
+    вынесло стопом через девять секунд после входа не оттого, что рынок ушёл.
+    Ограничение отсекает такие пары до входа.
+    """
+    a = FakeExchange("binance", price=D("100.0"), tick=D("0.4"))   # широкий стакан
+    b = FakeExchange("aster", price=D("102.0"), tick=D("0.02"))
+    register_adapter("binance", a)
+    register_adapter("aster", b)
+
+    from app.scanner import scan
+
+    row = (await scan("binance", "aster", D("100"), symbols=["BTCUSDT"]))[0]
+    assert row.round_net_pct > D("0.5"), "без ограничения такой вход был бы взят"
+
+    hunter = await hunt(config(min_round_pct=D("0.5"), max_exit_cost_pct=D("0.05")))
+
+    assert hunter.shots == []
+    assert any("выход стоит" in line for line in hunter.log)
+
+
+async def test_narrow_book_pair_passes_the_same_cap():
+    a = FakeExchange("binance", price=D("100.0"), tick=D("0.01"))
+    b = FakeExchange("aster", price=D("101.0"), tick=D("0.01"))
+    register_adapter("binance", a)
+    register_adapter("aster", b)
+
+    hunter = await hunt(config(min_round_pct=D("0.5"), max_exit_cost_pct=D("0.05")))
+    assert hunter.shots, f"узкая книга под ограничение попадать не должна: {hunter.log}"
+
+
+# --- следопыт ---
+
+
+async def test_tracker_records_the_round_without_placing_orders(tmp_path):
+    from app import journal
+
+    journal.configure(tmp_path / "hunts.jsonl")
+    a, b = make_pair(spread="1.0")
+
+    hunter = await hunt(config(dry_run=True))
+
+    assert hunter.shots, "следопыт обязан находить входы"
+    assert a.orders == [] and b.orders == [], "ордеров быть не должно"
+
+    rounds = journal.load_rounds()
+    assert len(rounds) == 1
+    assert rounds[0].dry is True
+
+
+async def test_tracker_needs_no_margin(tmp_path):
+    """Следопыт ничего не занимает, поэтому проверка бюджета к нему не относится."""
+    from app import journal
+
+    journal.configure(tmp_path / "hunts.jsonl")
+    a, _ = make_pair(spread="1.0")
+
+    async def broke() -> dict:
+        return {"USDT": D("0")}
+
+    a.balance = broke
+
+    hunter = await hunt(config(dry_run=True, margin_per_position=D("1000")))
+
+    assert hunter.status is not HunterStatus.FAILED, hunter.log
+    assert hunter.shots
+
+
+async def test_tracker_closes_the_round_by_calculation(tmp_path):
+    """Круг следопыта закрывается схождением спреда, а не биржей.
+
+    Заходим на широком расхождении, потом цены сводим — закрытие обязано дать
+    плюс и сработать по тейку.
+    """
+    from app import journal
+
+    journal.configure(tmp_path / "hunts.jsonl")
+    a, b = make_pair(spread="2.0")
+
+    hunter = Hunter(id="tracker", config=config(dry_run=True, take_profit_pct=D("0.5")))
+    loop = HunterLoop(hunter)
+    task = asyncio.create_task(loop.run())
+    await asyncio.sleep(0.2)
+    assert hunter.busy, "вход должен был состояться"
+
+    b.price = a.price                       # спред схлопнулся
+    await asyncio.sleep(0.2)
+    loop.stop()
+    await task
+
+    closed = [r for r in journal.load_rounds() if r.is_closed]
+    assert closed, f"схождение обязано закрыть круг: {hunter.log}"
+    assert closed[0].dry is True
+    assert closed[0].net_usdt is not None and closed[0].net_usdt > 0
+    assert "вхолостую" in (closed[0].exit_reason or "")
+    assert hunter.busy == {}, "пара должна освободиться"
+
+
+async def test_paper_rounds_are_summed_apart_from_real_money(tmp_path):
+    """Смешать бумажные круги с настоящими значило бы приписать себе доход."""
+    from app import journal
+    from app.routers.hunter import history
+
+    journal.configure(tmp_path / "hunts.jsonl")
+
+    def add(round_id: str, dry: bool, net: str) -> None:
+        journal.record_entry(
+            round_id=round_id,
+            hunter_id="h",
+            symbol="BTCUSDT",
+            long_exchange="binance",
+            short_exchange="aster",
+            qty=D("1"),
+            leg_notional=D("100"),
+            leverage=3,
+            entry_net_pct=D("0.3"),
+            entry_gross_pct=D("0.46"),
+            dry=dry,
+        )
+        journal.record_exit(round_id=round_id, reason="тейк", filled=True, net_usdt=D(net))
+
+    add("real", False, "1")
+    add("paper", True, "50")
+
+    page = await history(limit=10)
+
+    assert page["summary"]["netUsdt"] == "1"
+    assert page["paperSummary"]["netUsdt"] == "50"
+
+
+async def test_stopped_tracker_does_not_leave_rounds_hanging(tmp_path):
+    """Бумажный круг некому досчитать, кроме того, кто его открыл.
+
+    Настоящий круг закроет сверка при старте — по бирже видно, что позиции
+    нет. Бумажного на бирже никогда не было, и сверка его не трогает.
+    """
+    from app import journal
+
+    journal.configure(tmp_path / "hunts.jsonl")
+    make_pair(spread="1.0")
+
+    hunter = await hunt(config(dry_run=True))
+
+    assert hunter.shots, "вход вхолостую должен был состояться"
+    assert hunter.busy == {}, "остановка обязана освободить пары"
+
+    rounds = journal.load_rounds()
+    assert all(r.is_closed for r in rounds)
+    assert all("не доигран" in (r.exit_reason or "") for r in rounds)
+    # Недоигранный круг — не выигрыш и не проигрыш
+    s = journal.summarize(rounds)
+    assert (s.wins, s.losses) == (0, 0)
+    assert s.unfilled == len(rounds)

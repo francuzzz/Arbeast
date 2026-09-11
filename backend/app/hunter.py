@@ -37,6 +37,7 @@ from .positions import spread_position
 from .protection import (
     GuardConfig,
     GuardStatus,
+    check_thresholds,
     get_guard,
     start_guard,
     stop_guard,
@@ -89,6 +90,20 @@ class HunterConfig:
     max_positions: int = 3
     order_style: OrderStyle = "IOC"
     max_slippage_pct: Decimal = Decimal("0.05")
+    # Следопыт: всё как на охоте, но вместо ордеров — запись в журнал. Нужен,
+    # чтобы проверять пороги и характеры, не платя за проверку. Метрика входа
+    # у нас однажды систематически врала целые сутки; такой прогон показал бы
+    # это за час и бесплатно.
+    dry_run: bool = False
+    # Не трогать пары, где обратный переход через спред дороже этого.
+    #
+    # Стоимость выхода уже вычтена из метрики круга, так что дело не в
+    # арифметике. Дело в том, что на широкой книге оценка выхода наименее
+    # надёжна: цена, по которой мы реально выйдем, известна хуже всего именно
+    # там, где спред широк. Позицию по FET вынесло стопом через девять секунд
+    # после входа не потому, что рынок ушёл, а потому что выход стоил дороже
+    # преимущества. Ограничение отсекает такие пары до входа.
+    max_exit_cost_pct: Decimal | None = None
     # Плечо задаётся всегда: без явной установки биржа возьмёт то, что осталось
     # в настройках символа (у Binance по умолчанию 20x), и размер позиции
     # перестал бы соответствовать заявленной марже.
@@ -194,6 +209,11 @@ class HunterShot:
     short_exchange: str
     job_id: str
     guard_id: str | None = None
+    # Ниже — то, что нужно только следопыту: закрытие бумажного круга считается
+    # арифметикой, и для неё нужны направление входа и комиссия круга.
+    direction: str = ""
+    fee_pct: Decimal = ZERO
+    dry: bool = False
 
 
 @dataclass
@@ -232,11 +252,15 @@ class HunterLoop:
         try:
             cfg.validate()
             hunter.note(
-                f"охота: за круг ≥ {cfg.min_round_pct}%, нога {cfg.leg_notional} USDT "
+                ("следопыт (вхолостую): " if cfg.dry_run else "охота: ")
+                + f"за круг ≥ {cfg.min_round_pct}%, нога {cfg.leg_notional} USDT "
                 f"при {cfg.leverage}x (маржа {cfg.margin_per_leg} USDT на ногу), "
                 f"не больше {cfg.max_positions} позиций"
+                + (f", выход не дороже {cfg.max_exit_cost_pct}%" if cfg.max_exit_cost_pct else "")
             )
-            await self._check_budget()
+            # Следопыту маржа не нужна: он ничего не занимает.
+            if not cfg.dry_run:
+                await self._check_budget()
 
             while not self._stop.is_set():
                 await self._release_finished()
@@ -256,6 +280,7 @@ class HunterLoop:
 
                 hunter.scanned_at = time.time()
                 hunter.best_now = rows[0] if rows else None
+                await self._review_paper(rows)
 
                 for row in rows:
                     if row.round_net_pct < cfg.min_round_pct:
@@ -267,8 +292,10 @@ class HunterLoop:
                 await self._sleep(cfg.poll_interval_sec)
             hunter.status = HunterStatus.STOPPED
             hunter.note("охота остановлена")
+            self._abandon_paper("следопыт остановлен")
         except asyncio.CancelledError:
             hunter.status = HunterStatus.STOPPED
+            self._abandon_paper("следопыт снят")
             raise
         except Exception as exc:
             hunter.status = HunterStatus.FAILED
@@ -323,6 +350,12 @@ class HunterLoop:
             # Спред красивый, но стакан не вмещает нужный объём — заходить нечем
             hunter.note(
                 f"{row.symbol}: за круг {row.round_net_pct:.4f}%, но стакан не вмещает объём"
+            )
+            return False
+        if cfg.max_exit_cost_pct is not None and row.exit_cost_pct > cfg.max_exit_cost_pct:
+            hunter.note(
+                f"{row.symbol}: за круг {row.round_net_pct:.4f}%, но выход стоит "
+                f"{row.exit_cost_pct:.4f}% при пределе {cfg.max_exit_cost_pct}%"
             )
             return False
         return True
@@ -387,6 +420,10 @@ class HunterLoop:
             hunter.note(f"{shot.symbol}: круг закрыт, итог {net:.4f} USDT — {reason}")
 
     def _still_busy(self, shot: HunterShot) -> bool:
+        # Бумажный круг закрывает `_review_paper`, а не таймауты задач: ни
+        # задачи, ни сторожа у него нет.
+        if shot.dry:
+            return True
         if shot.guard_id:
             guard = get_guard(shot.guard_id)
             if guard is not None and guard.status is GuardStatus.WATCHING:
@@ -412,12 +449,85 @@ class HunterLoop:
         # но и мгновенно перезаходить не стоит: даём спреду устояться.
         return time.time() - shot.ts < ENTRY_TIMEOUT_SEC
 
+    # --- следопыт ---
+
+    async def _review_paper(self, rows: list[ScanRow]) -> None:
+        """Считает, чем кончились бы круги следопыта, по свежему скану.
+
+        Закрытие — это те же сделки, что вход в обратную сторону, поэтому
+        результат круга равен спреду входа плюс спред обратной стороны сейчас,
+        минус комиссии. Дополнительных запросов к биржам не нужно: всё уже
+        принесено сканом.
+        """
+        cfg, hunter = self.cfg, self.hunter
+        open_paper = [s for s in hunter.busy.values() if s.dry]
+        if not open_paper:
+            return
+
+        by_symbol = {row.symbol: row for row in rows}
+        guard_cfg = GuardConfig(
+            symbol="",
+            take_profit_pct=cfg.take_profit_pct,
+            take_profit_usdt=cfg.take_profit_usdt,
+            stop_loss_pct=cfg.stop_loss_pct,
+            stop_loss_usdt=cfg.stop_loss_usdt,
+        )
+
+        for shot in open_paper:
+            row = by_symbol.get(shot.symbol)
+            if row is None:
+                continue
+            # Скан всегда показывает лучшую сторону. Если она совпала с нашим
+            # входом, закрытие — это обратная сторона; если рынок развернулся,
+            # лучшая сторона и есть наше закрытие.
+            close_pct = row.reverse_pct if row.direction == shot.direction else row.gross_pct
+            round_pct = shot.gross_pct + close_pct - shot.fee_pct
+            net_usdt = cfg.leg_notional * round_pct / Decimal(100)
+
+            reason = check_thresholds(guard_cfg, net_usdt, round_pct)
+            if reason is None:
+                continue
+
+            journal.record_exit(
+                round_id=shot.job_id,
+                reason=f"вхолостую: {reason}",
+                filled=True,
+                net_usdt=net_usdt,
+                realized_usdt=net_usdt,
+                funding_usdt=ZERO,
+                commissions={},
+            )
+            hunter.busy.pop(shot.symbol, None)
+            hunter.note(
+                f"{shot.symbol}: круг вхолостую закрыт, {net_usdt:.4f} USDT — {reason}"
+            )
+
+    def _abandon_paper(self, why: str) -> None:
+        """Закрывает недоигранные круги следопыта при остановке.
+
+        Настоящий круг досчитает сверка при старте — по бирже видно, что
+        позиции больше нет. Бумажный так не досчитать: позиции по нему не
+        существовало, и сверка его намеренно не трогает. Значит, закрыть его
+        должен тот, кто его открыл, иначе он навсегда останется «в позиции».
+
+        Итога у такого круга нет: он не выиграл и не проиграл, он не доигран.
+        """
+        for symbol, shot in list(self.hunter.busy.items()):
+            if not shot.dry:
+                continue
+            journal.record_exit(round_id=shot.job_id, reason=f"{why} — круг не доигран", filled=False)
+            self.hunter.busy.pop(symbol, None)
+
     # --- выстрел ---
 
     async def _shoot(self, row: ScanRow) -> None:
         hunter, cfg = self.hunter, self.cfg
         qty = row.qty
         parts = max(1, cfg.parts)
+
+        if cfg.dry_run:
+            self._shoot_dry(row)
+            return
 
         job = start_job(
             SpreadJobConfig(
@@ -490,6 +600,48 @@ class HunterLoop:
         shot.guard_id = guard.id
         hunter.note(f"{row.symbol}: защита {guard.id[:8]} поставлена")
 
+    def _shoot_dry(self, row: ScanRow) -> None:
+        """Выстрел следопыта: считаем и записываем, ордеров не ставим."""
+        hunter, cfg = self.hunter, self.cfg
+        round_id = uuid.uuid4().hex
+
+        shot = HunterShot(
+            ts=time.time(),
+            symbol=row.symbol,
+            net_pct=row.net_pct,
+            gross_pct=row.gross_pct,
+            qty=row.qty,
+            long_exchange=row.long_exchange,
+            short_exchange=row.short_exchange,
+            job_id=round_id,
+            direction=row.direction,
+            fee_pct=row.fee_pct,
+            dry=True,
+        )
+        hunter.busy[row.symbol] = shot
+        hunter.shots.append(shot)
+        del hunter.shots[:-MAX_EVENTS]
+
+        hunter.note(
+            f"{row.symbol}: вход вхолостую {row.qty} "
+            f"({row.long_exchange}→{row.short_exchange}), за круг {row.round_net_pct:.4f}%"
+        )
+        journal.record_entry(
+            round_id=round_id,
+            hunter_id=hunter.id,
+            symbol=row.symbol,
+            long_exchange=row.long_exchange,
+            short_exchange=row.short_exchange,
+            qty=row.qty,
+            leg_notional=cfg.leg_notional,
+            leverage=cfg.leverage,
+            entry_net_pct=row.net_pct,
+            entry_gross_pct=row.gross_pct,
+            entry_round_pct=row.round_net_pct,
+            dry=True,
+            ts=shot.ts,
+        )
+
     async def _sleep(self, seconds: float) -> None:
         try:
             await asyncio.wait_for(self._stop.wait(), timeout=seconds)
@@ -511,6 +663,12 @@ async def reconcile_rounds() -> int:
     closed = 0
     for r in journal.load_rounds():
         if r.is_closed:
+            continue
+        if r.dry:
+            # Круг следопыта закрывается расчётом, а не биржей. Позиции по нему
+            # никогда не было, и досчитывать его по начислениям нельзя — вышли
+            # бы чужие деньги, если по этой паре в это время шла настоящая
+            # торговля.
             continue
         try:
             pos = await spread_position(

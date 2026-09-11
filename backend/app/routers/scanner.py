@@ -27,6 +27,7 @@ def _row_json(r: ScanRow) -> dict:
         "netPct": str(r.net_pct),
         "exitCostPct": str(r.exit_cost_pct),
         "roundNetPct": str(r.round_net_pct),
+        "reversePct": str(r.reverse_pct),
         "funding24hPct": str(r.funding_24h_pct),
         "fillableQty": str(r.fillable_qty),
         "isFillable": r.is_fillable,

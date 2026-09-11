@@ -402,6 +402,8 @@ export interface ScanRow {
   netPct: string;
   exitCostPct: string;
   roundNetPct: string;
+  // Спред в обратную сторону: что дало бы немедленное закрытие
+  reversePct: string;
   funding24hPct: string;
   fillableQty: string;
   isFillable: boolean;
@@ -440,6 +442,9 @@ export interface Hunter {
   exchanges: [string, string];
   maxPositions: number;
   orderStyle: OrderStyle;
+  // Следопыт: считает и пишет в журнал, ордеров не ставит
+  dryRun: boolean;
+  maxExitCostPct: string | null;
   takeProfitPct: string | null;
   takeProfitUsdt: string | null;
   stopLossPct: string | null;
@@ -464,6 +469,8 @@ export interface HunterRequest {
   maxPositions?: number;
   orderStyle?: OrderStyle;
   maxSlippagePct?: string;
+  dryRun?: boolean;
+  maxExitCostPct?: string | null;
   leverage?: number;
   maxLeverage?: number;
   parts?: number;
@@ -511,6 +518,8 @@ export interface HuntRound {
   exitTs: number | null;
   exitReason: string | null;
   isClosed: boolean;
+  // Круг следопыта: посчитан, но ордеров не было
+  dry: boolean;
   filled: boolean;
   durationSec: number | null;
   // null, если итог не удалось посчитать (биржа не ответила) или вход не состоялся
@@ -537,6 +546,8 @@ export interface HuntSummary {
 export interface HuntHistory {
   rounds: HuntRound[];
   summary: HuntSummary;
+  // Круги следопыта считаются отдельно — складывать их с настоящими нельзя
+  paperSummary: HuntSummary;
 }
 
 export interface AlertHit {

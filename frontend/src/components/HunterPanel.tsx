@@ -61,7 +61,7 @@ function History({ onPickSymbol }: { onPickSymbol: (s: string) => void }) {
   const hist = usePolling<HuntHistory>(() => api.hunterHistory(100), 5000, []);
   const data = hist.data;
 
-  if (!data || data.summary.rounds === 0) {
+  if (!data || data.summary.rounds + data.paperSummary.rounds === 0) {
     return (
       <div className="px-3 py-4 border-t border-bg-border text-xs text-text-faint">
         {hist.error ?? "История охоты пуста — охотник ещё не делал входов."}
@@ -70,7 +70,9 @@ function History({ onPickSymbol }: { onPickSymbol: (s: string) => void }) {
   }
 
   const s = data.summary;
+  const paper = data.paperSummary;
   const net = parseFloat(s.netUsdt);
+  const paperNet = parseFloat(paper.netUsdt);
   const otherFees = Object.entries(s.commissions).filter(([a]) => a !== "USDT");
 
   return (
@@ -121,6 +123,25 @@ function History({ onPickSymbol }: { onPickSymbol: (s: string) => void }) {
             в позиции в среднем <span className="num text-text">{dur(s.avgDurationSec)}</span>
           </div>
         </div>
+
+        {/* Итог следопыта стоит отдельно и не складывается с настоящим: это
+            расчёт, а не деньги. */}
+        {paper.rounds > 0 && (
+          <div className="text-xs leading-relaxed border-l border-bg-border pl-4">
+            <div className="text-[11px] text-accent uppercase tracking-wide">следопыт</div>
+            <div>
+              <span className={`num ${paperNet >= 0 ? "text-up" : "text-down"}`}>
+                {paperNet >= 0 ? "+" : ""}
+                {n(paper.netUsdt, 2)} USDT
+              </span>
+              <span className="text-text-faint"> вхолостую</span>
+            </div>
+            <div className="text-text-faint">
+              кругов <span className="num text-text-dim">{paper.rounds}</span> ·{" "}
+              <span className="num text-text-dim">{pct(paper.winRatePct, 0)}</span> удачных
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="overflow-x-auto">
@@ -168,6 +189,14 @@ function Row({
         <button onClick={() => onPickSymbol(r.symbol)} className="hover:text-accent">
           {r.symbol}
         </button>
+        {r.dry && (
+          <span
+            className="ml-1.5 text-[10px] text-accent border border-accent/40 rounded px-1"
+            title="круг следопыта: посчитан, ордеров не было"
+          >
+            вхолостую
+          </span>
+        )}
       </td>
       <td className="py-1.5 text-text-dim">
         {exLabel(r.longExchange)} → {exLabel(r.shortExchange)}
@@ -225,7 +254,13 @@ function Hunting({
     <div className="flex flex-col">
       <div className="px-3 py-2.5 border-b border-bg-border flex items-center gap-5 flex-wrap">
         <div>
-          <div className="text-[11px] text-text-faint uppercase tracking-wide">охота идёт</div>
+          <div className="text-[11px] uppercase tracking-wide">
+            {hunter.dryRun ? (
+              <span className="text-accent">следопыт — ордеров нет</span>
+            ) : (
+              <span className="text-text-faint">охота идёт</span>
+            )}
+          </div>
           <div className="text-sm">
             за круг ≥ <span className="num text-accent">{pct(hunter.minRoundPct, 2)}</span>
             <span className="text-text-faint"> · нога </span>
@@ -235,8 +270,23 @@ function Hunting({
           </div>
           <div className="text-[11px] text-text-faint">
             {exLabel(hunter.exchanges[0])} ⇄ {exLabel(hunter.exchanges[1])} · до{" "}
-            <span className="num">{hunter.maxPositions}</span> позиций · маржа под план{" "}
-            <span className="num">{n(hunter.marginBudgetPerExchange, 0)} USDT</span> на биржу
+            <span className="num">{hunter.maxPositions}</span> позиций
+            {hunter.dryRun ? (
+              " · маржа не занимается"
+            ) : (
+              <>
+                {" "}
+                · маржа под план{" "}
+                <span className="num">{n(hunter.marginBudgetPerExchange, 0)} USDT</span> на биржу
+              </>
+            )}
+            {hunter.maxExitCostPct && (
+              <>
+                {" "}
+                · выход не дороже{" "}
+                <span className="num">{pct(hunter.maxExitCostPct, 2)}</span>
+              </>
+            )}
           </div>
         </div>
 
@@ -266,18 +316,20 @@ function Hunting({
             disabled={busy}
             className="text-xs px-3 py-1 rounded border border-down/40 text-down hover:bg-down/10 disabled:opacity-50"
           >
-            Прекратить охоту
+            {hunter.dryRun ? "Остановить следопыта" : "Прекратить охоту"}
           </button>
           {/* Снять сторожей вместе с охотой просят редко: обычно уже набранные
               позиции должны остаться под защитой. */}
-          <button
-            onClick={() => stop(true)}
-            disabled={busy}
-            className="text-xs px-3 py-1 rounded border border-bg-border text-text-faint hover:text-text disabled:opacity-50"
-            title="остановить и снять защиту с уже открытых позиций"
-          >
-            и снять защиту
-          </button>
+          {!hunter.dryRun && (
+            <button
+              onClick={() => stop(true)}
+              disabled={busy}
+              className="text-xs px-3 py-1 rounded border border-bg-border text-text-faint hover:text-text disabled:opacity-50"
+              title="остановить и снять защиту с уже открытых позиций"
+            >
+              и снять защиту
+            </button>
+          )}
         </div>
       </div>
 
@@ -330,6 +382,8 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
   const [maxPositions, setMaxPositions] = useState("3");
   const [orderStyle, setOrderStyle] = useState<OrderStyle>("IOC");
   const [maxSlippagePct, setMaxSlippagePct] = useState("0.05");
+  const [dryRun, setDryRun] = useState(false);
+  const [maxExitCostPct, setMaxExitCostPct] = useState("0.10");
   const [takeProfitUsdt, setTakeProfitUsdt] = useState("");
   const [takeProfitPct, setTakeProfitPct] = useState("0.20");
   const [stopLossUsdt, setStopLossUsdt] = useState("");
@@ -376,6 +430,8 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
         maxPositions: positions,
         orderStyle,
         maxSlippagePct,
+        dryRun,
+        maxExitCostPct: maxExitCostPct.trim() || null,
         leverage: lev,
         maxLeverage: maxLev,
         takeProfitPct: takeProfitPct.trim() || null,
@@ -401,6 +457,19 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
           <input
             value={minRoundPct}
             onChange={(e) => setMinRoundPct(decimalInput(e.target.value))}
+            className={inputCls}
+            inputMode="decimal"
+          />
+        </Field>
+
+        <Field
+          label="выход не дороже, %"
+          hint="пропускать пары с широкой книгой"
+        >
+          <input
+            value={maxExitCostPct}
+            onChange={(e) => setMaxExitCostPct(decimalInput(e.target.value))}
+            placeholder="без предела"
             className={inputCls}
             inputMode="decimal"
           />
@@ -439,6 +508,13 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
         <div className="text-[11px] text-text-faint mt-2 leading-relaxed">
           {exLabel(exchangeA)} ⇄ {exLabel(exchangeB)}, все общие пары. Спред живёт секунды,
           поэтому порог проверяется ещё раз в момент постановки ордеров.
+        </div>
+        {/* Стоимость выхода уже вычтена из метрики круга. Ограничение нужно не
+            ради арифметики, а потому что на широкой книге хуже всего известна
+            именно цена выхода. */}
+        <div className="text-[11px] text-text-faint mt-1.5 leading-relaxed">
+          На широкой книге цена выхода известна хуже всего — там позиция и уходит в
+          стоп через секунды после входа.
         </div>
       </Block>
 
@@ -560,13 +636,36 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
 
       {/* ----------------------------- запуск ----------------------------- */}
       <div className="col-span-3 flex items-center gap-3 flex-wrap border-t border-bg-border pt-3">
+        <label className="flex items-center gap-2 text-xs cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={dryRun}
+            onChange={(e) => setDryRun(e.target.checked)}
+            className="accent-accent"
+          />
+          <span className={dryRun ? "text-accent" : "text-text-dim"}>
+            следопыт — считать, но не торговать
+          </span>
+        </label>
+
         <button
           onClick={start}
-          disabled={busy || !hasExit || levTooHigh || shortOfOne}
-          className="text-sm px-4 py-1.5 rounded border border-up/50 text-up hover:bg-up/10 disabled:opacity-40"
+          disabled={busy || !hasExit || levTooHigh || (!dryRun && shortOfOne)}
+          className={`text-sm px-4 py-1.5 rounded border disabled:opacity-40 ${
+            dryRun
+              ? "border-accent/50 text-accent hover:bg-accent/10"
+              : "border-up/50 text-up hover:bg-up/10"
+          }`}
         >
-          {busy ? "запускаю…" : "Начать охоту"}
+          {busy ? "запускаю…" : dryRun ? "Пустить следопыта" : "Начать охоту"}
         </button>
+
+        {dryRun && (
+          <span className="text-[11px] text-text-faint max-w-md leading-relaxed">
+            Ордеров не будет. Круги пишутся в журнал отдельным итогом — так можно
+            проверить порог и характер, ничего не заплатив за проверку.
+          </span>
+        )}
 
         {!hasExit && (
           <span className="text-xs text-down">
@@ -578,12 +677,12 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
             плечо {lev}x выше собственного потолка {maxLev}x
           </span>
         )}
-        {shortOfOne && (
+        {!dryRun && shortOfOne && (
           <span className="text-xs text-down">
             свободной маржи меньше, чем нужно на одну ногу ({n(marginPerLeg, 0)} USDT)
           </span>
         )}
-        {!shortOfOne && shortOfPlan && (
+        {!dryRun && !shortOfOne && shortOfPlan && (
           <span className="text-xs text-accent">
             маржи хватит на {Math.floor(freeMin / marginPerLeg)} позиций из {positions}
           </span>

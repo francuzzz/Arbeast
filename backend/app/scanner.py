@@ -59,6 +59,10 @@ class ScanRow:
     # не учитывает, а платить придётся
     exit_cost_pct: Decimal
     round_net_pct: Decimal
+    # Спред в обратную сторону прямо сейчас — то, что дало бы немедленное
+    # закрытие позиции, открытой в `direction`. Нужен, чтобы считать круг по
+    # уже открытой (в том числе бумажной) позиции, не спрашивая биржи заново.
+    reverse_pct: Decimal
     funding_24h_pct: Decimal
     fillable_qty: Decimal
     source: str
@@ -156,6 +160,9 @@ async def _scan_one(
 
     quote = await quote_spread(symbol, exchange_a, exchange_b, qty)
     side: SpreadSide = quote.best
+    # Закрытие — это те же сделки, что вход в противоположную сторону:
+    # длинную ногу продаём, короткую выкупаем.
+    reverse: SpreadSide = next(s for s in quote.sides if s.direction != side.direction)
 
     ref = None
     if reference and reference not in (exchange_a, exchange_b):
@@ -173,6 +180,7 @@ async def _scan_one(
         net_pct=side.net_spread_pct,
         exit_cost_pct=side.exit_cost_pct,
         round_net_pct=side.round_net_pct,
+        reverse_pct=reverse.spread_pct,
         funding_24h_pct=side.funding_24h_pct,
         fillable_qty=side.fillable_qty,
         source=quote.a.source if quote.a.source == quote.b.source else "mixed",

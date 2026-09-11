@@ -44,6 +44,9 @@ class Round:
     # Спред за круг на входе. None у записей, сделанных до появления метрики:
     # переписывать историю задним числом нельзя, там его никто не считал.
     entry_round_pct: Decimal | None = None
+    # Круг следопыта: всё посчитано, но ордеров не было. Такие круги нельзя
+    # складывать с настоящими — иначе итог журнала превращается в выдумку.
+    dry: bool = False
     # Заполняется при закрытии круга
     exit_ts: float | None = None
     exit_reason: str | None = None
@@ -69,6 +72,9 @@ class HuntSummary:
     Считается только по закрытым и состоявшимся кругам: незакрытый круг ещё
     ничего не заработал, а несостоявшийся вход не является ни выигрышем, ни
     проигрышем — он просто не случился.
+
+    Настоящие круги и круги следопыта суммируются раздельно: смешать их
+    значило бы приписать себе деньги, которых не было.
     """
 
     rounds: int = 0
@@ -136,6 +142,7 @@ def record_entry(
     entry_net_pct: Decimal,
     entry_gross_pct: Decimal,
     entry_round_pct: Decimal | None = None,
+    dry: bool = False,
     ts: float | None = None,
 ) -> None:
     _append(
@@ -153,6 +160,7 @@ def record_entry(
             "netPct": str(entry_net_pct),
             "grossPct": str(entry_gross_pct),
             "roundPct": str(entry_round_pct) if entry_round_pct is not None else None,
+            "dry": dry,
         }
     )
 
@@ -220,6 +228,7 @@ def load_rounds(limit: int | None = None) -> list[Round]:
                     entry_net_pct=Decimal(event["netPct"]),
                     entry_gross_pct=Decimal(event["grossPct"]),
                     entry_round_pct=_dec(event.get("roundPct")),
+                    dry=bool(event.get("dry")),
                 )
             elif event.get("event") == "exit":
                 found = rounds.get(event["id"])
