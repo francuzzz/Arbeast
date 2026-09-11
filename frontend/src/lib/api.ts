@@ -649,13 +649,21 @@ export const api = {
   stopAlert: (id: string) =>
     request<{ stopped: string }>(`/scanner/alerts/${id}/stop`, { method: "POST" }),
 
-  spreadHistory: (params: { symbol: string; a: string; b: string; minutes: number }) => {
+  // sinceMs — догрузка: без него график каждый опрос забирал всё окно заново
+  spreadHistory: (params: {
+    symbol: string;
+    a: string;
+    b: string;
+    minutes: number;
+    sinceMs?: number;
+  }) => {
     const q = new URLSearchParams({
       symbol: params.symbol,
       a: params.a,
       b: params.b,
       minutes: String(params.minutes),
     });
+    if (params.sinceMs) q.set("sinceMs", String(params.sinceMs));
     return request<SpreadHistory>(`/spread/history?${q.toString()}`);
   },
 

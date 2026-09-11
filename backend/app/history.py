@@ -128,9 +128,15 @@ def series(
     exchange_a: str = "binance",
     exchange_b: str = "aster",
     minutes: float = 15.0,
-    limit: int = 900,
+    limit: int = 400,
+    since_ms: int | None = None,
 ) -> list[SpreadPoint]:
     """Точки за последние `minutes`, старые первыми.
+
+    `since_ms` отдаёт только то, чего у спрашивающего ещё нет. Без него график
+    каждые полторы секунды забирал всё окно заново — двести килобайт на опрос,
+    восемь мегабайт в минуту, и вкладка выедала память до отказа. Догрузка
+    превращает это в несколько точек за раз.
 
     При длинном окне точек накапливается больше, чем нужно графику, поэтому
     ряд прореживается равномерно: терять хвост нельзя — именно там «сейчас».
@@ -141,8 +147,14 @@ def series(
         return []
     _series.move_to_end(key)
 
-    since = time.time() - min(minutes * 60, MAX_AGE_SEC)
-    points = [p for p in bucket if p.ts >= since]
+    cutoff = time.time() - min(minutes * 60, MAX_AGE_SEC)
+    points = [p for p in bucket if p.ts >= cutoff]
+    if since_ms is not None:
+        # Сравниваем в тех же единицах, в которых отдали: клиент присылает
+        # обратно наше же целое число миллисекунд, дробная часть отброшена. По
+        # дробной секунде пограничная точка проходила бы фильтр каждый раз и
+        # дублировалась в графике.
+        points = [p for p in points if int(p.ts * 1000) > since_ms]
     if len(points) <= limit:
         return points
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   Area,
   CartesianGrid,
@@ -12,7 +12,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { api, type HuntHistory, type SpreadHistory, type Hunter } from "../lib/api";
+import { api, type HuntHistory, type SpreadHistoryPoint, type Hunter } from "../lib/api";
 import { usePolling } from "../hooks/usePolling";
 import { exLabel, fmtTime, n, pct } from "../lib/format";
 
@@ -32,7 +32,9 @@ import { exLabel, fmtTime, n, pct } from "../lib/format";
  * комиссии). Пока лента внутри полосы — входить не во что, сколько бы ни
  * показывал валовый спред. Вылезла наружу — появился запас, и он подсвечен.
  */
-export function SpreadChart({
+const EMPTY: SpreadHistoryPoint[] = [];
+
+function SpreadChartInner({
   symbol,
   exchangeA,
   exchangeB,
@@ -43,11 +45,63 @@ export function SpreadChart({
 }) {
   const [minutes, setMinutes] = useState(15);
 
-  const hist = usePolling<SpreadHistory>(
-    () => api.spreadHistory({ symbol, a: exchangeA, b: exchangeB, minutes }),
-    1500,
-    [symbol, exchangeA, exchangeB, minutes]
-  );
+  // История догружается, а не перекачивается целиком. Первый вариант забирал
+  // всё окно каждые полторы секунды — двести килобайт на опрос, восемь
+  // мегабайт в минуту, и вкладка падала с Out of Memory. Поэтому здесь не
+  // usePolling: он заменяет данные целиком, а нам нужно их накапливать.
+  // Ключ ряда хранится вместе с точками, а не сбрасывается отдельным вызовом:
+  // при смене пары старые точки не должны мелькнуть под новым заголовком.
+  const seriesKey = `${symbol}|${exchangeA}|${exchangeB}|${minutes}`;
+  const [series, setSeries] = useState<{ key: string; points: SpreadHistoryPoint[] }>({
+    key: "",
+    points: [],
+  });
+  const [histError, setHistError] = useState<string | null>(null);
+  // Пока ряд не совпал с ключом, отдаём одну и ту же пустышку: новый массив
+  // на каждый рендер заставлял бы useMemo пересчитываться вхолостую.
+  const raw = series.key === seriesKey ? series.points : EMPTY;
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let since = 0;
+    let buffer: SpreadHistoryPoint[] = [];
+
+    async function tick() {
+      try {
+        const data = await api.spreadHistory({
+          symbol,
+          a: exchangeA,
+          b: exchangeB,
+          minutes,
+          sinceMs: since || undefined,
+        });
+        if (!cancelled) {
+          if (data.points.length) {
+            since = data.points[data.points.length - 1].t;
+            buffer = buffer.concat(data.points);
+          }
+          // Окно скользит: без обрезки массив рос бы без конца, и мы бы просто
+          // перенесли утечку с сети на клиент.
+          const cutoff = Date.now() - minutes * 60_000;
+          const from = buffer.findIndex((p) => p.t >= cutoff);
+          if (from > 0) buffer = buffer.slice(from);
+          setSeries({ key: seriesKey, points: buffer });
+          setHistError(null);
+        }
+      } catch (e) {
+        if (!cancelled) setHistError((e as Error).message);
+      } finally {
+        if (!cancelled) timer = setTimeout(tick, 2000);
+      }
+    }
+
+    tick();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [symbol, exchangeA, exchangeB, minutes, seriesKey]);
   // Порог берём у работающего охотника, а не спрашиваем отдельно: на графике
   // должна стоять та черта, по которой на самом деле принимается решение.
   const hunters = usePolling<Hunter[]>(() => api.listHunters(), 5000, []);
@@ -58,8 +112,7 @@ export function SpreadChart({
   );
 
   const rows = useMemo(() => {
-    const points = hist.data?.points ?? [];
-    return points.map((p) => {
+    return raw.map((p) => {
       const div = parseFloat(p.divPct);
       const cost = parseFloat(p.costPct);
       const fee = parseFloat(p.feePct);
@@ -73,7 +126,7 @@ export function SpreadChart({
         be: 2 * cost + fee,
       };
     });
-  }, [hist.data]);
+  }, [raw]);
 
   // Порог окупаемости берём медианой за окно, и дальше он один на всё: полоса,
   // подпись, подсветка, счёт эпизодов. По-тиковый порог скачет вместе с шириной
@@ -199,7 +252,7 @@ export function SpreadChart({
       <div className="flex-1 min-h-[160px]">
         {points.length < 2 ? (
           <div className="h-full flex items-center justify-center text-xs text-text-faint">
-            {hist.error ?? "копим историю спреда…"}
+            {histError ?? "копим историю спреда…"}
           </div>
         ) : (
           <ResponsiveContainer width="100%" height="100%">
@@ -338,6 +391,15 @@ export function SpreadChart({
     </div>
   );
 }
+
+/** График живёт своими данными, а всё состояние опроса — в `App`.
+ *
+ * Без memo тик котировки раз в 600 мс перерисовывал и график: recharts заново
+ * строил шкалы и пути, хотя данные графика меняются раз в две секунды. Пропсы
+ * здесь три строки, так что сравнение дешёвое, а экономия — вся тяжёлая
+ * перерисовка.
+ */
+export const SpreadChart = memo(SpreadChartInner);
 
 type Point = { t: number; div: number; be: number };
 

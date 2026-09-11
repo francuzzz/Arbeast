@@ -85,14 +85,24 @@ async def quote(
     }
 
 
+# Деление Decimal даёт 28 значащих цифр, и точка весила 232 байта вместо
+# восьмидесяти. Графику хватает шести знаков после запятой: на оси всё равно
+# три, а решение о входе принимается не по этим числам.
+_PLACES = Decimal("0.000001")
+
+
+def _num(value: Decimal) -> str:
+    return str(value.quantize(_PLACES))
+
+
 def _point_json(p: SpreadPoint) -> dict:
     return {
         "t": int(p.ts * 1000),
-        "divPct": str(p.div_pct),
-        "costPct": str(p.cost_pct),
-        "feePct": str(p.fee_pct),
-        "grossPct": str(p.gross_pct),
-        "roundNetPct": str(p.round_net_pct),
+        "divPct": _num(p.div_pct),
+        "costPct": _num(p.cost_pct),
+        "feePct": _num(p.fee_pct),
+        "grossPct": _num(p.gross_pct),
+        "roundNetPct": _num(p.round_net_pct),
     }
 
 
@@ -102,13 +112,17 @@ async def history(
     a: str = "binance",
     b: str = "aster",
     minutes: float = Query(default=15.0, gt=0, le=360),
+    sinceMs: int | None = Query(default=None, ge=0),
 ) -> dict:
     """Как расходился и сходился спред по паре.
 
     Величины по лучшим ценам стакана и потому не зависят от объёма: график
     показывает рынок, а не конкретную заявку.
+
+    `sinceMs` — догрузка: отдаём только точки свежее указанной. Первый запрос
+    забирает окно целиком, дальше идут считаные точки.
     """
-    points = series(symbol.upper(), a, b, minutes)
+    points = series(symbol.upper(), a, b, minutes, since_ms=sinceMs)
     return {
         "symbol": symbol.upper(),
         "exchanges": [a, b],

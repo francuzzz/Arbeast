@@ -124,3 +124,55 @@ async def test_pair_count_is_bounded():
         history.record(quote)
 
     assert len(history._series) <= history.MAX_PAIRS
+
+
+def test_incremental_fetch_returns_only_what_is_new():
+    """Догрузка: график каждые полторы секунды забирал всё окно заново.
+
+    Двести килобайт на опрос, восемь мегабайт в минуту — вкладка выедала
+    память до отказа. Отдаём только то, чего у спрашивающего ещё нет.
+    """
+    now = time.time()
+    key = ("BTCUSDT", "binance", "aster")
+    history._series[key] = history.deque(
+        history.SpreadPoint(ts=now - 60 + i, div_pct=D(i), cost_pct=D("0"), fee_pct=D("0"))
+        for i in range(60)
+    )
+
+    whole = history.series("BTCUSDT", "binance", "aster", minutes=5)
+    assert len(whole) == 60
+
+    edge_ms = int(whole[-3].ts * 1000)
+    tail = history.series("BTCUSDT", "binance", "aster", minutes=5, since_ms=edge_ms)
+
+    assert len(tail) == 2, "ровно то, что появилось после указанной точки"
+    assert tail[0].ts > whole[-3].ts, "сама граница повторно не отдаётся"
+    assert tail[-1].div_pct == whole[-1].div_pct
+
+
+def test_incremental_fetch_still_respects_the_window():
+    """Догрузка не должна воскрешать точки старше окна."""
+    now = time.time()
+    key = ("BTCUSDT", "binance", "aster")
+    history._series[key] = history.deque(
+        [
+            history.SpreadPoint(ts=now - 3600, div_pct=D("1"), cost_pct=D("0"), fee_pct=D("0")),
+            history.SpreadPoint(ts=now - 5, div_pct=D("2"), cost_pct=D("0"), fee_pct=D("0")),
+        ]
+    )
+
+    got = history.series("BTCUSDT", "binance", "aster", minutes=1, since_ms=0)
+    assert [p.div_pct for p in got] == [D("2")]
+
+
+async def test_point_json_is_rounded_for_the_wire():
+    """Деление Decimal даёт 28 значащих цифр — графику это лишний вес."""
+    from app.routers.spread import _point_json
+
+    make_pair()
+    await quote_spread("BTCUSDT", "binance", "aster", D("1"))
+    point = history.series("BTCUSDT", "binance", "aster")[0]
+
+    wire = _point_json(point)
+    assert len(wire["divPct"].split(".")[1]) == 6
+    assert len(str(point.div_pct).split(".")[1]) > 6, "в самой точке точность не режем"
