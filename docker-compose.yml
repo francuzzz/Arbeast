@@ -1,10 +1,37 @@
+# Запуск: docker compose up -d --build
+# Открыть: http://localhost:4460/?token=<WEB_TOKEN из .env>
+
 services:
   backend:
     build: ./backend
-    ports:
-      - "4460:8000"
+    # Ключи приезжают переменными окружения. Файл .env внутрь не кладём: в
+    # образе ему делать нечего, а pydantic-settings читает окружение и без него.
+    env_file: .env
     volumes:
-      - ./backend:/app
-    env_file:
-      - .env
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+      # Журнал охоты должен пережить пересборку образа, и смотреть его удобнее
+      # с хоста — это те же данные, что при локальном запуске.
+      - ./backend/data:/app/data
+    healthcheck:
+      # curl в slim-образе нет, а python есть.
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  web:
+    build: ./frontend
+    ports:
+      # Единственная дверь наружу: nginx отдаёт интерфейс и он же проксирует
+      # /api в бэкенд. Порт бэкенда не публикуем — торговые ручки не должны
+      # торчать в сеть отдельно от токена.
+      - "4460:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
