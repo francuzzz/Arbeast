@@ -93,6 +93,14 @@ export function PnlHistory({ jobs, exchangeA, exchangeB, symbol }: Props) {
               Object.entries(d.commissionByAsset).map(([asset, amount]) => (
                 <div key={asset} className="num text-sm mt-0.5 text-down">
                   {n(amount, 4)} <span className="text-text-faint text-xs">{asset}</span>
+                  {/* Токен биржи сразу показываем и в деньгах: иначе расход
+                      выглядит абстрактной цифрой рядом с долларами. */}
+                  {asset !== "USDT" && d.rates[asset] && (
+                    <span className="text-text-faint text-xs">
+                      {" ≈ "}
+                      {n(parseFloat(amount) * parseFloat(d.rates[asset]), 4)} USDT
+                    </span>
+                  )}
                 </div>
               ))
             )
@@ -102,9 +110,20 @@ export function PnlHistory({ jobs, exchangeA, exchangeB, symbol }: Props) {
         </div>
       </div>
 
-      {d && Object.keys(d.commissionByAsset).some((a) => a !== "USDT") && (
+      {d && parseFloat(d.commissionConverted) !== 0 && (
         <div className="px-3 py-1.5 text-[11px] text-text-faint border-b border-bg-border">
-          Комиссия в токене биржи в итог по USDT не входит — сложить их без курса нельзя.
+          Комиссия в токене биржи пересчитана в USDT по текущему курсу (
+          {Object.entries(d.rates).map(([a, v]) => `${a} ${n(v, 4)}`).join(", ")}
+          ) и входит в итог: <span className="num text-down">{n(d.commissionConverted, 4)} USDT</span>.
+          Курс берётся на момент запроса, а не на момент списания — исторических цен у
+          нас нет.
+        </div>
+      )}
+      {d && Object.keys(d.commissionUnpriced).length > 0 && (
+        <div className="px-3 py-1.5 text-[11px] text-down border-b border-bg-border">
+          Не удалось узнать курс:{" "}
+          {Object.entries(d.commissionUnpriced).map(([a, v]) => `${n(v, 4)} ${a}`).join(", ")} —
+          этот расход в итог не вошёл.
         </div>
       )}
 

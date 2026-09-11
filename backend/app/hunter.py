@@ -415,6 +415,7 @@ class HunterLoop:
             realized_usdt=realized,
             funding_usdt=funding,
             commissions=commissions,
+            foreign_fees_included=net is not None,
         )
         if net is not None:
             hunter.note(f"{shot.symbol}: круг закрыт, итог {net:.4f} USDT — {reason}")
@@ -705,6 +706,7 @@ async def reconcile_rounds() -> int:
             realized_usdt=report.realized if report else None,
             funding_usdt=report.funding if report else None,
             commissions=report.commission_by_asset if report else None,
+            foreign_fees_included=report is not None,
             ts=exit_ts,
         )
         closed += 1

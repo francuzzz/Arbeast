@@ -17,7 +17,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from .exchanges import ExchangeError, Income, get_adapter
+from .exchanges import ExchangeError, Income, get_adapter, list_adapters
 
 ZERO = Decimal(0)
 HOUR_MS = 60 * 60 * 1000
@@ -25,6 +25,46 @@ HOUR_MS = 60 * 60 * 1000
 REALIZED = "REALIZED_PNL"
 COMMISSION = "COMMISSION"
 FUNDING = "FUNDING_FEE"
+
+# Курс токена держим недолгим кэшем: отчёт опрашивается часто, а за несколько
+# секунд цена не меняет итог.
+PRICE_TTL_SEC = 30.0
+_price_cache: dict[str, tuple[float, Decimal]] = {}
+
+
+async def asset_price(exchange: str | None, asset: str, quote: str) -> Decimal | None:
+    """Сколько стоит один `asset` в валюте котировки. None — курса не нашлось.
+
+    Aster списывает комиссию собственным токеном, а не USDT, и без пересчёта
+    она не попадала в итог вовсе: за сутки это 7.7 ASTER при цене 0.69, то есть
+    5.3 USDT — четверть показанной прибыли.
+
+    Курс берём сначала на той бирже, которая комиссию и списала: её цена ближе
+    всего к тому, во что реально обошёлся токен. Не нашлось — спрашиваем
+    остальные.
+    """
+    if asset == quote:
+        return Decimal(1)
+
+    symbol = f"{asset}{quote}"
+    hit = _price_cache.get(symbol)
+    now = time.time()
+    if hit and now - hit[0] < PRICE_TTL_SEC:
+        return hit[1]
+
+    names = ([exchange] if exchange else []) + [
+        n for n in list_adapters() if n != exchange
+    ]
+    for name in names:
+        try:
+            price = (await get_adapter(name).ticker(symbol)).price
+        except ExchangeError:
+            # Инструмента на этой площадке нет — спрашиваем следующую
+            continue
+        if price > 0:
+            _price_cache[symbol] = (now, price)
+            return price
+    return None
 
 
 @dataclass
@@ -35,6 +75,9 @@ class LegPnl:
     funding: Decimal = ZERO
     # Комиссии разложены по активам: на Aster они списываются в токене ASTER
     commission: dict[str, Decimal] = field(default_factory=lambda: defaultdict(Decimal))
+    # Курс каждого чужого актива к валюте котировки на момент запроса отчёта.
+    # Актива без курса здесь не будет — такую комиссию пересчитать не вышло.
+    rates: dict[str, Decimal] = field(default_factory=dict)
     rows: list[Income] = field(default_factory=list)
 
     @property
@@ -43,14 +86,41 @@ class LegPnl:
         return self.commission.get(self.quote, ZERO)
 
     @property
+    def commission_converted(self) -> Decimal:
+        """Комиссии в чужих активах, пересчитанные в валюту котировки.
+
+        Курс берётся текущий, а не тот, что был в момент списания: исторических
+        цен у нас нет, а комиссии капают в течение всего периода. Для токена,
+        который за сутки ходит на проценты, погрешность мала рядом с тем, что
+        было раньше, — а раньше эта статья расходов не учитывалась совсем.
+        """
+        return sum(
+            (
+                amount * self.rates[asset]
+                for asset, amount in self.commission.items()
+                if asset != self.quote and asset in self.rates
+            ),
+            ZERO,
+        )
+
+    @property
+    def commission_unpriced(self) -> dict[str, Decimal]:
+        """Комиссии, для которых курса не нашлось. В итог они не входят."""
+        return {
+            asset: amount
+            for asset, amount in self.commission.items()
+            if asset != self.quote and asset not in self.rates
+        }
+
+    @property
     def net_quote(self) -> Decimal:
-        """Итог в валюте котировки: PnL + фандинг + комиссии.
+        """Итог в валюте котировки: PnL + фандинг + все комиссии.
 
         Комиссия приходит от биржи уже со знаком минус, поэтому её прибавляют,
         а не вычитают. Вычитание давало обратный эффект — расходы увеличивали
         показанную прибыль.
         """
-        return self.realized + self.funding + self.commission_quote
+        return self.realized + self.funding + self.commission_quote + self.commission_converted
 
 
 @dataclass
@@ -76,11 +146,34 @@ class PnlReport:
         return dict(total)
 
     @property
-    def net(self) -> Decimal:
-        """Итог в валюте котировки.
+    def commission_converted(self) -> Decimal:
+        return sum((leg.commission_converted for leg in self.legs), ZERO)
 
-        Комиссии, списанные в других активах, сюда не входят — их нельзя
-        сложить с USDT без курса. Они отдаются отдельно, чтобы цифра не врала.
+    @property
+    def commission_unpriced(self) -> dict[str, Decimal]:
+        total: dict[str, Decimal] = defaultdict(Decimal)
+        for leg in self.legs:
+            for asset, amount in leg.commission_unpriced.items():
+                total[asset] += amount
+        return dict(total)
+
+    @property
+    def rates(self) -> dict[str, Decimal]:
+        """Курсы, по которым пересчитаны чужие комиссии."""
+        out: dict[str, Decimal] = {}
+        for leg in self.legs:
+            out.update(leg.rates)
+        return out
+
+    @property
+    def net(self) -> Decimal:
+        """Итог в валюте котировки, со всеми комиссиями.
+
+        Комиссии в чужих активах пересчитаны по текущему курсу. Раньше они
+        просто не входили в итог, и прибыль была завышена: на Aster комиссия
+        списывается токеном ASTER, и за сутки это была четверть показанного
+        результата. Если курса для актива не нашлось, он остаётся в
+        `commission_unpriced` — молча обнулять расход нельзя.
         """
         return sum((leg.net_quote for leg in self.legs), ZERO)
 
@@ -112,6 +205,13 @@ async def _leg_pnl(exchange: str, symbol: str | None, since_ms: int) -> LegPnl:
             leg.funding += r.amount
         elif r.income_type == COMMISSION:
             leg.commission[r.asset] += r.amount
+
+    for asset in leg.commission:
+        if asset == quote:
+            continue
+        price = await asset_price(exchange, asset, quote)
+        if price is not None:
+            leg.rates[asset] = price
 
     leg.rows.sort(key=lambda r: r.time, reverse=True)
     return leg

@@ -17,6 +17,7 @@ def _leg_json(leg: LegPnl) -> dict:
         "realized": str(leg.realized),
         "funding": str(leg.funding),
         "commissionByAsset": {a: str(v) for a, v in leg.commission.items()},
+        "commissionConverted": str(leg.commission_converted),
         "netQuote": str(leg.net_quote),
         "rows": [
             {
@@ -39,6 +40,11 @@ def _json(report: PnlReport) -> dict:
         "realized": str(report.realized),
         "funding": str(report.funding),
         "commissionByAsset": {a: str(v) for a, v in report.commission_by_asset.items()},
+        # Комиссии в чужих активах, приведённые к валюте котировки, и курсы,
+        # по которым это сделано: цифру должно быть видно, а не только итог.
+        "commissionConverted": str(report.commission_converted),
+        "commissionUnpriced": {a: str(v) for a, v in report.commission_unpriced.items()},
+        "rates": {a: str(v) for a, v in report.rates.items()},
         "net": str(report.net),
         "trades": report.trades,
         "legs": [_leg_json(leg) for leg in report.legs],

@@ -62,6 +62,9 @@ class FakeExchange(ExchangeAdapter):
         self.leverage_calls: list[tuple[str, int]] = []
         # Начисления биржи: реализованный PnL, комиссии, фандинг
         self.income_rows: list[Income] = []
+        # Цены других инструментов — например курс токена, которым биржа
+        # списывает комиссию. Чего здесь нет, того на бирже нет.
+        self.price_by_symbol: dict[str, Decimal] = {}
 
     # --- public ---
 
@@ -83,6 +86,12 @@ class FakeExchange(ExchangeAdapter):
         return self._markets
 
     async def ticker(self, symbol: str) -> Ticker:
+        if symbol in self.price_by_symbol:
+            return Ticker(symbol=symbol, price=self.price_by_symbol[symbol])
+        if symbol != "BTCUSDT":
+            # Настоящая биржа на незнакомый инструмент отвечает ошибкой, и
+            # расчёту важно отличать «курса нет» от «курс равен основной цене».
+            raise ExchangeError(self.name, f"нет такого инструмента: {symbol}")
         return Ticker(symbol=symbol, price=self.price)
 
     async def order_book(self, symbol: str, limit: int = 20) -> OrderBook:

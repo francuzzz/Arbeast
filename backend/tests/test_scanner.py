@@ -15,6 +15,7 @@ from app.exchanges.stream import MarketStream
 from app.scanner import scan
 
 D = Decimal
+ZERO = Decimal(0)
 
 
 def setup_function() -> None:
@@ -329,3 +330,79 @@ async def test_wide_book_eats_the_edge_that_net_still_shows():
 
     assert row.net_pct > 0, "по нетто вход выглядит выгодным"
     assert row.round_net_pct < 0, "а за круг он убыточен"
+
+
+# --- комиссия в чужом активе ---
+
+
+async def test_foreign_commission_is_converted_into_the_total():
+    """Aster списывает комиссию своим токеном, и раньше она не входила в итог.
+
+    За сутки это было 7.7 ASTER при цене 0.69 — пять с лишним долларов, то
+    есть четверть показанной прибыли, которой на самом деле не было.
+    """
+    from app.exchanges.base import Income
+    from app.pnl import _price_cache, pnl_report
+
+    _price_cache.clear()
+    a = FakeExchange("binance", price=D("100"))
+    b = FakeExchange("aster", price=D("100"))
+    # Курс токена: биржа отдаёт его обычным тикером
+    b.price_by_symbol = {"ASTERUSDT": D("0.5")}
+    register_adapter("binance", a)
+    register_adapter("aster", b)
+
+    b.income_rows = [
+        Income(
+            exchange="aster",
+            symbol="BTCUSDT",
+            income_type="REALIZED_PNL",
+            amount=D("10"),
+            asset="USDT",
+            time=1,
+        ),
+        Income(
+            exchange="aster",
+            symbol="BTCUSDT",
+            income_type="COMMISSION",
+            amount=D("-4"),
+            asset="ASTER",
+            time=1,
+        ),
+    ]
+
+    report = await pnl_report("BTCUSDT", "binance", "aster", hours=1)
+
+    assert report.commission_by_asset["ASTER"] == D("-4"), "сырое значение остаётся как есть"
+    assert report.commission_converted == D("-2"), "4 ASTER по 0.5 — это два доллара"
+    assert report.net == D("8"), "10 реализованных минус два доллара комиссии"
+    assert report.rates["ASTER"] == D("0.5")
+
+
+async def test_commission_without_a_rate_is_not_silently_dropped():
+    """Курса нет — расход остаётся видимым, а не превращается в ноль."""
+    from app.exchanges.base import Income
+    from app.pnl import _price_cache, pnl_report
+
+    _price_cache.clear()
+    a = FakeExchange("binance", price=D("100"))
+    b = FakeExchange("aster", price=D("100"))
+    register_adapter("binance", a)
+    register_adapter("aster", b)
+
+    b.income_rows = [
+        Income(
+            exchange="aster",
+            symbol="BTCUSDT",
+            income_type="COMMISSION",
+            amount=D("-4"),
+            asset="XYZ",
+            time=1,
+        ),
+    ]
+
+    report = await pnl_report("BTCUSDT", "binance", "aster", hours=1)
+
+    assert report.commission_converted == ZERO
+    assert report.commission_unpriced == {"XYZ": D("-4")}
+    assert report.net == ZERO, "необсчитанный расход не должен подмешиваться в итог"

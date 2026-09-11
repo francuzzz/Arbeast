@@ -592,6 +592,10 @@ export interface PnlReport {
   realized: string;
   funding: string;
   commissionByAsset: Record<string, string>;
+  // Комиссии в чужих активах, приведённые к USDT, и курсы пересчёта
+  commissionConverted: string;
+  commissionUnpriced: Record<string, string>;
+  rates: Record<string, string>;
   net: string;
   trades: number;
   legs: PnlLeg[];

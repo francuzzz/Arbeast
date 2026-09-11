@@ -55,6 +55,9 @@ class Round:
     realized_usdt: Decimal | None = None
     funding_usdt: Decimal | None = None
     commissions: dict[str, Decimal] = field(default_factory=dict)
+    # Входят ли комиссии в чужих активах в `net_usdt`. У кругов, записанных до
+    # того, как мы научились их пересчитывать, — нет, и итог у них завышен.
+    foreign_fees_included: bool = False
 
     @property
     def is_closed(self) -> bool:
@@ -174,6 +177,7 @@ def record_exit(
     realized_usdt: Decimal | None = None,
     funding_usdt: Decimal | None = None,
     commissions: dict[str, Decimal] | None = None,
+    foreign_fees_included: bool = False,
     ts: float | None = None,
 ) -> None:
     _append(
@@ -187,6 +191,7 @@ def record_exit(
             "realizedUsdt": str(realized_usdt) if realized_usdt is not None else None,
             "fundingUsdt": str(funding_usdt) if funding_usdt is not None else None,
             "commissions": {a: str(v) for a, v in (commissions or {}).items()},
+            "foreignFeesIncluded": foreign_fees_included,
         }
     )
 
@@ -242,6 +247,7 @@ def load_rounds(limit: int | None = None) -> list[Round]:
                 found.net_usdt = _dec(event.get("netUsdt"))
                 found.realized_usdt = _dec(event.get("realizedUsdt"))
                 found.funding_usdt = _dec(event.get("fundingUsdt"))
+                found.foreign_fees_included = bool(event.get("foreignFeesIncluded"))
                 found.commissions = {
                     a: Decimal(v) for a, v in (event.get("commissions") or {}).items()
                 }
