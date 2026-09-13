@@ -23,6 +23,7 @@ from .routers import (
     scanner,
     hunter,
     network,
+    universe,
     spread,
 )
 
@@ -70,6 +71,7 @@ app.include_router(scanner.router)
 app.include_router(pnl.router)
 app.include_router(hunter.router)
 app.include_router(network.router)
+app.include_router(universe.router)
 
 
 @app.get("/api/health")

@@ -146,6 +146,9 @@ class AsterFutures(ExchangeAdapter):
         self, method: str, path: str, params: dict[str, Any] | None = None, signed: bool = False
     ) -> Any:
         params = {k: v for k, v in (params or {}).items() if v is not None}
+        # Пока биржа держит нас на паузе, запрос в сеть не уходит вовсе:
+        # долбить после 429 — ровно тот путь, которым приходят к бану.
+        self.rate_limit.check(method)
         if signed:
             if not self.has_credentials:
                 raise ExchangeError(self.name, "нет signer/privateKey для приватного запроса")
@@ -163,6 +166,7 @@ class AsterFutures(ExchangeAdapter):
                 # задача падала с пустым сообщением и не ловилась как ExchangeError.
                 raise ExchangeError(self.name, f"сеть недоступна: {type(exc).__name__}") from exc
 
+        self.rate_limit.observe(resp.status_code, resp.headers)
         if resp.status_code >= 400:
             try:
                 body = resp.json()

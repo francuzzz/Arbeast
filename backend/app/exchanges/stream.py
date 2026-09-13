@@ -30,6 +30,35 @@ DEFAULT_STALENESS_SEC = 5.0
 # Биржа рвёт соединение с 1008 «Too many requests», если слать SUBSCRIBE
 # по одному на символ. Копим и отправляем одним сообщением.
 SUBSCRIBE_BATCH_DELAY_SEC = 0.25
+# Не больше стримов в одном SUBSCRIBE: у биржи лимит и на размер сообщения,
+# и на число входящих сообщений в секунду.
+SUBSCRIBE_CHUNK = 50
+# Потолок пар на соединение. У фьючерсов Binance до 200 стримов на коннект,
+# на пару мы берём два — глубину и лучшие цены. Когда вкладка сканера на бою
+# запросила все 400 пар, Binance рвал соединение, а Aster отвечал 414: все
+# стримы вшивались прямо в адрес подключения.
+MAX_SYMBOLS = 100
+# Пару, которую никто не спрашивал столько времени, отписываем. Иначе
+# подписки только копятся: одна открытая вкладка навсегда оставляет весь рынок.
+IDLE_EVICT_SEC = 300.0
+IDLE_CHECK_EVERY_SEC = 30.0
+# Паузу переподключения сбрасываем, только если соединение продержалось.
+# Биржа, которая принимает подключение и тут же его рвёт, иначе получала бы
+# переподключение раз в секунду — так и шёл шторм, который мог стоить бана.
+STABLE_AFTER_SEC = 30.0
+MAX_RECONNECT_DELAY_SEC = 30.0
+
+
+def next_reconnect_delay(delay: float, lived_sec: float | None) -> float:
+    """Пауза перед следующей попыткой.
+
+    `lived_sec` — сколько прожило оборвавшееся соединение, None — если оно так
+    и не установилось. Возвращает паузу, которую выдержать сейчас; следующая
+    будет вдвое больше, пока соединение не продержится `STABLE_AFTER_SEC`.
+    """
+    if lived_sec is not None and lived_sec >= STABLE_AFTER_SEC:
+        return 1.0
+    return min(delay, MAX_RECONNECT_DELAY_SEC)
 
 
 @dataclass
@@ -71,6 +100,9 @@ class MarketStream:
         self._msg_id = 0
         self._pending: set[str] = set()
         self._flush_task: asyncio.Task | None = None
+        self._last_watch: dict[str, float] = {}
+        self._last_idle_check = 0.0
+        self._clock = time.time
         self.connected = False
         self.last_error: str | None = None
 
@@ -83,8 +115,13 @@ class MarketStream:
     async def watch(self, symbol: str) -> None:
         """Подписаться на символ; коннект поднимается при первом вызове."""
         symbol = symbol.upper()
+        now = self._clock()
+        self._last_watch[symbol] = now
+        self._evict_idle(now)
         if symbol in self._symbols:
             return
+        if len(self._symbols) >= MAX_SYMBOLS:
+            self._evict_oldest()
         self._symbols.add(symbol)
 
         if self._task is None or self._task.done():
@@ -100,16 +137,54 @@ class MarketStream:
 
     async def _flush_subscriptions(self) -> None:
         await asyncio.sleep(SUBSCRIBE_BATCH_DELAY_SEC)
-        symbols, self._pending = self._pending, set()
+        symbols, self._pending = self._pending & self._symbols, set()
         if not symbols or self._ws is None:
             return
-        params = [s for sym in sorted(symbols) for s in self.streams_for(sym)]
         try:
-            await self._send({"method": "SUBSCRIBE", "params": params})
+            await self._subscribe(sorted(symbols))
         except Exception as exc:
-            # Не смогли досказать подписку — не беда: при переподключении URL
-            # собирается из полного набора символов, и они подхватятся сами.
+            # Не смогли досказать подписку — не беда: при переподключении
+            # подписка отправляется заново на весь набор символов.
             logger.warning("%s: подписка не отправлена (%s)", self.name, exc)
+
+    async def _subscribe(self, symbols: list[str]) -> None:
+        """Подписка пачками: одно огромное сообщение биржа не примет."""
+        streams = [s for sym in symbols for s in self.streams_for(sym)]
+        for i in range(0, len(streams), SUBSCRIBE_CHUNK):
+            if i:
+                await asyncio.sleep(SUBSCRIBE_BATCH_DELAY_SEC)
+            await self._send({"method": "SUBSCRIBE", "params": streams[i : i + SUBSCRIBE_CHUNK]})
+
+    def _evict_idle(self, now: float) -> None:
+        if now - self._last_idle_check < IDLE_CHECK_EVERY_SEC:
+            return
+        self._last_idle_check = now
+        stale = [s for s in self._symbols if now - self._last_watch.get(s, 0.0) > IDLE_EVICT_SEC]
+        if stale:
+            self._forget(stale)
+
+    def _evict_oldest(self) -> None:
+        oldest = min(self._symbols, key=lambda s: self._last_watch.get(s, 0.0))
+        self._forget([oldest])
+
+    def _forget(self, symbols: list[str]) -> None:
+        for sym in symbols:
+            self._symbols.discard(sym)
+            self._pending.discard(sym)
+            self._books.pop(sym, None)
+            self._last_watch.pop(sym, None)
+        if self._ws is not None:
+            streams = [s for sym in symbols for s in self.streams_for(sym)]
+            asyncio.create_task(self._unsubscribe(streams))
+
+    async def _unsubscribe(self, streams: list[str]) -> None:
+        try:
+            for i in range(0, len(streams), SUBSCRIBE_CHUNK):
+                await self._send(
+                    {"method": "UNSUBSCRIBE", "params": streams[i : i + SUBSCRIBE_CHUNK]}
+                )
+        except Exception as exc:
+            logger.warning("%s: отписка не отправлена (%s)", self.name, exc)
 
     def book(self, symbol: str) -> BookSnapshot | None:
         """Свежий стакан или None, если его нет либо он протух."""
@@ -141,12 +216,15 @@ class MarketStream:
         await self._ws.send(json.dumps({**payload, "id": self._msg_id}))
 
     def _url(self) -> str:
-        streams = [s for sym in sorted(self._symbols) for s in self.streams_for(sym)]
-        return f"{self.ws_url}?streams={'/'.join(streams)}"
+        # Голый адрес без списка стримов: подписка уходит сообщениями после
+        # подключения. Раньше все стримы вшивались в адрес, и на 400 парах
+        # Aster отказывал в подключении с 414 URI Too Long.
+        return self.ws_url
 
     async def _run(self) -> None:
         delay = 1.0
         while True:
+            started: float | None = None
             try:
                 async with websockets.connect(
                     self._url(), open_timeout=15, ping_interval=20, ping_timeout=20
@@ -154,22 +232,27 @@ class MarketStream:
                     self._ws = ws
                     self.connected = True
                     self.last_error = None
-                    delay = 1.0
-                    logger.info("%s: стрим подключён (%s)", self.name, ",".join(self._symbols))
+                    started = self._clock()
+                    await self._subscribe(sorted(self._symbols))
+                    logger.info("%s: стрим подключён, пар %d", self.name, len(self._symbols))
                     async for raw in ws:
                         self._handle(raw)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
-                logger.warning("%s: стрим отвалился (%s), переподключение через %.0fс",
-                               self.name, self.last_error, delay)
             finally:
                 self._ws = None
                 self.connected = False
 
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, 30.0)
+            lived = None if started is None else self._clock() - started
+            wait = next_reconnect_delay(delay, lived)
+            logger.warning(
+                "%s: стрим отвалился (%s), переподключение через %.0fс",
+                self.name, self.last_error or "соединение закрыто", wait,
+            )
+            await asyncio.sleep(wait)
+            delay = min(wait * 2, MAX_RECONNECT_DELAY_SEC)
 
     def _handle(self, raw: str | bytes) -> None:
         try:

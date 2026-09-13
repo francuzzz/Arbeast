@@ -87,6 +87,10 @@ class HunterConfig:
     exchange_a: str = "binance"
     exchange_b: str = "aster"
     symbols: list[str] | None = None
+    # Какие пары обходить, если явного списка нет. Весь рынок обходить нельзя:
+    # на бою это около 400 пар и сотни запросов за проход.
+    universe_filter: str = "liquidity"
+    universe_limit: int = 30
     # Политика: сколько пар держать открытыми одновременно
     max_positions: int = 3
     order_style: OrderStyle = "IOC"
@@ -179,6 +183,14 @@ class HunterConfig:
             self.stop_loss_pct,
             self.stop_loss_usdt,
         )
+        from .universe import FILTERS, MAX_LIMIT
+
+        if self.universe_filter not in FILTERS:
+            raise ValueError(f"неизвестный фильтр пар: {self.universe_filter}")
+        if self.universe_filter == "manual" and not self.symbols:
+            raise ValueError("для своего списка нужны пары")
+        if not 1 <= self.universe_limit <= MAX_LIMIT:
+            raise ValueError(f"выборка — от 1 до {MAX_LIMIT} пар")
         if not self.dry_run and is_mainnet():
             # На боевой сети охотник пока только следопыт: экономика тестнета к
             # бою отношения не имеет, и пороги, настроенные там, здесь не
@@ -276,7 +288,7 @@ class HunterLoop:
 
                 try:
                     rows = await scan(
-                        cfg.exchange_a, cfg.exchange_b, cfg.leg_notional, cfg.symbols
+                        cfg.exchange_a, cfg.exchange_b, cfg.leg_notional, await self._targets()
                     )
                 except ExchangeError as exc:
                     failures += 1
@@ -312,6 +324,25 @@ class HunterLoop:
             hunter.note(f"ошибка: {hunter.error}")
         finally:
             hunter.finished_at = time.time()
+
+    async def _targets(self) -> list[str]:
+        """Пары на этот проход: выборка по фильтру и те, где уже идёт круг.
+
+        Выборка обновляется сама — массовые данные бирж живут минуту, — и пара
+        может из неё выпасть. Если на ней в этот момент бумажный круг, его
+        всё равно надо досчитать, а для этого её строка должна быть в скане.
+        """
+        cfg = self.cfg
+        if cfg.symbols:
+            picked = [s.upper() for s in cfg.symbols]
+        else:
+            from .universe import select
+
+            picked = (
+                await select(cfg.exchange_a, cfg.exchange_b, cfg.universe_filter, cfg.universe_limit)
+            ).symbols
+        extra = [s for s in self.hunter.busy if s not in picked]
+        return picked + extra
 
     # --- бюджет ---
 

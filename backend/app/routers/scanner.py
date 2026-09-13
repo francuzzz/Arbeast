@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field
 from ..alerts import Alert, AlertConfig, get_alert, list_alerts, start_alert, stop_alert
 from ..exchanges import ExchangeError
 from ..scanner import ScanRow, scan, shared_symbols
+from ..universe import DEFAULT_FILTER, DEFAULT_LIMIT, DEFAULT_MIN_VOLUME_USD, MAX_LIMIT
+from .universe import resolve
 
 router = APIRouter(prefix="/api/scanner", tags=["scanner"])
 
@@ -62,9 +64,23 @@ async def spreads(
     b: str = "aster",
     notional: Decimal = Query(default=Decimal("100"), gt=0),
     ref: str | None = None,
+    filter: str = Query(default=DEFAULT_FILTER),
+    limit: int = Query(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
+    minVolumeUsd: Decimal = Query(default=DEFAULT_MIN_VOLUME_USD, ge=0),
+    symbols: str | None = None,
 ) -> list[dict]:
+    """Спреды по выборке пар, лучшие сверху.
+
+    Сканируется не весь рынок, а выборка по фильтру: на боевой сети общих пар
+    около 400, и полный обход — сотни запросов за проход.
+    """
+    sel = await resolve(a, b, filter, limit, minVolumeUsd, symbols)
+    if not sel.symbols:
+        # Пустой список нельзя отдавать в scan: там он означал бы «выборку по
+        # умолчанию», а человек выбрал свой список и ещё ничего не ввёл.
+        return []
     try:
-        rows = await scan(a, b, notional, reference=ref)
+        rows = await scan(a, b, notional, symbols=sel.symbols, reference=ref)
     except ExchangeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return [_row_json(r) for r in rows]

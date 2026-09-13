@@ -1,5 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type AlertHit, type ExchangeInfo, type ScanRow, type SpreadAlert } from "../lib/api";
+import {
+  api,
+  type AlertHit,
+  type ExchangeInfo,
+  type ScanRow,
+  type SpreadAlert,
+  type UniverseFilter,
+  type UniverseParams,
+  type UniverseSelection,
+} from "../lib/api";
+import { DEFAULT_UNIVERSE_LIMIT, UNIVERSE_FILTERS, parseSymbols } from "../lib/universe";
 import { usePolling } from "../hooks/usePolling";
 import { n, pct, signColor, fmtTime, exLabel, decimalInput } from "../lib/format";
 
@@ -33,11 +43,30 @@ export function ScannerPanel({ exchangeA, exchangeB, onPick }: Props) {
 
   const refCandidates = venues.filter((v) => v.name !== exchangeA && v.name !== exchangeB);
 
+  // Какие пары сканировать. На боевой сети общих пар около 400, и скан всех
+  // разом довёл Aster до 429 — поэтому всегда выборка, по умолчанию 30 пар.
+  const [filter, setFilter] = useState<UniverseFilter>("liquidity");
+  const [limit, setLimit] = useState(String(DEFAULT_UNIVERSE_LIMIT));
+  const [manual, setManual] = useState("");
+  const universeParams: UniverseParams = {
+    filter,
+    limit: parseInt(limit) || DEFAULT_UNIVERSE_LIMIT,
+    symbols: filter === "manual" ? parseSymbols(manual) : undefined,
+  };
+  const universeKey = `${filter}|${universeParams.limit}|${filter === "manual" ? manual : ""}`;
+
   const scan = usePolling<ScanRow[]>(
-    () => api.scan({ a: exchangeA, b: exchangeB, notional, ref: refVenue || undefined }),
+    () => api.scan({ a: exchangeA, b: exchangeB, notional, ref: refVenue || undefined, universe: universeParams }),
     2000,
-    [exchangeA, exchangeB, notional, refVenue]
+    [exchangeA, exchangeB, notional, refVenue, universeKey]
   );
+  // Счётчики выборки меняются медленно — массовые данные на бэкенде живут минуту
+  const selection = usePolling<UniverseSelection>(
+    () => api.universe({ a: exchangeA, b: exchangeB, ...universeParams }),
+    30000,
+    [exchangeA, exchangeB, universeKey]
+  );
+  const activeFilter = UNIVERSE_FILTERS.find((f) => f.id === filter);
 
   async function refreshAlerts() {
     setAlerts(await api.listAlerts().catch(() => []));
@@ -71,6 +100,48 @@ export function ScannerPanel({ exchangeA, exchangeB, onPick }: Props) {
 
   return (
     <div className="flex flex-col">
+      <div className="flex items-center gap-2 px-3 py-2 border-b border-bg-border text-xs flex-wrap">
+        <span className="text-[11px] text-text-faint uppercase">отбор</span>
+        {UNIVERSE_FILTERS.map((f) => (
+          <button
+            key={f.id}
+            onClick={() => setFilter(f.id)}
+            title={f.hint}
+            className={`px-2 py-0.5 rounded border ${
+              filter === f.id
+                ? "border-accent text-accent"
+                : "border-bg-border text-text-dim hover:text-text"
+            }`}
+          >
+            {f.label}
+          </button>
+        ))}
+        {filter === "manual" ? (
+          <input
+            value={manual}
+            onChange={(e) => setManual(e.target.value)}
+            placeholder="BTCUSDT, ETHUSDT, SOLUSDT"
+            className="flex-1 min-w-[16rem] bg-bg-raised border border-bg-border rounded px-2 py-1 num"
+          />
+        ) : (
+          <span className="flex items-center gap-1.5">
+            <span className="text-text-faint">по</span>
+            <input
+              value={limit}
+              onChange={(e) => setLimit(e.target.value.replace(/\D/g, ""))}
+              className="w-12 bg-bg-raised border border-bg-border rounded px-2 py-0.5 num"
+              inputMode="numeric"
+            />
+            <span className="text-text-faint">пар</span>
+          </span>
+        )}
+        <span className="ml-auto text-[11px] text-text-faint">
+          {selection.data
+            ? `${selection.data.rows.length} из ${selection.data.totalShared} общих · ${activeFilter?.hint ?? ""}`
+            : activeFilter?.hint}
+        </span>
+      </div>
+
       <div className="flex items-center gap-3 px-3 py-2 border-b border-bg-border text-sm flex-wrap">
         <div className="flex items-center gap-1.5">
           <span className="text-[11px] text-text-faint uppercase">номинал</span>

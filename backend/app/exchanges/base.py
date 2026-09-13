@@ -171,6 +171,30 @@ class ExchangeAdapter(ABC):
     def __init__(self) -> None:
         self._markets: dict[str, Market] = {}
 
+    async def get_public(self, path: str, params: dict | None = None):
+        """Публичный GET к бирже в обход готовых методов.
+
+        Нужен массовым эндпоинтам, которые одним запросом отдают данные по всем
+        инструментам сразу. Идёт через тот же `_request`, а значит — через
+        предохранитель от бана.
+        """
+        return await self._request("GET", path, params)  # type: ignore[attr-defined]
+
+    @property
+    def rate_limit(self):
+        """Предохранитель от бана за частоту запросов — свой у каждой биржи.
+
+        Создаётся лениво: так он есть у любого адаптера, даже если подкласс
+        не вызвал базовый конструктор.
+        """
+        breaker = self.__dict__.get("_rate_limit_breaker")
+        if breaker is None:
+            from .ratelimit import RateLimitBreaker
+
+            breaker = RateLimitBreaker(self.name)
+            self.__dict__["_rate_limit_breaker"] = breaker
+        return breaker
+
     # --- public ---
 
     @abstractmethod

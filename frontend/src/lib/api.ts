@@ -390,6 +390,47 @@ export interface GuardRequest {
   pollIntervalSec?: number;
 }
 
+export type UniverseFilter =
+  | "liquidity"
+  | "divergence"
+  | "funding"
+  | "cheap_exit"
+  | "volatility"
+  | "manual";
+
+export interface UniverseRow {
+  symbol: string;
+  // Суточный объём на более тонкой бирже
+  volumeUsd: string;
+  divergencePct: string;
+  fundingGapPct: string;
+  exitCostPct: string;
+  movePct: string;
+}
+
+export interface UniverseSelection {
+  filter: UniverseFilter;
+  limit: number;
+  totalShared: number;
+  // Прошли порог объёма
+  eligible: number;
+  rows: UniverseRow[];
+}
+
+export interface UniverseParams {
+  filter: UniverseFilter;
+  limit: number;
+  minVolumeUsd?: string;
+  symbols?: string[];
+}
+
+function universeQuery(q: URLSearchParams, u: UniverseParams): void {
+  q.set("filter", u.filter);
+  q.set("limit", String(u.limit));
+  if (u.minVolumeUsd) q.set("minVolumeUsd", u.minVolumeUsd);
+  if (u.filter === "manual" && u.symbols?.length) q.set("symbols", u.symbols.join(","));
+}
+
 export interface ReferenceQuote {
   exchange: string;
   markPrice: string;
@@ -478,6 +519,9 @@ export interface HunterRequest {
   maxPositions?: number;
   orderStyle?: OrderStyle;
   maxSlippagePct?: string;
+  // Какие пары обходить: фильтр выборки и её размер
+  universeFilter?: UniverseFilter;
+  universeLimit?: number;
   dryRun?: boolean;
   maxExitCostPct?: string | null;
   leverage?: number;
@@ -654,10 +698,16 @@ export const api = {
     if (params.symbol) q.set("symbol", params.symbol);
     return request<PnlReport>(`/pnl?${q.toString()}`);
   },
-  scan: (params: { a: string; b: string; notional: string; ref?: string }) => {
+  scan: (params: { a: string; b: string; notional: string; ref?: string; universe: UniverseParams }) => {
     const q = new URLSearchParams({ a: params.a, b: params.b, notional: params.notional });
     if (params.ref) q.set("ref", params.ref);
+    universeQuery(q, params.universe);
     return request<ScanRow[]>(`/scanner/spreads?${q.toString()}`);
+  },
+  universe: (params: { a: string; b: string } & UniverseParams) => {
+    const q = new URLSearchParams({ a: params.a, b: params.b });
+    universeQuery(q, params);
+    return request<UniverseSelection>(`/universe?${q.toString()}`);
   },
   createAlert: (body: { minRoundPct: string; notional: string; exchangeA?: string; exchangeB?: string }) =>
     request<SpreadAlert>("/scanner/alerts", { method: "POST", body: JSON.stringify(body) }),

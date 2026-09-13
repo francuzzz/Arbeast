@@ -65,6 +65,9 @@ class FakeExchange(ExchangeAdapter):
         # Цены других инструментов — например курс токена, которым биржа
         # списывает комиссию. Чего здесь нет, того на бирже нет.
         self.price_by_symbol: dict[str, Decimal] = {}
+        # Ответы массовых эндпоинтов по пути: объём, лучшие цены, фандинг
+        self.bulk: dict[str, list[dict[str, Any]]] = {}
+        self.public_calls: list[str] = []
 
     # --- public ---
 
@@ -84,6 +87,10 @@ class FakeExchange(ExchangeAdapter):
             )
         }
         return self._markets
+
+    async def get_public(self, path: str, params: dict | None = None) -> Any:
+        self.public_calls.append(path)
+        return self.bulk.get(path, [])
 
     async def ticker(self, symbol: str) -> Ticker:
         if symbol in self.price_by_symbol:

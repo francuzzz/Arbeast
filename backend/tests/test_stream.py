@@ -1,0 +1,119 @@
+"""Живой стакан: потолок подписок, вытеснение и пауза переподключения."""
+
+from __future__ import annotations
+
+import asyncio
+
+from app.exchanges import stream as stream_mod
+from app.exchanges.stream import (
+    MAX_SYMBOLS,
+    STABLE_AFTER_SEC,
+    SUBSCRIBE_CHUNK,
+    MarketStream,
+    next_reconnect_delay,
+)
+
+
+class FakeWs:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    async def send(self, raw: str) -> None:
+        import json
+
+        self.sent.append(json.loads(raw))
+
+
+def idle_stream(clock: list[float]) -> MarketStream:
+    """Стрим без сети: задача «подключения» просто спит."""
+    s = MarketStream("binance", "wss://example.invalid/stream")
+    s._clock = lambda: clock[0]
+    s._task = asyncio.get_running_loop().create_task(asyncio.sleep(3600))
+    return s
+
+
+def test_reconnect_delay_is_not_reset_by_a_connection_that_drops_at_once():
+    """Биржа приняла подключение и тут же порвала — это не повод ждать секунду.
+
+    Именно так шёл шторм: Binance рвал соединение со 400 подписками, пауза
+    сбрасывалась на 1 с при каждом подключении, и переподключения шли раз в
+    секунду.
+    """
+    assert next_reconnect_delay(8.0, lived_sec=0.5) == 8.0
+    assert next_reconnect_delay(8.0, lived_sec=None) == 8.0
+    assert next_reconnect_delay(8.0, lived_sec=STABLE_AFTER_SEC + 1) == 1.0
+
+
+def test_connection_url_carries_no_stream_list():
+    """Все стримы в адресе подключения — это 414 URI Too Long у Aster."""
+    s = MarketStream("aster", "wss://example.invalid/stream")
+    s._symbols = {f"SYM{i}USDT" for i in range(400)}
+    assert s._url() == "wss://example.invalid/stream"
+
+
+async def test_subscription_count_is_capped_and_oldest_is_evicted():
+    clock = [1000.0]
+    s = idle_stream(clock)
+    try:
+        for i in range(MAX_SYMBOLS + 5):
+            clock[0] += 1
+            await s.watch(f"SYM{i}USDT")
+
+        assert len(s._symbols) == MAX_SYMBOLS
+        assert "SYM0USDT" not in s._symbols, "вытесняется давно не спрашиваемая пара"
+        assert f"SYM{MAX_SYMBOLS + 4}USDT" in s._symbols
+    finally:
+        # close() гасит и задачу подключения, и досылку подписки
+        await s.close()
+
+
+async def test_recently_watched_pair_survives_eviction():
+    clock = [1000.0]
+    s = idle_stream(clock)
+    try:
+        for i in range(MAX_SYMBOLS):
+            clock[0] += 1
+            await s.watch(f"SYM{i}USDT")
+        clock[0] += 1
+        await s.watch("SYM0USDT")              # старейшую снова спросили
+        clock[0] += 1
+        await s.watch("NEWUSDT")
+
+        assert "SYM0USDT" in s._symbols
+        assert "SYM1USDT" not in s._symbols
+    finally:
+        # close() гасит и задачу подключения, и досылку подписки
+        await s.close()
+
+
+async def test_idle_pairs_are_unsubscribed():
+    """Одна открытая вкладка не должна навсегда оставлять весь рынок в подписке."""
+    clock = [1000.0]
+    s = idle_stream(clock)
+    ws = FakeWs()
+    s._ws = ws
+    try:
+        await s.watch("OLDUSDT")
+        clock[0] += stream_mod.IDLE_EVICT_SEC + stream_mod.IDLE_CHECK_EVERY_SEC + 1
+        await s.watch("BTCUSDT")
+        await asyncio.sleep(0)                  # даём уйти отписке
+
+        assert "OLDUSDT" not in s._symbols
+        unsub = [m for m in ws.sent if m["method"] == "UNSUBSCRIBE"]
+        assert unsub and all("oldusdt" in p for p in unsub[0]["params"])
+    finally:
+        # close() гасит и задачу подключения, и досылку подписки
+        await s.close()
+
+
+async def test_subscription_is_sent_in_chunks():
+    s = MarketStream("binance", "wss://example.invalid/stream")
+    ws = FakeWs()
+    s._ws = ws
+    symbols = [f"SYM{i}USDT" for i in range(60)]   # 120 стримов
+
+    await s._subscribe(symbols)
+
+    sizes = [len(m["params"]) for m in ws.sent]
+    assert all(size <= SUBSCRIBE_CHUNK for size in sizes)
+    assert sum(sizes) == 120

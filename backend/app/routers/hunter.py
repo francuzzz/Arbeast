@@ -30,6 +30,8 @@ class HunterRequest(BaseModel):
     exchangeA: str = "binance"
     exchangeB: str = "aster"
     symbols: list[str] | None = None
+    universeFilter: str = "liquidity"
+    universeLimit: int = Field(default=30, ge=1, le=50)
     maxPositions: int = Field(default=3, ge=1, le=20)
     orderStyle: str = "IOC"
     maxSlippagePct: Decimal = Decimal("0.05")
@@ -68,6 +70,8 @@ def _json(s: Hunter) -> dict:
         "maxPositions": cfg.max_positions,
         "orderStyle": cfg.order_style,
         "dryRun": cfg.dry_run,
+        "universeFilter": cfg.universe_filter,
+        "universeLimit": cfg.universe_limit,
         "maxExitCostPct": (
             str(cfg.max_exit_cost_pct) if cfg.max_exit_cost_pct is not None else None
         ),
@@ -111,6 +115,8 @@ async def start(req: HunterRequest) -> dict:
         exchange_a=req.exchangeA,
         exchange_b=req.exchangeB,
         symbols=[s.upper() for s in req.symbols] if req.symbols else None,
+        universe_filter=req.universeFilter,
+        universe_limit=req.universeLimit,
         max_positions=req.maxPositions,
         order_style=req.orderStyle,  # type: ignore[arg-type]
         max_slippage_pct=req.maxSlippagePct,

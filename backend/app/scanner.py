@@ -201,7 +201,15 @@ async def scan(
     `reference` — третья площадка для сравнения фандинга. В расчёт спреда она
     не входит: её данные идут отдельной колонкой.
     """
-    targets = symbols or await shared_symbols(exchange_a, exchange_b)
+    if symbols:
+        targets = symbols
+    else:
+        # Без явного списка — выборка по умолчанию, а не весь рынок. На боевой
+        # сети общих пар около 400, и полный обход довёл Aster до 429. Это
+        # касается и алертов: они зовут скан без списка.
+        from .universe import select
+
+        targets = (await select(exchange_a, exchange_b)).symbols
     limiter = asyncio.Semaphore(SCAN_CONCURRENCY)
 
     async def one(sym: str) -> ScanRow | None:

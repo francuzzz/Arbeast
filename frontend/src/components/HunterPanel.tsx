@@ -7,7 +7,9 @@ import {
   type HuntHistory,
   type HuntRound,
   type NetworkState,
+  type UniverseFilter,
 } from "../lib/api";
+import { DEFAULT_UNIVERSE_LIMIT, UNIVERSE_FILTERS, parseSymbols } from "../lib/universe";
 import { usePolling } from "../hooks/usePolling";
 import { n, pct, signColor, fmtTime, exLabel, decimalInput, dur } from "../lib/format";
 
@@ -398,6 +400,9 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
   const onMainnet = net.data?.network === "mainnet";
   const dryRun = onMainnet || dryRunChoice;
   const [maxExitCostPct, setMaxExitCostPct] = useState("0.10");
+  const [universeFilter, setUniverseFilter] = useState<UniverseFilter>("liquidity");
+  const [universeLimit, setUniverseLimit] = useState(String(DEFAULT_UNIVERSE_LIMIT));
+  const [manualSymbols, setManualSymbols] = useState("");
   const [takeProfitUsdt, setTakeProfitUsdt] = useState("");
   const [takeProfitPct, setTakeProfitPct] = useState("0.20");
   const [stopLossUsdt, setStopLossUsdt] = useState("");
@@ -444,6 +449,9 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
         maxPositions: positions,
         orderStyle,
         maxSlippagePct,
+        universeFilter,
+        universeLimit: parseInt(universeLimit) || DEFAULT_UNIVERSE_LIMIT,
+        symbols: universeFilter === "manual" ? parseSymbols(manualSymbols) : null,
         dryRun,
         maxExitCostPct: maxExitCostPct.trim() || null,
         leverage: lev,
@@ -487,6 +495,44 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
             className={inputCls}
             inputMode="decimal"
           />
+        </Field>
+
+        {/* Охотник обходит выборку, а не весь рынок: на бою общих пар около
+            400, и полный обход — это сотни запросов за проход. */}
+        <Field
+          label="какие пары"
+          hint={UNIVERSE_FILTERS.find((f) => f.id === universeFilter)?.hint}
+        >
+          <div className="flex gap-2 mt-1">
+            <select
+              value={universeFilter}
+              onChange={(e) => setUniverseFilter(e.target.value as UniverseFilter)}
+              className="flex-1 bg-bg-raised border border-bg-border rounded px-2 py-1.5"
+            >
+              {UNIVERSE_FILTERS.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.label}
+                </option>
+              ))}
+            </select>
+            {universeFilter !== "manual" && (
+              <input
+                value={universeLimit}
+                onChange={(e) => setUniverseLimit(e.target.value.replace(/\D/g, ""))}
+                title="сколько пар в выборке"
+                className="w-14 bg-bg-raised border border-bg-border rounded px-2 py-1.5 num"
+                inputMode="numeric"
+              />
+            )}
+          </div>
+          {universeFilter === "manual" && (
+            <input
+              value={manualSymbols}
+              onChange={(e) => setManualSymbols(e.target.value)}
+              placeholder="BTCUSDT, ETHUSDT, SOLUSDT"
+              className={inputCls}
+            />
+          )}
         </Field>
 
         <div className="mt-2">
