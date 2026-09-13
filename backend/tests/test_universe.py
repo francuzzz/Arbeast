@@ -173,18 +173,24 @@ async def test_limit_is_respected_and_capped(monkeypatch):
     assert len((await universe.select(limit=500)).rows) == universe.MAX_LIMIT
 
 
-async def test_non_ascii_tickers_are_left_out_by_default(monkeypatch):
-    """Подписку на такое имя биржа может отвергнуть — и пачка уйдёт на REST."""
-    use_shared(monkeypatch, ["BTCUSDT", "龙虾USDT"])
+async def test_non_latin_tickers_compete_like_any_other(monkeypatch):
+    """Биржи принимают по ним и REST, и подписку WebSocket — проверено на бою.
+
+    Исключать их по алфавиту значило терять хорошие рынки: 龙虾USDT восьмой по
+    объёму на Aster. Слабые отсекаются порогом объёма, как и любые другие.
+    """
+    use_shared(monkeypatch, ["BTCUSDT", "龙虾USDT", "币安人生USDT"])
     markets = {
         "BTCUSDT": {"volume": "5000000", "bid": "1", "ask": "1.001"},
         "龙虾USDT": {"volume": "9000000", "bid": "1", "ask": "1.001"},
+        "币安人生USDT": {"volume": "10000", "bid": "1", "ask": "1.001"},   # мёртвый рынок
     }
     venue("binance", markets)
     venue("aster", markets)
 
-    assert (await universe.select()).symbols == ["BTCUSDT"]
-    assert "龙虾USDT" in (await universe.select(ascii_only=False)).symbols
+    assert (await universe.select()).symbols == ["龙虾USDT", "BTCUSDT"]
+    # Выключатель на случай, если площадка начнёт такие имена отвергать
+    assert (await universe.select(ascii_only=True)).symbols == ["BTCUSDT"]
 
 
 async def test_manual_keeps_order_and_skips_what_is_not_shared(monkeypatch):
