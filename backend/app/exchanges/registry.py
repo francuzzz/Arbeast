@@ -12,24 +12,29 @@ _streams: dict[str, MarketStream] = {}
 
 
 def _build(name: str) -> ExchangeAdapter:
+    from ..network import is_mainnet
+
     s = get_settings()
+    mainnet = is_mainnet()
     if name == "binance":
         from .binance import BinanceFutures
 
         return BinanceFutures(
-            api_key=s.binance_api_key,
-            api_secret=s.binance_api_secret,
-            testnet=s.binance_testnet,
+            api_key=s.binance_mainnet_api_key if mainnet else s.binance_api_key,
+            api_secret=s.binance_mainnet_api_secret if mainnet else s.binance_api_secret,
+            testnet=not mainnet,
             timeout=s.http_timeout,
             recv_window=s.recv_window,
-            base_url=s.binance_base_url,
+            # Переопределение хоста — только для тестнета, который Binance
+            # уже переносил. Боевой хост подменять нельзя.
+            base_url="" if mainnet else s.binance_base_url,
         )
     if name == "aster":
         return AsterFutures(
-            user=s.aster_user,
-            signer=s.aster_signer,
-            private_key=s.aster_private_key,
-            testnet=s.aster_testnet,
+            user=s.aster_mainnet_user if mainnet else s.aster_user,
+            signer=s.aster_mainnet_signer if mainnet else s.aster_signer,
+            private_key=s.aster_mainnet_private_key if mainnet else s.aster_private_key,
+            testnet=not mainnet,
             timeout=s.http_timeout,
         )
     raise ExchangeError(name, "неизвестная биржа")

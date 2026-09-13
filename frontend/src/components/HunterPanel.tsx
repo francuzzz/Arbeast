@@ -1,5 +1,13 @@
 import { useState } from "react";
-import { api, ApiError, type Hunter, type OrderStyle, type HuntHistory, type HuntRound } from "../lib/api";
+import {
+  api,
+  ApiError,
+  type Hunter,
+  type OrderStyle,
+  type HuntHistory,
+  type HuntRound,
+  type NetworkState,
+} from "../lib/api";
 import { usePolling } from "../hooks/usePolling";
 import { n, pct, signColor, fmtTime, exLabel, decimalInput, dur } from "../lib/format";
 
@@ -382,7 +390,13 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
   const [maxPositions, setMaxPositions] = useState("3");
   const [orderStyle, setOrderStyle] = useState<OrderStyle>("IOC");
   const [maxSlippagePct, setMaxSlippagePct] = useState("0.05");
-  const [dryRun, setDryRun] = useState(false);
+  const [dryRunChoice, setDryRun] = useState(false);
+  // На боевой сети охотник пока только следопыт: пороги, настроенные на
+  // тестнете, к настоящему рынку отношения не имеют. Бэкенд откажет и сам,
+  // но флажок, который нельзя снять, честнее отказа после нажатия.
+  const net = usePolling<NetworkState>(() => api.network(), 10000, []);
+  const onMainnet = net.data?.network === "mainnet";
+  const dryRun = onMainnet || dryRunChoice;
   const [maxExitCostPct, setMaxExitCostPct] = useState("0.10");
   const [takeProfitUsdt, setTakeProfitUsdt] = useState("");
   const [takeProfitPct, setTakeProfitPct] = useState("0.20");
@@ -640,11 +654,13 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
           <input
             type="checkbox"
             checked={dryRun}
+            disabled={onMainnet}
             onChange={(e) => setDryRun(e.target.checked)}
-            className="accent-accent"
+            className="accent-accent disabled:opacity-60"
           />
           <span className={dryRun ? "text-accent" : "text-text-dim"}>
             следопыт — считать, но не торговать
+            {onMainnet && <span className="text-down"> · на боевой сети только так</span>}
           </span>
         </label>
 

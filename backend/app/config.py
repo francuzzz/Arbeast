@@ -13,19 +13,29 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # Binance USDS-M futures
-    binance_testnet: bool = True
+    # Сеть при старте процесса: testnet или mainnet. Переключается на ходу, но
+    # выбор не переживает перезапуск — стартуем всегда отсюда.
+    network: str = "testnet"
+
+    # Binance USDS-M futures, ключи тестовой сети
     binance_api_key: str = ""
     binance_api_secret: str = ""
+    # Ключи боевой сети лежат отдельно. Общие поля на обе сети опасны: боевой
+    # ключ, положенный по ошибке в тестовое поле, торговал бы настоящими
+    # деньгами под надписью «тестнет».
+    binance_mainnet_api_key: str = ""
+    binance_mainnet_api_secret: str = ""
     # переопределение хоста, если Binance снова переедет
     binance_base_url: str = ""
 
     # Aster futures. На testnet работает только V3 (EIP-712),
     # поэтому нужен адрес основного кошелька, адрес API-кошелька и его приватный ключ.
-    aster_testnet: bool = True
     aster_user: str = ""
     aster_signer: str = ""
     aster_private_key: str = ""
+    aster_mainnet_user: str = ""
+    aster_mainnet_signer: str = ""
+    aster_mainnet_private_key: str = ""
     # V1 (HMAC, только mainnet) — оставлено для будущего боевого режима
     aster_api_key: str = ""
     aster_api_secret: str = ""

@@ -94,6 +94,15 @@ export class ApiError extends Error {
 
 export type ExchangeName = "binance" | "aster";
 
+export type Network = "testnet" | "mainnet";
+
+export interface NetworkState {
+  network: Network;
+  // Предохранитель ALLOW_MAINNET. Даже снятый, охотник на бою пока только следопыт
+  mainnetTradingAllowed: boolean;
+  keys: Record<string, boolean>;
+}
+
 export interface ExchangeInfo {
   name: ExchangeName;
   hasCredentials: boolean;
@@ -607,6 +616,9 @@ export const api = {
       "/health"
     ),
   exchanges: () => request<ExchangeInfo[]>("/market/exchanges"),
+  network: () => request<NetworkState>("/network"),
+  setNetwork: (network: Network) =>
+    request<NetworkState>("/network", { method: "POST", body: JSON.stringify({ network }) }),
   streams: () => request<StreamStatus[]>("/market/streams"),
   symbols: (exchange: string) => request<SymbolInfo[]>(`/market/${exchange}/symbols`),
   depth: (exchange: string, symbol: string, limit = 12) =>

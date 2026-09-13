@@ -30,6 +30,7 @@ from decimal import Decimal
 from enum import Enum
 
 from . import journal
+from .network import is_mainnet
 from .exchanges import ExchangeError, get_adapter
 from .executor import OrderStyle, SpreadJobConfig, get_job, start_job
 from .pnl import pnl_report
@@ -178,6 +179,14 @@ class HunterConfig:
             self.stop_loss_pct,
             self.stop_loss_usdt,
         )
+        if not self.dry_run and is_mainnet():
+            # На боевой сети охотник пока только следопыт: экономика тестнета к
+            # бою отношения не имеет, и пороги, настроенные там, здесь не
+            # проверены. Сначала смотрим на настоящий рынок вхолостую.
+            raise ValueError(
+                "на боевой сети охотник пока работает только следопытом — "
+                "включите «считать, но не торговать»"
+            )
         if self.leverage < 1:
             raise ValueError("плечо не может быть меньше 1")
         if self.leverage > self.max_leverage:

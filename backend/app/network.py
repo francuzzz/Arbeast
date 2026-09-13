@@ -1,0 +1,102 @@
+"""Сеть, в которой работает терминал: тестовая или боевая.
+
+Сеть одна на весь процесс, а не своя у каждой биржи. Смешанный режим —
+боевой Binance против тестового Aster — не имеет смысла: спред между
+настоящим рынком и синтетическим оказался бы дрейфом синтетики, а не
+расхождением рынков. Ровно это мы и ловили на тестнете, приняв дрейф Binance
+testnet за спред.
+
+Выбор не переживает перезапуск: процесс всегда стартует в сети из настройки
+`NETWORK` (по умолчанию тестовой). Проснуться после падения в боевой сети,
+не заметив этого, хуже, чем переключиться заново.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from . import history, journal
+from .config import get_settings
+
+Network = Literal["testnet", "mainnet"]
+NETWORKS: tuple[Network, ...] = ("testnet", "mainnet")
+
+_current: Network | None = None
+
+
+def current() -> Network:
+    global _current
+    if _current is None:
+        configured = get_settings().network.lower()
+        _current = "mainnet" if configured == "mainnet" else "testnet"
+    return _current
+
+
+def is_mainnet() -> bool:
+    return current() == "mainnet"
+
+
+def journal_path(network: Network) -> Path:
+    """Журнал у каждой сети свой.
+
+    Круги тестнета и боя складывать нельзя по той же причине, что круги
+    следопыта с настоящими: получился бы итог, которого не было.
+    """
+    base = Path(get_settings().journal_path)
+    return base.with_name(f"{base.stem}-{network}{base.suffix}")
+
+
+class SwitchRefused(Exception):
+    """Переключаться сейчас нельзя — что-то работает в текущей сети."""
+
+
+def busy_reasons() -> list[str]:
+    """Что мешает переключиться.
+
+    Охотник, сторож или задача живут в памяти и ходят к биржам текущей сети.
+    После переключения сторож спросил бы позицию уже в другой сети, увидел бы
+    пустоту и решил бы, что её закрыли, — а настоящая позиция осталась бы без
+    защиты. Поэтому сначала всё останавливается, потом меняется сеть.
+    """
+    from .executor import list_jobs
+    from .hunter import HunterStatus, list_hunters
+    from .protection import GuardStatus, list_guards
+
+    reasons = []
+    hunting = [h for h in list_hunters() if h.status is HunterStatus.HUNTING]
+    if hunting:
+        reasons.append(f"идёт охота ({len(hunting)})")
+    watching = [g for g in list_guards() if g.status is GuardStatus.WATCHING]
+    if watching:
+        reasons.append(f"стоят сторожа: {', '.join(g.config.symbol for g in watching)}")
+    running = [j for j in list_jobs() if j.status.value in ("WAITING", "FILLING")]
+    if running:
+        reasons.append(f"выполняются задачи: {', '.join(j.config.symbol for j in running)}")
+    return reasons
+
+
+async def switch(target: Network) -> Network:
+    """Переключает сеть. Бросает SwitchRefused, если что-то работает."""
+    global _current
+    if target not in NETWORKS:
+        raise ValueError(f"неизвестная сеть: {target}")
+    if target == current():
+        return target
+
+    reasons = busy_reasons()
+    if reasons:
+        raise SwitchRefused("; ".join(reasons))
+
+    from .exchanges import close_all
+    from .pnl import _price_cache
+
+    # Клиенты и стримы смотрят в хосты старой сети — закрываем, новые
+    # построятся при первом обращении уже с адресами новой.
+    await close_all()
+    _current = target
+    # История графика и курсы — данные другого рынка, смешивать нельзя.
+    history.reset()
+    _price_cache.clear()
+    journal.configure(journal_path(target))
+    return target

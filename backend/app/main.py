@@ -6,7 +6,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .auth import require_token
 from .config import get_settings
-from .exchanges import close_all
+from .exchanges import close_all, get_adapter
+from .network import current as current_network, is_mainnet, journal_path
 from .journal import configure as configure_journal
 from .executor import stop_all
 from .alerts import stop_all as stop_alerts
@@ -21,6 +22,7 @@ from .routers import (
     protection,
     scanner,
     hunter,
+    network,
     spread,
 )
 
@@ -47,7 +49,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Arbeast", version="0.1.0", lifespan=lifespan)
-configure_journal(get_settings().journal_path)
+configure_journal(journal_path(current_network()))
 app.state.web_token = get_settings().web_token
 app.middleware("http")(require_token)
 app.add_middleware(
@@ -67,13 +69,15 @@ app.include_router(protection.router)
 app.include_router(scanner.router)
 app.include_router(pnl.router)
 app.include_router(hunter.router)
+app.include_router(network.router)
 
 
 @app.get("/api/health")
 async def health() -> dict:
-    s = get_settings()
+    testnet = not is_mainnet()
     return {
         "status": "ok",
-        "binance": {"testnet": s.binance_testnet, "keys": bool(s.binance_api_key)},
-        "aster": {"testnet": s.aster_testnet, "keys": bool(s.aster_signer)},
+        "network": current_network(),
+        "binance": {"testnet": testnet, "keys": get_adapter("binance").has_credentials},
+        "aster": {"testnet": testnet, "keys": get_adapter("aster").has_credentials},
     }
