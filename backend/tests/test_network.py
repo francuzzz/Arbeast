@@ -134,3 +134,23 @@ def test_live_hunting_on_mainnet_is_refused_but_tracker_is_allowed():
         live.validate()
 
     HunterConfig(take_profit_pct=D("0.2"), dry_run=True).validate()
+
+
+async def test_switch_forgets_the_old_network_symbol_list(tmp_path, monkeypatch):
+    """Список пар кэшируется на десять минут, а у сетей он разный.
+
+    Без очистки сканер после переключения на бой отдавал 17 пар тестнета
+    вместо 396 боевых — и охотник обходил бы не тот рынок.
+    """
+    from app import config, scanner, spread
+
+    monkeypatch.setattr(config.get_settings(), "journal_path", str(tmp_path / "hunts.jsonl"))
+    scanner._symbols_cache[("binance", "aster")] = (10**12, ["BTCUSDT"])
+    scanner._price_cache[("binance", "BTCUSDT")] = (10**12, D("1"))
+    spread._funding_cache[("binance", "BTCUSDT")] = (10**12, object())
+
+    await network.switch("mainnet")
+
+    assert scanner._symbols_cache == {}
+    assert scanner._price_cache == {}
+    assert spread._funding_cache == {}

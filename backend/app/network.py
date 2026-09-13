@@ -91,12 +91,21 @@ async def switch(target: Network) -> Network:
     from .exchanges import close_all
     from .pnl import _price_cache
 
+    from .scanner import _price_cache as scanner_prices
+    from .scanner import _symbols_cache
+    from .spread import _funding_cache
+
     # Клиенты и стримы смотрят в хосты старой сети — закрываем, новые
     # построятся при первом обращении уже с адресами новой.
     await close_all()
     _current = target
-    # История графика и курсы — данные другого рынка, смешивать нельзя.
+    # История графика, курсы, фандинг и список пар — данные другого рынка.
+    # Список пар живёт в кэше десять минут, и без очистки сканер после
+    # переключения на бой показывал 17 пар тестнета вместо 396 боевых.
     history.reset()
     _price_cache.clear()
+    scanner_prices.clear()
+    _symbols_cache.clear()
+    _funding_cache.clear()
     journal.configure(journal_path(target))
     return target
