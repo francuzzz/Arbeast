@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from decimal import Decimal
 
 from app.exchanges import stream as stream_mod
 from app.exchanges.stream import (
@@ -117,3 +119,42 @@ async def test_subscription_is_sent_in_chunks():
     sizes = [len(m["params"]) for m in ws.sent]
     assert all(size <= SUBSCRIBE_CHUNK for size in sizes)
     assert sum(sizes) == 120
+
+
+def _book(age: float) -> "BookSnapshot":
+    from app.exchanges.stream import BookSnapshot
+
+    return BookSnapshot("LSKUSDT", [(Decimal("1"), Decimal("5"))], [(Decimal("1.01"), Decimal("5"))],
+                        updated_at=time.time() - age)
+
+
+def test_quiet_book_on_a_live_connection_is_still_good():
+    """Тонкая пара стоит десятки секунд — это не повод идти за стаканом по REST."""
+    s = MarketStream("aster", "wss://example.invalid/stream")
+    s.connected, s.connected_since = True, time.time() - 120
+    s._books["LSKUSDT"] = _book(age=30)
+
+    assert s.book("LSKUSDT") is not None
+
+
+def test_old_book_is_dropped_when_the_connection_broke_since():
+    """Пока соединения не было, изменения могли пройти мимо."""
+    s = MarketStream("aster", "wss://example.invalid/stream")
+    s.connected, s.connected_since = True, time.time() - 10
+    s._books["LSKUSDT"] = _book(age=30)
+    assert s.book("LSKUSDT") is None
+
+    s.connected, s.connected_since = False, None
+    s._books["LSKUSDT"] = _book(age=6)
+    assert s.book("LSKUSDT") is None
+
+
+def test_quiet_book_has_a_ceiling():
+    """Подписку на отдельную пару биржа может потерять молча."""
+    from app.exchanges.stream import QUIET_BOOK_MAX_SEC
+
+    s = MarketStream("aster", "wss://example.invalid/stream")
+    s.connected, s.connected_since = True, time.time() - 1000
+    s._books["LSKUSDT"] = _book(age=QUIET_BOOK_MAX_SEC + 5)
+
+    assert s.book("LSKUSDT") is None

@@ -32,6 +32,7 @@ from enum import Enum
 from . import journal
 from .network import is_mainnet
 from .exchanges import ExchangeError, get_adapter
+from .exchanges.base import RateLimited
 from .executor import OrderStyle, SpreadJobConfig, get_job, start_job
 from .pnl import pnl_report
 from .positions import spread_position
@@ -51,6 +52,9 @@ logger = logging.getLogger(__name__)
 ZERO = Decimal(0)
 MAX_CONSECUTIVE_FAILURES = 10
 MAX_EVENTS = 200
+# Паузу биржи пережидаем кусками: запись в журнал раз в пять минут показывает,
+# что охотник жив, а не завис.
+RATE_LIMIT_WAIT_STEP_SEC = 300.0
 
 # Потолок плеча, который нельзя поднять из интерфейса.
 #
@@ -298,6 +302,16 @@ class HunterLoop:
                     rows = await scan(
                         cfg.exchange_a, cfg.exchange_b, cfg.leg_notional, await self._targets()
                     )
+                except RateLimited as exc:
+                    # Пауза за частоту запросов — не поломка. Раньше охотник
+                    # тратил на неё десять попыток за двадцать секунд и падал,
+                    # хотя пауза длилась час. Ждём её конца; позиции живут под
+                    # своими сторожами, а их ордера предохранитель не держит,
+                    # пока пауза мягкая.
+                    wait = min(max(exc.retry_in, cfg.poll_interval_sec), RATE_LIMIT_WAIT_STEP_SEC)
+                    hunter.note(f"биржа на паузе ({exc}), жду {wait:.0f} с")
+                    await self._sleep(wait)
+                    continue
                 except ExchangeError as exc:
                     failures += 1
                     hunter.note(f"скан не прошёл ({exc}), попытка {failures}")

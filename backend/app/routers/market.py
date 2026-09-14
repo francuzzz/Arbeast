@@ -25,6 +25,26 @@ async def exchanges() -> list[dict]:
     return out
 
 
+@router.get("/limits")
+async def limits() -> list[dict]:
+    """Своя частота запросов к биржам и паузы предохранителя."""
+    out = []
+    for name in list_adapters():
+        breaker = get_adapter(name).rate_limit
+        out.append(
+            {
+                "exchange": name,
+                "requestsLastMin": breaker.requests_last_min,
+                "usedWeight1m": breaker.last_used_weight,
+                "pausedSec": round(breaker.remaining_sec),
+                "hard": breaker.hard,
+                "strikes": breaker.strikes,
+                "reason": breaker.reason if breaker.remaining_sec > 0 else None,
+            }
+        )
+    return out
+
+
 @router.get("/streams")
 async def streams() -> list[dict]:
     """Состояние WebSocket-стримов: подключены ли и насколько свежи данные."""

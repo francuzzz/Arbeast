@@ -21,6 +21,18 @@ class ExchangeError(RuntimeError):
         super().__init__(f"[{exchange}] {message}" + (f" (code={code})" if code else ""))
 
 
+class RateLimited(ExchangeError):
+    """Запрос не отправлен: биржа держит нас на паузе за частоту запросов.
+
+    Это не поломка, а ожидание: известно, сколько ещё ждать, и повторять раньше
+    бессмысленно — предохранитель всё равно откажет.
+    """
+
+    def __init__(self, exchange: str, message: str, retry_in: float):
+        self.retry_in = retry_in
+        super().__init__(exchange, message)
+
+
 @dataclass(frozen=True)
 class Market:
     """Торговые ограничения по инструменту — из них считаем допустимые цену и объём."""

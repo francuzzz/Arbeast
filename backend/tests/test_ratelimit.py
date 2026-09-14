@@ -59,10 +59,9 @@ def test_418_is_a_long_pause():
 
 
 def test_pause_is_capped():
-    clock = Clock()
-    breaker = RateLimitBreaker("binance", clock)
-    for _ in range(20):
-        breaker.observe(418, {})
+    """Даже если биржа просит ждать сутки, дольше часа не стоим."""
+    breaker = RateLimitBreaker("binance", Clock())
+    breaker.observe(418, {"Retry-After": "86400"})
     assert breaker.remaining_sec == MAX_PAUSE_SEC
 
 
@@ -123,3 +122,64 @@ async def test_adapter_stops_sending_after_429():
 
     assert len(calls) == 1, "второй запрос не должен был дойти до биржи"
     await adapter._client.aclose()
+
+
+def test_burst_of_429_from_requests_already_in_flight_is_one_strike():
+    """Скан шлёт запросы разом, и 429 приходит на все, что ушли до паузы.
+
+    Раньше каждый такой ответ считался повтором: шесть ответов за секунду
+    растили паузу до часа, и Aster выпадал из-за одного превышения.
+    """
+    clock = Clock()
+    breaker = RateLimitBreaker("aster", clock)
+
+    for _ in range(8):
+        breaker.observe(429, {})
+        clock.now += 0.1
+
+    assert breaker.strikes == 1
+    assert breaker.remaining_sec == pytest.approx(PAUSE_429_SEC - 0.8)
+
+
+def test_request_sent_after_the_pause_is_a_real_repeat():
+    clock = Clock()
+    breaker = RateLimitBreaker("aster", clock)
+    breaker.observe(429, {})
+
+    clock.now += PAUSE_429_SEC + 1          # пауза кончилась, запрос ушёл снова
+    breaker.observe(429, {})
+
+    assert breaker.strikes == 2
+    assert breaker.remaining_sec == PAUSE_429_SEC * 2
+
+
+def test_retry_after_on_an_in_flight_answer_still_extends_the_pause():
+    clock = Clock()
+    breaker = RateLimitBreaker("aster", clock)
+    breaker.observe(429, {})
+    breaker.observe(429, {"Retry-After": "120"})
+
+    assert breaker.strikes == 1
+    assert breaker.remaining_sec == 120
+
+
+def test_pause_error_says_how_long_to_wait():
+    from app.exchanges.base import RateLimited
+
+    breaker = RateLimitBreaker("aster", Clock())
+    breaker.observe(429, {})
+    with pytest.raises(RateLimited) as err:
+        breaker.check("GET")
+    assert err.value.retry_in == PAUSE_429_SEC
+
+
+def test_requests_per_minute_are_counted():
+    clock = Clock()
+    breaker = RateLimitBreaker("aster", clock)
+    for _ in range(5):
+        breaker.observe(200, {})
+    clock.now += 61
+    breaker.observe(200, {"x-mbx-used-weight-1m": "42"})
+
+    assert breaker.requests_last_min == 1
+    assert breaker.last_used_weight == 42

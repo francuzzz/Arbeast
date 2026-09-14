@@ -27,6 +27,13 @@ DEPTH_LEVELS = 20
 DEPTH_INTERVAL = "100ms"
 # Стакан старше этого считаем протухшим и откатываемся на REST
 DEFAULT_STALENESS_SEC = 5.0
+# ...если только соединение не рвалось с тех пор, как стакан пришёл. Стримы
+# шлют обновление, только когда стакан меняется, и на тонкой паре он может
+# стоять десятки секунд. Считать такой стакан протухшим значило ходить за ним
+# по REST на каждом проходе скана — два запроса на пару раз в две секунды, —
+# хотя стрим жив и сообщил бы о любом изменении. Предел всё же есть: подписку
+# на отдельную пару биржа может потерять молча.
+QUIET_BOOK_MAX_SEC = 60.0
 # Биржа рвёт соединение с 1008 «Too many requests», если слать SUBSCRIBE
 # по одному на символ. Копим и отправляем одним сообщением.
 SUBSCRIBE_BATCH_DELAY_SEC = 0.25
@@ -104,6 +111,8 @@ class MarketStream:
         self._last_idle_check = 0.0
         self._clock = time.time
         self.connected = False
+        # Когда поднялось текущее соединение; None — если его нет
+        self.connected_since: float | None = None
         self.last_error: str | None = None
 
     # --- управление подпиской ---
@@ -189,9 +198,20 @@ class MarketStream:
     def book(self, symbol: str) -> BookSnapshot | None:
         """Свежий стакан или None, если его нет либо он протух."""
         snapshot = self._books.get(symbol.upper())
-        if snapshot is None or snapshot.age_sec > self.staleness_sec:
+        if snapshot is None:
             return None
-        return snapshot
+        age = snapshot.age_sec
+        if age <= self.staleness_sec:
+            return snapshot
+        # Тихий рынок: стакан старый, но соединение живо с момента его прихода,
+        # значит изменений просто не было.
+        quiet = (
+            self.connected
+            and self.connected_since is not None
+            and snapshot.updated_at >= self.connected_since
+            and age <= QUIET_BOOK_MAX_SEC
+        )
+        return snapshot if quiet else None
 
     async def close(self) -> None:
         if self._flush_task:
@@ -206,6 +226,7 @@ class MarketStream:
             self._task = None
         self._ws = None
         self.connected = False
+        self.connected_since = None
 
     # --- транспорт ---
 
@@ -233,6 +254,9 @@ class MarketStream:
                     self.connected = True
                     self.last_error = None
                     started = self._clock()
+                    # Стаканы, пришедшие до этого соединения, тихими не считаются:
+                    # пока его не было, изменения могли пройти мимо.
+                    self.connected_since = time.time()
                     await self._subscribe(sorted(self._symbols))
                     logger.info("%s: стрим подключён, пар %d", self.name, len(self._symbols))
                     async for raw in ws:
@@ -244,6 +268,7 @@ class MarketStream:
             finally:
                 self._ws = None
                 self.connected = False
+                self.connected_since = None
 
             lived = None if started is None else self._clock() - started
             wait = next_reconnect_delay(delay, lived)

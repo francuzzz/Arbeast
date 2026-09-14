@@ -585,3 +585,26 @@ async def test_stopped_tracker_does_not_leave_rounds_hanging(tmp_path):
     s = journal.summarize(rounds)
     assert (s.wins, s.losses) == (0, 0)
     assert s.unfilled == len(rounds)
+
+
+async def test_rate_limit_pause_is_waited_out_not_counted_as_failures(monkeypatch):
+    """Пауза на час — не повод падать после десяти попыток за двадцать секунд."""
+    from app import hunter as hunter_mod
+    from app.exchanges.base import RateLimited
+
+    make_pair()
+    calls = 0
+
+    async def paused_scan(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise RateLimited("aster", "запросы на паузе ещё 3529 с", 0.01)
+
+    monkeypatch.setattr(hunter_mod, "scan", paused_scan)
+
+    hunter = await hunt(config(), seconds=0.5)
+
+    assert calls > hunter_mod.MAX_CONSECUTIVE_FAILURES
+    assert hunter.status == HunterStatus.STOPPED
+    assert hunter.error is None
+    assert any("биржа на паузе" in line for line in hunter.log)

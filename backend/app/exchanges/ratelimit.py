@@ -17,14 +17,21 @@ Binance дошёл до 2063 из 2400 единиц веса в минуту.
   веса за минуту (так делают и Binance, и Aster). Останавливаются только
   чтения до конца минуты; ордера проходят, чтобы тормоз не мешал закрыть
   позицию.
+
+Повтором считается запрос, отправленный уже после паузы. Скан шлёт несколько
+запросов разом, и на первый `429` приходят `429` и на остальные — они ушли в
+сеть до паузы. Раньше каждый такой ответ считался повтором: шесть ответов за
+секунду растили паузу 30 → 60 → … → 3600 с, и Aster на час выпадал из-за
+одного превышения.
 """
 
 from __future__ import annotations
 
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 
-from .base import ExchangeError
+from .base import RateLimited
 
 WEIGHT_LIMIT_PER_MIN = 2400
 SOFT_BRAKE_SHARE = 0.85
@@ -34,6 +41,9 @@ MAX_PAUSE_SEC = 3600.0
 # Если за это время повторов не было, счётчик повторов обнуляется: пауза
 # снова начнётся с малой, а не с той, до которой дорос прошлый инцидент.
 STRIKES_FORGOTTEN_AFTER_SEC = 600.0
+# Сколько после отказа ещё могут возвращаться ответы на запросы, ушедшие до
+# него. Равно таймауту HTTP-клиента адаптеров: дольше запрос не живёт.
+IN_FLIGHT_SEC = 15.0
 
 # Методы, которые меняют состояние на бирже. Мягкий тормоз их не держит.
 MUTATING = frozenset({"POST", "PUT", "DELETE"})
@@ -48,10 +58,23 @@ class RateLimitBreaker:
         self.reason: str | None = None
         self.strikes = 0
         self._last_strike_at = 0.0
+        # Время ответов за последнюю минуту — чтобы видеть свою частоту
+        # до того, как её покажет биржа отказом.
+        self._responses: deque[float] = deque()
+        self.last_used_weight: int | None = None
 
     @property
     def remaining_sec(self) -> float:
         return max(0.0, self.paused_until - self._clock())
+
+    @property
+    def requests_last_min(self) -> int:
+        self._trim(self._clock())
+        return len(self._responses)
+
+    def _trim(self, now: float) -> None:
+        while self._responses and now - self._responses[0] > 60.0:
+            self._responses.popleft()
 
     def check(self, method: str = "GET") -> None:
         """Отказывает в запросе, пока действует пауза."""
@@ -60,19 +83,29 @@ class RateLimitBreaker:
             return
         if not self.hard and method.upper() in MUTATING:
             return
-        raise ExchangeError(
-            self.name, f"запросы на паузе ещё {remaining:.0f} с — {self.reason}"
+        raise RateLimited(
+            self.name, f"запросы на паузе ещё {remaining:.0f} с — {self.reason}", remaining
         )
 
     def observe(self, status: int, headers: Mapping[str, str]) -> None:
         """Разбирает ответ биржи и при необходимости ставит паузу."""
         now = self._clock()
+        self._responses.append(now)
+        self._trim(now)
         if status in (418, 429):
+            retry_after = _retry_after(headers)
+            if self.hard and self.remaining_sec > 0 and now - self._last_strike_at < IN_FLIGHT_SEC:
+                # Ответ на запрос, ушедший до паузы: это тот же отказ, а не
+                # новый повтор. Растить за него паузу нельзя.
+                if retry_after and now + retry_after > self.paused_until:
+                    self.paused_until = now + min(retry_after, MAX_PAUSE_SEC)
+                if status == 418:
+                    self.reason = "биржа заблокировала IP (418)"
+                return
             if now - self._last_strike_at > STRIKES_FORGOTTEN_AFTER_SEC:
                 self.strikes = 0
             self.strikes += 1
             self._last_strike_at = now
-            retry_after = _retry_after(headers)
             if status == 418:
                 pause = PAUSE_418_SEC * self.strikes
                 reason = "биржа заблокировала IP (418)"
@@ -85,6 +118,8 @@ class RateLimitBreaker:
             return
 
         used = _used_weight(headers)
+        if used is not None:
+            self.last_used_weight = used
         if used is not None and used >= WEIGHT_LIMIT_PER_MIN * SOFT_BRAKE_SHARE:
             # Вес считается за календарную минуту — ждём её конца
             until_minute_end = 60.0 - (now % 60.0) + 1.0
