@@ -33,6 +33,47 @@ class RateLimited(ExchangeError):
         super().__init__(exchange, message)
 
 
+class OutcomeUnknown(ExchangeError):
+    """Запрос мог дойти до биржи и исполниться, но ответа нет.
+
+    Таймаут чтения или обрыв посреди ответа не значат «ордера нет»: биржа могла
+    его принять и залить. Раньше такие сбои были обычной ошибкой, и исполнитель
+    закрывал вторую ногу, хотя первая, возможно, уже стояла в рынке. С этой
+    ошибкой ордер сначала ищут по `clientOrderId`, и только потом решают.
+    """
+
+
+# Методы, после сбоя которых на бирже могло что-то измениться
+MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE"})
+# Код Binance «Timeout waiting for response from backend server. Send status
+# unknown»: биржа сама говорит, что не знает, исполнен ли запрос
+SEND_STATUS_UNKNOWN_CODE = -1007
+
+
+def transport_error(exchange: str, method: str, exc: Exception) -> ExchangeError:
+    """Ошибка транспорта: точно не отправлено или результат неизвестен."""
+    import httpx
+
+    text = f"сеть недоступна: {type(exc).__name__}"
+    # Соединение не установлено — запрос до биржи не дошёл
+    not_sent = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+    if method.upper() in MUTATING_METHODS and not not_sent:
+        return OutcomeUnknown(exchange, f"{text} — запрос мог исполниться")
+    return ExchangeError(exchange, text)
+
+
+def http_error(exchange: str, method: str, status: int, text: str, body: Any) -> ExchangeError:
+    """Ошибка по HTTP-ответу. 5xx на меняющем запросе — результат неизвестен."""
+    if isinstance(body, dict):
+        message, code = body.get("msg", text), body.get("code")
+    else:
+        message, code = f"HTTP {status}: {text[:200]}", None
+    unknown = method.upper() in MUTATING_METHODS and (
+        status >= 500 or code == SEND_STATUS_UNKNOWN_CODE
+    )
+    return (OutcomeUnknown if unknown else ExchangeError)(exchange, message, code)
+
+
 @dataclass(frozen=True)
 class Market:
     """Торговые ограничения по инструменту — из них считаем допустимые цену и объём."""
@@ -260,6 +301,13 @@ class ExchangeAdapter(ABC):
 
     @abstractmethod
     async def get_order(self, symbol: str, order_id: str) -> Order: ...
+
+    async def find_order(self, symbol: str, client_order_id: str) -> Order | None:
+        """Ордер по нашему clientOrderId; None — если биржа такого не знает.
+
+        Нужен после потерянного ответа: ордер мог встать, а номера у нас нет.
+        """
+        raise ExchangeError(self.name, "поиск ордера по clientOrderId не поддерживается")
 
     @abstractmethod
     async def cancel_order(self, symbol: str, order_id: str) -> None: ...

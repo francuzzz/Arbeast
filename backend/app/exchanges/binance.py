@@ -16,6 +16,8 @@ from .base import (
     ExchangeAdapter,
     DEFAULT_FEES,
     ExchangeError,
+    http_error,
+    transport_error,
     Fees,
     Funding,
     Income,
@@ -41,6 +43,10 @@ TESTNET_LEGACY = "https://testnet.binancefuture.com"
 
 WS_TESTNET = "wss://demo-fstream.binance.com/stream"
 WS_MAINNET = "wss://fstream.binance.com/stream"
+
+
+# «Order does not exist»: ордера с таким номером или clientOrderId у биржи нет
+ORDER_DOES_NOT_EXIST = -2013
 
 
 class BinanceFutures(ExchangeAdapter):
@@ -105,22 +111,24 @@ class BinanceFutures(ExchangeAdapter):
             except httpx.HTTPError as exc:
                 # Транспортные ошибки httpx приходят с пустым текстом — без обёртки
                 # задача падала с пустым сообщением и не ловилась как ExchangeError.
-                raise ExchangeError(self.name, f"сеть недоступна: {type(exc).__name__}") from exc
+                # Таймаут на ордере — не «ордера нет»: см. OutcomeUnknown.
+                raise transport_error(self.name, method, exc) from exc
         else:
             try:
                 resp = await self._client.request(method, path, params=params)
             except httpx.HTTPError as exc:
                 # Транспортные ошибки httpx приходят с пустым текстом — без обёртки
                 # задача падала с пустым сообщением и не ловилась как ExchangeError.
-                raise ExchangeError(self.name, f"сеть недоступна: {type(exc).__name__}") from exc
+                # Таймаут на ордере — не «ордера нет»: см. OutcomeUnknown.
+                raise transport_error(self.name, method, exc) from exc
 
         self.rate_limit.observe(resp.status_code, resp.headers)
         if resp.status_code >= 400:
             try:
                 body = resp.json()
-                raise ExchangeError(self.name, body.get("msg", resp.text), body.get("code"))
             except ValueError:
-                raise ExchangeError(self.name, f"HTTP {resp.status_code}: {resp.text[:200]}")
+                body = None
+            raise http_error(self.name, method, resp.status_code, resp.text, body)
         return resp.json()
 
     # --- public ---
@@ -268,6 +276,20 @@ class BinanceFutures(ExchangeAdapter):
                 "GET", "/fapi/v1/order", {"symbol": symbol, "orderId": order_id}, signed=True
             )
         )
+
+    async def find_order(self, symbol: str, client_order_id: str) -> Order | None:
+        try:
+            data = await self._request(
+                "GET",
+                "/fapi/v1/order",
+                {"symbol": symbol, "origClientOrderId": client_order_id},
+                signed=True,
+            )
+        except ExchangeError as exc:
+            if exc.code == ORDER_DOES_NOT_EXIST:
+                return None
+            raise
+        return self._to_order(data)
 
     async def cancel_order(self, symbol: str, order_id: str) -> None:
         await self._request(

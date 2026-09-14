@@ -7,6 +7,7 @@ from decimal import Decimal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from ..network import SwitchRefused
 from ..protection import Guard, GuardConfig, get_guard, list_guards, start_guard, stop_guard
 
 router = APIRouter(prefix="/api/protection", tags=["protection"])
@@ -44,6 +45,8 @@ def _guard_json(guard: Guard) -> dict:
         "qty": str(guard.qty),
         "reason": guard.reason,
         "jobId": guard.job_id,
+        "armed": guard.armed,
+        "closeAttempts": guard.close_attempts,
         "error": guard.error,
         "startedAt": guard.started_at,
         "finishedAt": guard.finished_at,
@@ -72,7 +75,10 @@ async def start(req: GuardRequest) -> dict:
     )
     if not config.has_any_threshold:
         raise HTTPException(status_code=400, detail="задайте хотя бы один порог: TP или SL")
-    return _guard_json(start_guard(config))
+    try:
+        return _guard_json(start_guard(config))
+    except SwitchRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/guards")

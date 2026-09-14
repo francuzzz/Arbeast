@@ -6,26 +6,49 @@
 бирже. Сторож локальный и следит за тем, что реально важно, — сколько даст
 немедленное закрытие позиции по стакану с учётом комиссий.
 
-**Важное ограничение.** Раз сторож локальный, он работает только пока жив этот
-процесс. Биржевой стоп пережил бы перезапуск, этот — нет.
+**Закрытие подтверждается.** Запуск закрывающей задачи — ещё не закрытие:
+задача может упасть, биржа — отклонить ордер, ответ — потеряться. Раньше
+сторож завершался сразу после запуска, охотник видел конец задачи и снова
+заходил в пару, хотя позиция могла остаться открытой. Теперь сторож в
+состоянии `CLOSING` держит позицию, пока обе биржи не покажут ноль и наших
+заявок не останется. Не вышло за несколько попыток — `FAILED`, и пара
+заблокирована.
+
+**Перезапуск.** Сторож локальный, и пока процесс лежит, защиты нет — биржевой
+стоп пережил бы это, этот нет. Но состояние сторожей пишется на диск и при
+запуске восстанавливается раньше, чем API начнёт принимать запросы: позиция
+снова под защитой, прежде чем кто-то сможет запустить новый вход.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from enum import Enum
+from pathlib import Path
 
-from .exchanges import ExchangeError
-from .executor import OrderStyle, SpreadJobConfig, start_job
+from .exchanges import ExchangeAdapter, ExchangeError, Order, get_adapter
+from .executor import CLIENT_ID_PREFIX, OrderStyle, SpreadJob, SpreadJobConfig, start_job, stop_job
 from .positions import spread_position
+
+logger = logging.getLogger(__name__)
 
 ZERO = Decimal(0)
 # Сколько сетевых сбоев подряд терпим, прежде чем признать защиту неработающей
 MAX_CONSECUTIVE_FAILURES = 5
+# Сколько раз пытаемся закрыть позицию, прежде чем признать, что не выходит
+MAX_CLOSE_ATTEMPTS = 5
+# Сколько ждём одну закрывающую задачу
+CLOSE_JOB_TIMEOUT_SEC = 120.0
+# Пауза перед проверкой, чтобы биржи успели отразить сделки в позициях
+CLOSE_SETTLE_SEC = 1.0
+
+DECIMAL_FIELDS = ("take_profit_pct", "take_profit_usdt", "stop_loss_pct", "stop_loss_usdt", "part_qty")
 
 
 def validate_thresholds(
@@ -59,9 +82,10 @@ def validate_thresholds(
 
 class GuardStatus(str, Enum):
     WATCHING = "WATCHING"    # следит за позицией
-    TRIGGERED = "TRIGGERED"  # условие сработало, закрытие запущено
+    CLOSING = "CLOSING"      # условие сработало, закрываем и проверяем по биржам
+    TRIGGERED = "TRIGGERED"  # сработал, закрытие подтверждено на обеих биржах
     STOPPED = "STOPPED"      # снят вручную или позиция закрылась без нас
-    FAILED = "FAILED"        # ошибка, требующая внимания
+    FAILED = "FAILED"        # ошибка, требующая внимания: позиция могла остаться
 
 
 @dataclass
@@ -106,11 +130,16 @@ class Guard:
     config: GuardConfig
     status: GuardStatus = GuardStatus.WATCHING
     reason: str | None = None          # что именно сработало
-    job_id: str | None = None          # задача закрытия, которую сторож запустил
+    job_id: str | None = None          # последняя задача закрытия
     error: str | None = None
     net_pnl: Decimal = ZERO            # последний замер
     net_pct: Decimal = ZERO
     qty: Decimal = ZERO
+    # Видели ли позицию открытой хоть раз: до этого пустота значит «вход идёт»
+    armed: bool = False
+    close_attempts: int = 0
+    # Сеть, в которой стоит сторож: позиция другой сети — не его позиция
+    network: str = ""
     log: list[str] = field(default_factory=list)
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
@@ -140,9 +169,13 @@ def check_thresholds(cfg: GuardConfig, net_pnl: Decimal, net_pct: Decimal) -> st
 
 class GuardWatcher:
     def __init__(self, guard: Guard) -> None:
+        from .network import current
+
         self.guard = guard
         self.cfg = guard.config
         self._stop = asyncio.Event()
+        if not guard.network:
+            guard.network = current()
 
     def stop(self) -> None:
         self._stop.set()
@@ -150,7 +183,7 @@ class GuardWatcher:
     async def run(self) -> None:
         guard, cfg = self.guard, self.cfg
         failures = 0
-        armed = False   # видели ли позицию открытой хоть раз
+        cancelled = False
         try:
             if not cfg.has_any_threshold:
                 raise ValueError("не задан ни один порог — сторожить нечего")
@@ -161,7 +194,14 @@ class GuardWatcher:
                 cfg.stop_loss_usdt,
             )
 
+            if guard.status is GuardStatus.CLOSING:
+                # Процесс перезапустился посреди закрытия — доводим его до конца
+                guard.note("закрытие было прервано перезапуском — продолжаем")
+                await self._close_until_flat()
+                return
+
             while not self._stop.is_set():
+                self._check_network()
                 try:
                     # История начислений сторожу не нужна, а она самый дорогой запрос.
                     pos = await spread_position(
@@ -180,25 +220,36 @@ class GuardWatcher:
                     continue
                 failures = 0
 
-                if not pos.is_open or pos.close is None:
-                    # До первого появления позиции пустота значит «вход ещё идёт»,
-                    # а не «позиция закрыта». Без этого различения сторож,
-                    # поставленный одновременно с входом, снимал сам себя на
-                    # первом же опросе и позиция оставалась без защиты.
-                    if armed:
-                        guard.status = GuardStatus.STOPPED
-                        guard.note("позиция закрыта — сторож больше не нужен")
-                        break
-                    if time.time() - guard.started_at >= cfg.arm_timeout_sec:
-                        guard.status = GuardStatus.STOPPED
-                        guard.note("позиция так и не появилась — вход не состоялся")
+                if pos.close is None:
+                    waited = time.time() - guard.started_at >= cfg.arm_timeout_sec
+                    if not pos.is_open:
+                        # До первого появления позиции пустота значит «вход ещё
+                        # идёт», а не «позиция закрыта». Без этого различения
+                        # сторож, поставленный одновременно с входом, снимал сам
+                        # себя на первом же опросе.
+                        if guard.armed:
+                            guard.status = GuardStatus.STOPPED
+                            guard.note("позиция закрыта — сторож больше не нужен")
+                            break
+                        if waited:
+                            guard.status = GuardStatus.STOPPED
+                            guard.note("позиция так и не появилась — вход не состоялся")
+                            break
+                    elif guard.armed or waited:
+                        # Позиция есть, но непарная: одна нога пустая. Стоп по
+                        # спреду тут не посчитать, а голая нога — чистый риск.
+                        legs = ", ".join(f"{leg.exchange} {leg.qty}" for leg in pos.legs)
+                        guard.reason = f"непарная позиция ({legs})"
+                        guard.note(f"сработало: {guard.reason} — закрываем")
+                        await self._close_until_flat()
                         break
                     await self._sleep(cfg.poll_interval_sec)
                     continue
 
-                if not armed:
-                    armed = True
+                if not guard.armed:
+                    guard.armed = True
                     guard.note(f"позиция взята под защиту: {pos.close.qty}")
+                    _save()
 
                 close = pos.close
                 guard.net_pnl, guard.net_pct, guard.qty = close.net_pnl, close.net_pct, close.qty
@@ -207,8 +258,7 @@ class GuardWatcher:
                 if reason:
                     guard.reason = reason
                     guard.note(f"сработало: {reason}")
-                    await self._close(close.qty)
-                    guard.status = GuardStatus.TRIGGERED
+                    await self._close_until_flat()
                     break
 
                 await self._sleep(cfg.poll_interval_sec)
@@ -216,8 +266,10 @@ class GuardWatcher:
                 guard.status = GuardStatus.STOPPED
                 guard.note("снят вручную")
         except asyncio.CancelledError:
-            guard.status = GuardStatus.STOPPED
-            guard.note("отменён")
+            # Процесс останавливается. Состояние на диске не трогаем: после
+            # запуска защита продолжится с того же места.
+            cancelled = True
+            guard.note("процесс останавливается — защита продолжится после перезапуска")
             raise
         except Exception as exc:
             guard.status = GuardStatus.FAILED
@@ -225,26 +277,147 @@ class GuardWatcher:
             guard.note(f"ошибка: {guard.error}")
         finally:
             guard.finished_at = time.time()
+            if not cancelled:
+                _save()
 
-    async def _close(self, qty: Decimal) -> None:
-        cfg = self.cfg
-        part = cfg.part_qty or qty
-        job = start_job(
-            SpreadJobConfig(
-                symbol=cfg.symbol,
-                total_qty=qty,
-                part_qty=min(part, qty),
-                exchange_a=cfg.exchange_a,
-                exchange_b=cfg.exchange_b,
-                # Позицию надо закрыть по факту срабатывания, а не ждать спреда.
-                trigger_spread_pct=Decimal("-1000"),
-                order_style=cfg.order_style,
-                reduce_only=True,
-                interval_sec=cfg.interval_sec,
+    def _check_network(self) -> None:
+        from .network import current
+
+        if current() != self.guard.network:
+            raise ExchangeError(
+                "spread",
+                f"сеть переключилась на {current()} — сторож сети {self.guard.network} остановлен",
             )
+
+    # --- закрытие ---
+
+    async def _close_until_flat(self) -> None:
+        """Закрывает позицию и не отпускает её, пока обе биржи не покажут ноль."""
+        guard, cfg = self.guard, self.cfg
+        guard.status = GuardStatus.CLOSING
+        _save()
+        while True:
+            if self._stop.is_set():
+                guard.status = GuardStatus.STOPPED
+                guard.note("снят вручную посреди закрытия — позиция может оставаться открытой")
+                return
+
+            legs, orders = await self._exposure()
+            for adapter, order in orders:
+                try:
+                    await adapter.cancel_order(cfg.symbol, order.order_id)
+                    guard.note(f"снята наша заявка {order.client_order_id} на {adapter.name}")
+                except ExchangeError as exc:
+                    guard.note(f"заявку {order.client_order_id} на {adapter.name} не снять: {exc}")
+
+            if not orders and all(qty == 0 for qty in legs.values()):
+                guard.status = GuardStatus.TRIGGERED
+                guard.note("закрытие подтверждено: позиций и наших заявок на обеих биржах нет")
+                return
+
+            if guard.close_attempts >= MAX_CLOSE_ATTEMPTS:
+                shown = ", ".join(f"{name} {qty}" for name, qty in legs.items())
+                raise ExchangeError(
+                    "spread",
+                    f"позиция не закрыта после {guard.close_attempts} попыток ({shown}"
+                    + (", остались заявки" if orders else "")
+                    + ") — вход в пару заблокирован, проверьте позиции вручную",
+                )
+
+            guard.close_attempts += 1
+            _save()
+            if any(qty != 0 for qty in legs.values()):
+                await self._close_once(legs)
+            await self._sleep(CLOSE_SETTLE_SEC)
+
+    async def _exposure(self) -> tuple[dict[str, Decimal], list[tuple[ExchangeAdapter, Order]]]:
+        """Позиции на обеих биржах и наши заявки, оставшиеся в стаканах."""
+        cfg = self.cfg
+        failures = 0
+        while True:
+            try:
+                legs: dict[str, Decimal] = {}
+                orders: list[tuple[ExchangeAdapter, Order]] = []
+                for name in (cfg.exchange_a, cfg.exchange_b):
+                    adapter = get_adapter(name)
+                    positions = await adapter.positions(cfg.symbol)
+                    legs[name] = sum((p.qty for p in positions if p.symbol == cfg.symbol), ZERO)
+                    orders += [
+                        (adapter, o)
+                        for o in await adapter.open_orders(cfg.symbol)
+                        if o.client_order_id.startswith(CLIENT_ID_PREFIX)
+                    ]
+                return legs, orders
+            except ExchangeError as exc:
+                failures += 1
+                self.guard.note(f"не удалось проверить закрытие ({exc}), попытка {failures}")
+                if failures >= MAX_CONSECUTIVE_FAILURES:
+                    raise
+                await asyncio.sleep(cfg.poll_interval_sec)
+
+    async def _close_once(self, legs: dict[str, Decimal]) -> None:
+        guard, cfg = self.guard, self.cfg
+        qty_a, qty_b = legs[cfg.exchange_a], legs[cfg.exchange_b]
+        # Первая попытка — как настроено, повторные — по рынку: закрыть важнее цены
+        style: OrderStyle = cfg.order_style if guard.close_attempts <= 1 else "MARKET"
+
+        if qty_a != 0 and qty_b != 0 and (qty_a > 0) != (qty_b > 0):
+            qty = min(abs(qty_a), abs(qty_b))
+            part = cfg.part_qty or qty
+            job = start_job(
+                SpreadJobConfig(
+                    symbol=cfg.symbol,
+                    total_qty=qty,
+                    part_qty=min(part, qty),
+                    exchange_a=cfg.exchange_a,
+                    exchange_b=cfg.exchange_b,
+                    # Позицию надо закрыть по факту срабатывания, а не ждать спреда.
+                    trigger_spread_pct=Decimal("-1000"),
+                    order_style=style,
+                    reduce_only=True,
+                    interval_sec=cfg.interval_sec,
+                )
+            )
+            guard.job_id = job.id
+            guard.note(f"попытка {guard.close_attempts}: закрытие {qty} задачей {job.id[:8]}")
+            await self._wait(job)
+            return
+
+        # Парной части нет — остались непарные ноги. Каждую закрываем по рынку.
+        for name, qty in legs.items():
+            if qty == 0:
+                continue
+            adapter = get_adapter(name)
+            side = "SELL" if qty > 0 else "BUY"
+            try:
+                rounded = (await adapter.market(cfg.symbol)).round_qty(abs(qty))
+                await adapter.place_order(
+                    cfg.symbol,
+                    side,  # type: ignore[arg-type]
+                    rounded,
+                    type="MARKET",
+                    reduce_only=True,
+                    client_order_id=f"{CLIENT_ID_PREFIX}g{guard.id[:8]}-{guard.close_attempts}{name[:1]}",
+                )
+                guard.note(f"попытка {guard.close_attempts}: {side} {rounded} на {name} по рынку")
+            except ExchangeError as exc:
+                # Что бы ни случилось с ордером, следующая проверка увидит правду
+                guard.note(f"!! попытка {guard.close_attempts}: {name} не закрыт ({exc})")
+
+    async def _wait(self, job: SpreadJob) -> None:
+        if job.task is None:
+            return
+        done, _ = await asyncio.wait({job.task}, timeout=CLOSE_JOB_TIMEOUT_SEC)
+        if not done:
+            self.guard.note(
+                f"задача закрытия {job.id[:8]} идёт дольше {CLOSE_JOB_TIMEOUT_SEC:.0f} с — останавливаем"
+            )
+            stop_job(job.id)
+            await asyncio.wait({job.task}, timeout=30)
+        self.guard.note(
+            f"задача закрытия {job.id[:8]}: {job.status.value}"
+            + (f" ({job.error})" if job.error else "")
         )
-        self.guard.job_id = job.id
-        self.guard.note(f"запущено закрытие {qty} задачей {job.id[:8]}")
 
     async def _sleep(self, seconds: float) -> None:
         try:
@@ -257,14 +430,94 @@ class GuardWatcher:
 
 _guards: dict[str, Guard] = {}
 _watchers: dict[str, GuardWatcher] = {}
+# Файл с состоянием сторожей текущей сети. None — не сохраняем (тесты)
+_store: Path | None = None
 
 
-def start_guard(config: GuardConfig) -> Guard:
-    guard = Guard(id=uuid.uuid4().hex, config=config)
+def configure_store(path: Path | str | None) -> None:
+    global _store
+    _store = Path(path) if path else None
+
+
+def _record(guard: Guard) -> dict:
+    config = asdict(guard.config)
+    for name in DECIMAL_FIELDS:
+        config[name] = str(config[name]) if config[name] is not None else None
+    return {
+        "id": guard.id,
+        "network": guard.network,
+        "status": guard.status.value,
+        "armed": guard.armed,
+        "reason": guard.reason,
+        "closeAttempts": guard.close_attempts,
+        "config": config,
+    }
+
+
+def _save() -> None:
+    """Пишет на диск сторожей, которым ещё есть что делать."""
+    if _store is None:
+        return
+    active = [
+        _record(g) for g in _guards.values() if g.status in (GuardStatus.WATCHING, GuardStatus.CLOSING)
+    ]
+    try:
+        _store.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _store.with_name(_store.name + ".tmp")
+        tmp.write_text(json.dumps(active, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(_store)
+    except OSError as exc:
+        logger.warning("состояние сторожей не сохранено: %s", exc)
+
+
+def _launch(guard: Guard) -> None:
     watcher = GuardWatcher(guard)
     _guards[guard.id] = guard
     _watchers[guard.id] = watcher
     guard.task = asyncio.create_task(watcher.run())
+
+
+def restore_guards() -> int:
+    """Поднимает сторожей, сохранённых до остановки процесса."""
+    if _store is None or not _store.exists():
+        return 0
+    try:
+        items = json.loads(_store.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("состояние сторожей не прочитано: %s", exc)
+        return 0
+
+    restored = 0
+    for item in items:
+        if item.get("id") in _guards:
+            continue
+        raw = dict(item["config"])
+        for name in DECIMAL_FIELDS:
+            raw[name] = Decimal(raw[name]) if raw.get(name) is not None else None
+        guard = Guard(
+            id=item["id"],
+            config=GuardConfig(**raw),
+            status=GuardStatus(item.get("status", GuardStatus.WATCHING.value)),
+            armed=bool(item.get("armed")),
+            reason=item.get("reason"),
+            close_attempts=int(item.get("closeAttempts", 0)),
+            network=item.get("network", ""),
+        )
+        guard.note(
+            "восстановлен после перезапуска"
+            + (" посреди закрытия" if guard.status is GuardStatus.CLOSING else "")
+        )
+        _launch(guard)
+        restored += 1
+    return restored
+
+
+def start_guard(config: GuardConfig) -> Guard:
+    from .network import current, ensure_can_start
+
+    ensure_can_start("сторожа")
+    guard = Guard(id=uuid.uuid4().hex, config=config, network=current())
+    _launch(guard)
     thresholds = ", ".join(
         part
         for part in (
@@ -276,6 +529,7 @@ def start_guard(config: GuardConfig) -> Guard:
         if part
     )
     guard.note(f"сторож на {config.symbol}: {thresholds}")
+    _save()
     return guard
 
 
@@ -296,8 +550,8 @@ def stop_guard(guard_id: str) -> bool:
 
 
 async def stop_all() -> None:
-    for watcher in _watchers.values():
-        watcher.stop()
+    """Остановка процесса. Сторожей не снимаем, а прерываем: их состояние
+    остаётся на диске, и после запуска защита продолжится."""
     tasks = [g.task for g in _guards.values() if g.task and not g.task.done()]
     for task in tasks:
         task.cancel()

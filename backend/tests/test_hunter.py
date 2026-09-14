@@ -254,12 +254,12 @@ async def test_entry_is_written_to_the_journal(tmp_path):
     assert not r.is_closed, "круг закрывается только когда позиции не станет"
 
 
-def test_pair_is_freed_when_the_close_job_ends_not_when_the_guard_fires():
+def test_pair_is_freed_only_when_the_close_is_confirmed():
     """Сработавший сторож — ещё не свободная пара, но и не занятая навсегда.
 
-    Статус TRIGGERED у сторожа конечный: он таким и остаётся после закрытия.
-    Пока занятость снималась по нему, пара оставалась занятой до перезапуска
-    процесса, и охотник переставал заходить в неё вообще.
+    Раньше пара освобождалась, как только задача закрытия переставала
+    выполняться — в том числе когда она падала, а позиция оставалась. Теперь
+    пара свободна, только когда сторож подтвердил закрытие по обеим биржам.
     """
     import time as time_mod
 
@@ -279,7 +279,7 @@ def test_pair_is_freed_when_the_close_job_ends_not_when_the_guard_fires():
 
     entry, close = job("entry", JobStatus.DONE), job("close", JobStatus.FILLING)
     guard = Guard(id="g", config=GuardConfig(symbol="BTCUSDT"))
-    guard.status, guard.job_id = GuardStatus.TRIGGERED, "close"
+    guard.status, guard.job_id = GuardStatus.CLOSING, "close"
 
     executor_mod._jobs.update({"entry": entry, "close": close})
     protection_mod._guards["g"] = guard
@@ -298,8 +298,12 @@ def test_pair_is_freed_when_the_close_job_ends_not_when_the_guard_fires():
         )
 
         assert loop._still_busy(shot) is True, "закрытие ещё идёт — пара занята"
-        close.status = JobStatus.DONE
-        assert loop._still_busy(shot) is False, "закрытие кончилось — пара свободна"
+        close.status = JobStatus.FAILED
+        assert loop._still_busy(shot) is True, "задача упала, а позиция не проверена — пара занята"
+        guard.status = GuardStatus.FAILED
+        assert loop._still_busy(shot) is True, "сторож не подтвердил закрытие — пара заблокирована"
+        guard.status = GuardStatus.TRIGGERED
+        assert loop._still_busy(shot) is False, "закрытие подтверждено по биржам — пара свободна"
     finally:
         executor_mod._jobs.pop("entry", None)
         executor_mod._jobs.pop("close", None)
@@ -608,3 +612,20 @@ async def test_rate_limit_pause_is_waited_out_not_counted_as_failures(monkeypatc
     assert hunter.status == HunterStatus.STOPPED
     assert hunter.error is None
     assert any("биржа на паузе" in line for line in hunter.log)
+
+
+async def test_hunter_does_not_enter_on_top_of_an_existing_position():
+    """Занятость охотника живёт в памяти, а позиция — на бирже.
+
+    После перезапуска или неудачного закрытия позиция может стоять, а охотник
+    о ней не знать. Заходить поверх — удвоить позицию, которую никто не сторожит.
+    """
+    a = FakeExchange("binance", price=D("100.0"), open_position_qty=D("1"))
+    b = FakeExchange("aster", price=D("101.0"), open_position_qty=D("-1"))
+    register_adapter("binance", a)
+    register_adapter("aster", b)
+
+    hunter = await hunt(config())
+
+    assert a.orders == [] and b.orders == []
+    assert any("уже есть позиция" in line for line in hunter.log)

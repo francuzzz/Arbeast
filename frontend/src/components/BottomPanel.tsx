@@ -19,7 +19,7 @@ const TABS: { id: Tab; label: string; badge?: (jobs: Job[], guards: Guard[]) => 
     label: "Активные триггеры",
     badge: (jobs, guards) =>
       jobs.filter((j) => j.status === "WAITING" || j.status === "FILLING").length +
-      guards.filter((g) => g.status === "WATCHING").length,
+      guards.filter((g) => g.status === "WATCHING" || g.status === "CLOSING").length,
   },
   { id: "pnl", label: "История PnL" },
   { id: "balances", label: "Балансы" },

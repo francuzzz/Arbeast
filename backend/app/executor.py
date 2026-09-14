@@ -1,13 +1,22 @@
 """Исполнитель спреда: заливает парную позицию порциями по триггеру.
 
-Обе ноги ставятся одновременно. Два риска, которые здесь решаются явно:
+Обе ноги ставятся одновременно. Риски, которые здесь решаются явно:
 
 1. **Разный шаг лота.** У Binance BTCUSDT шаг 0.0001, у Aster — 0.001. Если
    округлять каждую ногу по своему шагу, позиции разъедутся. Поэтому объём
    порции квантуется по более грубому шагу из двух.
 2. **Частичное исполнение.** IOC может залить одну ногу целиком, а вторую —
-   наполовину. Разницу тут же срезаем reduce-only ордером на перекошенной
-   ноге: восстановить хедж важнее, чем добрать объём.
+   наполовину. На входе разницу срезаем reduce-only ордером на перекошенной
+   ноге: восстановить хедж важнее, чем добрать объём. На выходе срезать нельзя —
+   это снова открыло бы позицию, — поэтому дозакрываем отстающую ногу.
+3. **Неизвестный результат.** Таймаут или обрыв на постановке ордера не значит
+   «ордера нет»: биржа могла его принять и залить. Каждый ордер ставится со
+   своим `clientOrderId`, и после потерянного ответа его сначала ищут на бирже.
+   Компенсировать вслепую нельзя: закрыв вторую ногу, пока первая на самом деле
+   стоит, получили бы голую позицию ровно там, где её не ждали.
+4. **Сверка по позициям.** После любого сбоя учёт задачи правду знать не может,
+   поэтому перекос между ногами проверяется и устраняется по данным самих бирж.
+   Не вышло — задача помечается `unhedged`, и охотник не заходит в пару снова.
 """
 
 from __future__ import annotations
@@ -22,6 +31,7 @@ from typing import Literal
 
 from .config import get_settings
 from .exchanges import ExchangeAdapter, ExchangeError, Order, get_adapter, get_stream
+from .exchanges.base import OutcomeUnknown
 from .positions import spread_position
 from .spread import Direction, SpreadSide, quote_spread
 
@@ -29,7 +39,19 @@ ZERO = Decimal(0)
 OrderStyle = Literal["MARKET", "IOC", "MAKER"]
 # Статусы, после которых ордера в стакане больше нет
 TERMINAL_STATUSES = {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}
+# Начало clientOrderId всех наших ордеров: по нему сторож отличает свои заявки
+# от чужих, когда проверяет, что после закрытия ничего не осталось.
+CLIENT_ID_PREFIX = "as-"
 
+# Сколько раз ищем ордер, ответ на который потерялся, и с какой паузой
+ORDER_LOOKUP_ATTEMPTS = 5
+ORDER_LOOKUP_PAUSE_SEC = 1.0
+# Сколько раз проверяем, что снятая лимитка действительно снята
+CANCEL_CONFIRM_ATTEMPTS = 5
+# Сверка по позициям после сбоя. Пауза нужна, чтобы биржи успели отразить
+# последние сделки в позиции.
+SETTLE_ATTEMPTS = 3
+SETTLE_DELAY_SEC = 1.0
 
 # Нижняя граница шага опроса, когда стакан приходит по HTTP, а не стримом.
 REST_POLL_FLOOR_SEC = 1.0
@@ -158,6 +180,11 @@ class SpreadJob:
     last_metric_pct: Decimal | None = None
     last_metric_net_pct: Decimal | None = None
     metric_label: str = "спред"
+    # Сеть, в которой задача запущена. Ордер в другой сети она не поставит.
+    network: str = ""
+    # Перекос между ногами, который не удалось устранить даже сверкой по
+    # позициям. Пока он есть, заходить в пару снова нельзя.
+    unhedged: bool = False
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     task: asyncio.Task | None = field(default=None, repr=False)
@@ -205,12 +232,21 @@ class SpreadJob:
 
 class SpreadExecutor:
     def __init__(self, job: SpreadJob) -> None:
+        from .network import current
+
         self.job = job
         self.cfg = job.config
         self._stop = asyncio.Event()
         # Спред, по которому позиция была набрана. Заполняется только при
         # закрытии — по нему считается, сколько круг заработает суммарно.
         self._entry_spread_pct: Decimal | None = None
+        if not job.network:
+            job.network = current()
+        self._seq = 0
+        # Уходил ли в сеть хоть один ордер: сверять позиции без него незачем
+        self._orders_sent = False
+        # Был сбой, после которого учёт мог разойтись с биржами
+        self._trouble = False
 
     def stop(self) -> None:
         self._stop.set()
@@ -218,76 +254,82 @@ class SpreadExecutor:
     # --- основной цикл ---
 
     async def run(self) -> None:
-        job, cfg = self.job, self.cfg
+        job = self.job
         try:
-            await self._guard_testnet()
-            if cfg.reduce_only and cfg.direction is None:
-                cfg.direction = await self._resolve_close_direction()
-            step = await self._common_step()
-            await self._apply_leverage()
-
-            deadline = time.time() + cfg.timeout_sec if cfg.timeout_sec else None
-            index = 0
-            empty_parts = 0
-
-            while job.filled_qty < cfg.total_qty and not self._stop.is_set():
-                remaining = cfg.total_qty - job.filled_qty
-                part = self._quantize(min(cfg.part_qty, remaining), step)
-                if part <= 0:
-                    job.note(f"остаток {remaining} меньше шага лота {step} — заканчиваем")
-                    break
-
-                job.status = JobStatus.WAITING
-                side = await self._wait_for_trigger(part, deadline)
-                if side is None:
-                    job.status = JobStatus.STOPPED
-                    job.note("остановлено: триггер не сработал")
-                    break
-
-                job.status = JobStatus.FILLING
-                index += 1
-                if cfg.order_style == "MAKER":
-                    fill = await self._fill_part_maker(side, part, index)
-                else:
-                    fill = await self._fill_part(side, part, index, step)
-                job.fills.append(fill)
-                part_filled = min(fill.buy_qty, fill.sell_qty)
-                job.filled_qty += part_filled
-
-                if part_filled <= 0:
-                    empty_parts += 1
-                    if empty_parts >= cfg.max_empty_parts:
-                        job.status = JobStatus.STOPPED
-                        job.note(
-                            f"остановлено: {empty_parts} порции подряд не исполнились"
-                        )
-                        break
-                else:
-                    empty_parts = 0
-
-                job.note(
-                    f"порция {index}: {fill.buy_qty} @ {fill.buy_price} / "
-                    f"{fill.sell_qty} @ {fill.sell_price}, "
-                    f"спред {fill.realized_spread_pct:.4f}% "
-                    f"(нетто {fill.realized_net_spread_pct:.4f}%)"
-                    + (f", хвост {fill.residual_delta}" if fill.residual_delta else "")
-                )
-
-                if job.filled_qty < cfg.total_qty and not self._stop.is_set():
-                    await self._sleep(cfg.interval_sec)
-
-            if job.status not in (JobStatus.STOPPED, JobStatus.FAILED):
-                job.status = JobStatus.DONE if job.filled_qty >= cfg.total_qty else JobStatus.STOPPED
+            await self._run()
+            if self._trouble:
+                await self._settle()
         except asyncio.CancelledError:
             job.status = JobStatus.STOPPED
             job.note("отменено")
             raise
         except Exception as exc:
             job.status = JobStatus.FAILED
-            job.error = str(exc)
-            job.note(f"ошибка: {exc}")
+            job.error = str(exc) or type(exc).__name__
+            job.note(f"ошибка: {job.error}")
+            if self._orders_sent:
+                await self._settle()
         finally:
             job.finished_at = time.time()
+
+    async def _run(self) -> None:
+        job, cfg = self.job, self.cfg
+        await self._guard_testnet()
+        if cfg.reduce_only and cfg.direction is None:
+            cfg.direction = await self._resolve_close_direction()
+        step = await self._common_step()
+        await self._apply_leverage()
+
+        deadline = time.time() + cfg.timeout_sec if cfg.timeout_sec else None
+        index = 0
+        empty_parts = 0
+
+        while job.filled_qty < cfg.total_qty and not self._stop.is_set():
+            remaining = cfg.total_qty - job.filled_qty
+            part = self._quantize(min(cfg.part_qty, remaining), step)
+            if part <= 0:
+                job.note(f"остаток {remaining} меньше шага лота {step} — заканчиваем")
+                break
+
+            job.status = JobStatus.WAITING
+            side = await self._wait_for_trigger(part, deadline)
+            if side is None:
+                job.status = JobStatus.STOPPED
+                job.note("остановлено: триггер не сработал")
+                break
+
+            job.status = JobStatus.FILLING
+            index += 1
+            if cfg.order_style == "MAKER":
+                fill = await self._fill_part_maker(side, part, index)
+            else:
+                fill = await self._fill_part(side, part, index, step)
+            job.fills.append(fill)
+            part_filled = min(fill.buy_qty, fill.sell_qty)
+            job.filled_qty += part_filled
+
+            if part_filled <= 0:
+                empty_parts += 1
+                if empty_parts >= cfg.max_empty_parts:
+                    job.status = JobStatus.STOPPED
+                    job.note(f"остановлено: {empty_parts} порции подряд не исполнились")
+                    break
+            else:
+                empty_parts = 0
+
+            job.note(
+                f"порция {index}: {fill.buy_qty} @ {fill.buy_price} / "
+                f"{fill.sell_qty} @ {fill.sell_price}, "
+                f"спред {fill.realized_spread_pct:.4f}% "
+                f"(нетто {fill.realized_net_spread_pct:.4f}%)"
+                + (f", хвост {fill.residual_delta}" if fill.residual_delta else "")
+            )
+
+            if job.filled_qty < cfg.total_qty and not self._stop.is_set():
+                await self._sleep(cfg.interval_sec)
+
+        if job.status not in (JobStatus.STOPPED, JobStatus.FAILED):
+            job.status = JobStatus.DONE if job.filled_qty >= cfg.total_qty else JobStatus.STOPPED
 
     # --- подготовка ---
 
@@ -441,6 +483,124 @@ class SpreadExecutor:
             await self._sleep(pause)
         return None
 
+    # --- постановка ордеров ---
+
+    def _check_network(self) -> None:
+        from .network import current
+
+        if current() != self.job.network:
+            raise ExchangeError(
+                "spread",
+                f"сеть переключилась на {current()} посреди задачи, начатой в {self.job.network}",
+            )
+
+    def _client_id(self, role: str) -> str:
+        """Свой clientOrderId на каждый ордер: по нему ордер ищут после сбоя."""
+        self._seq += 1
+        return f"{CLIENT_ID_PREFIX}{self.job.id[:8]}-{self._seq}{role}"
+
+    async def _submit(
+        self,
+        adapter: ExchangeAdapter,
+        side: str,
+        qty: Decimal,
+        *,
+        role: str,
+        type: str = "MARKET",
+        price: Decimal | None = None,
+        time_in_force: str = "GTC",
+        reduce_only: bool = False,
+    ) -> Order:
+        """Ставит ордер и добивается определённости.
+
+        Возвращает ордер, если он есть на бирже. Бросает `ExchangeError`, если
+        его точно нет, и `OutcomeUnknown`, если выяснить так и не удалось.
+        """
+        self._check_network()
+        client_id = self._client_id(role)
+        self._orders_sent = True
+        try:
+            return await adapter.place_order(
+                self.cfg.symbol,
+                side,  # type: ignore[arg-type]
+                qty,
+                type=type,  # type: ignore[arg-type]
+                price=price,
+                time_in_force=time_in_force,  # type: ignore[arg-type]
+                reduce_only=reduce_only,
+                client_order_id=client_id,
+            )
+        except OutcomeUnknown as exc:
+            self.job.note(
+                f"!! {adapter.name}: ответ на ордер {client_id} потерян ({exc}) — ищем его на бирже"
+            )
+            found = await self._lookup(adapter, client_id, exc, resting=time_in_force == "GTX")
+            self.job.note(
+                f"{adapter.name}: ордер {client_id} найден — {found.status}, исполнено {found.filled_qty}"
+            )
+            return found
+
+    async def _lookup(
+        self, adapter: ExchangeAdapter, client_id: str, cause: Exception, resting: bool
+    ) -> Order:
+        """Ищет ордер по clientOrderId после потерянного ответа."""
+        misses = 0
+        last_error: Exception | None = None
+        last_seen: Order | None = None
+        for attempt in range(ORDER_LOOKUP_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(ORDER_LOOKUP_PAUSE_SEC)
+            try:
+                order = await adapter.find_order(self.cfg.symbol, client_id)
+            except ExchangeError as exc:
+                last_error = exc
+                continue
+            if order is None:
+                misses += 1
+                # Одного «не найден» мало: биржа могла ещё не записать ордер.
+                if misses >= 2:
+                    raise ExchangeError(
+                        adapter.name, f"ордер {client_id} до биржи не дошёл: {cause}"
+                    ) from cause
+                continue
+            # Лимитка в стакане так и стоит — это нормально. IOC и рыночный
+            # ждём до конечного статуса, чтобы знать исполненный объём.
+            if resting or order.status in TERMINAL_STATUSES:
+                return order
+            last_seen = order
+        if last_seen is not None:
+            return last_seen
+        self._trouble = True
+        raise OutcomeUnknown(
+            adapter.name,
+            f"результат ордера {client_id} неизвестен: {last_error or cause}",
+        )
+
+    async def _place(
+        self, adapter: ExchangeAdapter, side: str, qty: Decimal, reference: Decimal, role: str
+    ) -> Order:
+        market = await adapter.market(self.cfg.symbol)
+        qty = market.round_qty(qty)
+
+        if self.cfg.order_style == "MARKET":
+            return await self._submit(
+                adapter, side, qty, role=role, type="MARKET", reduce_only=self.cfg.reduce_only
+            )
+
+        # IOC по цене с допуском: берём ликвидность сразу, но не хуже лимита
+        slip = self.cfg.max_slippage_pct / Decimal(100)
+        limit = reference * (Decimal(1) + slip) if side == "BUY" else reference * (Decimal(1) - slip)
+        return await self._submit(
+            adapter,
+            side,
+            qty,
+            role=role,
+            type="LIMIT",
+            price=market.round_price(limit),
+            time_in_force="IOC",
+            reduce_only=self.cfg.reduce_only,
+        )
+
     # --- исполнение порции ---
 
     async def _fill_part(
@@ -448,26 +608,43 @@ class SpreadExecutor:
     ) -> PartFill:
         long_ad = get_adapter(side.long_exchange)
         short_ad = get_adapter(side.short_exchange)
-        tag = f"as-{self.job.id[:8]}-{index}"
 
-        buy_task = self._place(long_ad, "BUY", qty, side.buy_price, f"{tag}-l")
-        sell_task = self._place(short_ad, "SELL", qty, side.sell_price, f"{tag}-s")
-        buy_res, sell_res = await asyncio.gather(buy_task, sell_task, return_exceptions=True)
+        buy_res, sell_res = await asyncio.gather(
+            self._place(long_ad, "BUY", qty, side.buy_price, "l"),
+            self._place(short_ad, "SELL", qty, side.sell_price, "s"),
+            return_exceptions=True,
+        )
+        for res in (buy_res, sell_res):
+            if isinstance(res, BaseException) and not isinstance(res, Exception):
+                raise res  # отмена задачи и подобное не глотаем
 
-        buy_err = buy_res if isinstance(buy_res, BaseException) else None
-        sell_err = sell_res if isinstance(sell_res, BaseException) else None
+        buy_err = buy_res if isinstance(buy_res, Exception) else None
+        sell_err = sell_res if isinstance(sell_res, Exception) else None
+
+        if isinstance(buy_err, OutcomeUnknown) or isinstance(sell_err, OutcomeUnknown):
+            # Одна из ног могла встать, а могла нет. Закрывать вторую по нашему
+            # учёту нельзя — голой осталась бы как раз первая. Решает сверка.
+            self._trouble = True
+            raise OutcomeUnknown(
+                "spread", f"порция {index}: результат ордера неизвестен — {buy_err or sell_err}"
+            )
 
         if buy_err and sell_err:
             raise ExchangeError("spread", f"обе ноги не встали: {buy_err} | {sell_err}")
 
-        # одна нога встала, вторая отвалилась — позиция голая, немедленно закрываем
         if buy_err or sell_err:
-            naked_adapter = short_ad if buy_err else long_ad
-            naked_order: Order = sell_res if buy_err else buy_res  # type: ignore[assignment]
             failed = buy_err or sell_err
-            self.job.note(f"нога не встала ({failed}) — закрываем голую позицию")
-            await self._unwind(naked_adapter, naked_order)
-            raise ExchangeError("spread", f"порция {index} отменена: {failed}")
+            if self.cfg.reduce_only:
+                buy_res, sell_res = await self._retry_close_leg(
+                    long_ad, short_ad, buy_res, sell_res, failed  # type: ignore[arg-type]
+                )
+            else:
+                # Вход: одна нога встала, вторая точно нет — закрываем голую
+                filled_ad = short_ad if buy_err else long_ad
+                filled_order: Order = sell_res if buy_err else buy_res  # type: ignore[assignment]
+                self.job.note(f"нога не встала ({failed}) — закрываем голую позицию")
+                await self._unwind(filled_ad, filled_order)
+                raise ExchangeError("spread", f"порция {index} отменена: {failed}")
 
         buy: Order = buy_res  # type: ignore[assignment]
         sell: Order = sell_res  # type: ignore[assignment]
@@ -481,9 +658,7 @@ class SpreadExecutor:
                     f"{order.order_id} — в отчёте расчётная цена"
                 )
 
-        residual, trimmed_buy, trimmed_sell = await self._rebalance(
-            long_ad, short_ad, buy, sell, step
-        )
+        residual, buy_adj, sell_adj = await self._rebalance(long_ad, short_ad, buy, sell, step)
 
         return PartFill(
             index=index,
@@ -492,13 +667,175 @@ class SpreadExecutor:
             long_exchange=side.long_exchange,
             short_exchange=side.short_exchange,
             buy_price=buy.avg_price or side.buy_price,
-            buy_qty=buy.filled_qty - trimmed_buy,
+            buy_qty=buy.filled_qty + buy_adj,
             sell_price=sell.avg_price or side.sell_price,
-            sell_qty=sell.filled_qty - trimmed_sell,
+            sell_qty=sell.filled_qty + sell_adj,
             spread_pct=side.spread_pct,
             residual_delta=residual,
             fee_pct=side.fee_pct,
         )
+
+    async def _retry_close_leg(
+        self,
+        long_ad: ExchangeAdapter,
+        short_ad: ExchangeAdapter,
+        buy_res: Order | Exception,
+        sell_res: Order | Exception,
+        failed: Exception,
+    ) -> tuple[Order, Order]:
+        """Закрытие: одна нога закрылась, вторая точно нет.
+
+        Откатывать закрывшуюся ногу — значит снова открыть позицию. Цель
+        закрытия другая, поэтому дозакрываем ту, что не встала.
+        """
+        if isinstance(buy_res, Exception):
+            done: Order = sell_res  # type: ignore[assignment]
+            adapter, side = long_ad, "BUY"
+        else:
+            done = buy_res
+            adapter, side = short_ad, "SELL"
+        if done.filled_qty <= 0:
+            raise ExchangeError("spread", f"нога закрытия не встала: {failed}")
+
+        self.job.note(f"нога закрытия на {adapter.name} не встала ({failed}) — повторяем по рынку")
+        qty = (await adapter.market(self.cfg.symbol)).round_qty(done.filled_qty)
+        try:
+            retry = await self._submit(adapter, side, qty, role="r", type="MARKET", reduce_only=True)
+        except ExchangeError as exc:
+            self._trouble = True
+            raise ExchangeError(
+                "spread", f"нога закрытия на {adapter.name} не встала и после повтора: {exc}"
+            ) from exc
+        return (retry, done) if side == "BUY" else (done, retry)
+
+    async def _unwind(self, adapter: ExchangeAdapter, order: Order) -> None:
+        """Закрывает на входе голую ногу по рынку."""
+        if order.filled_qty <= 0:
+            return
+        opposite = "SELL" if order.side == "BUY" else "BUY"
+        try:
+            fix = await self._submit(
+                adapter, opposite, order.filled_qty, role="u", type="MARKET", reduce_only=True
+            )
+        except ExchangeError as exc:
+            self._trouble = True
+            self.job.note(f"!! не удалось закрыть голую ногу на {adapter.name}: {exc}")
+            return
+        if fix.filled_qty < order.filled_qty:
+            self._trouble = True
+            self.job.note(
+                f"!! голая нога на {adapter.name} закрыта частично: "
+                f"{fix.filled_qty} из {order.filled_qty}"
+            )
+
+    async def _rebalance(
+        self,
+        long_ad: ExchangeAdapter,
+        short_ad: ExchangeAdapter,
+        buy: Order,
+        sell: Order,
+        step: Decimal,
+    ) -> tuple[Decimal, Decimal, Decimal]:
+        """Устраняет перекос между ногами порции.
+
+        Возвращает (оставшийся перекос, поправку к купленному, поправку к
+        проданному). Поправки — фактически исполненный объём компенсации: на
+        входе срезанное вычитается из учёта, на выходе дозакрытое прибавляется.
+        """
+        delta = buy.filled_qty - sell.filled_qty
+        if abs(delta) < step:
+            return delta, ZERO, ZERO
+
+        if not self.cfg.reduce_only:
+            # Вход: одна нога набрала больше — срезаем лишнее с неё.
+            adapter, side, leg, sign = (
+                (long_ad, "SELL", "buy", -1) if delta > 0 else (short_ad, "BUY", "sell", -1)
+            )
+        else:
+            # Выход: одна нога закрылась сильнее. Срезать её нельзя — reduce-only
+            # в ту же сторону биржа отклонит, а позицию надо закрыть, а не
+            # открыть. Купили больше, чем продали, — значит недопродан лонг.
+            adapter, side, leg, sign = (
+                (short_ad, "SELL", "sell", 1) if delta > 0 else (long_ad, "BUY", "buy", 1)
+            )
+
+        excess = abs(delta)
+        market = await adapter.market(self.cfg.symbol)
+        want = market.round_qty(excess)
+        price = buy.avg_price or sell.avg_price
+        if want <= 0 or (price and want * price < market.min_notional):
+            self.job.note(
+                f"перекос {excess} на {adapter.name} меньше минимального ордера — оставляем"
+            )
+            return delta, ZERO, ZERO
+
+        try:
+            fix = await self._submit(adapter, side, want, role="f", type="MARKET", reduce_only=True)
+        except ExchangeError as exc:
+            self._trouble = True
+            self.job.note(f"!! перекос {excess} на {adapter.name} не устранён: {exc}")
+            return delta, ZERO, ZERO
+
+        # Считаем исполненное, а не запрошенное: биржа могла залить меньше
+        done = min(fix.filled_qty, want)
+        adjustment = Decimal(sign) * done
+        buy_adj, sell_adj = (adjustment, ZERO) if leg == "buy" else (ZERO, adjustment)
+        residual = (buy.filled_qty + buy_adj) - (sell.filled_qty + sell_adj)
+        if done < want:
+            self._trouble = True
+            self.job.note(
+                f"!! перекос устранён частично: {done} из {want} на {adapter.name}, "
+                f"осталось {residual}"
+            )
+        else:
+            action = "дозакрыт" if self.cfg.reduce_only else "срезан"
+            self.job.note(f"перекос {done} {action} на {adapter.name}")
+        return residual, buy_adj, sell_adj
+
+    # --- сверка по позициям ---
+
+    async def _settle(self) -> None:
+        """Сверяет ноги по позициям бирж и устраняет перекос.
+
+        Учёт задачи после сбоя правду знать не может: ответ мог потеряться,
+        компенсация — исполниться частично. Позиции на биржах — единственное,
+        чему здесь можно верить. Правило одно для входа и выхода: лишнее — у
+        ноги, которая смотрит в сторону перекоса, её и уменьшаем.
+        """
+        cfg, job = self.cfg, self.job
+        for attempt in range(SETTLE_ATTEMPTS):
+            await asyncio.sleep(SETTLE_DELAY_SEC)
+            try:
+                pos = await spread_position(
+                    cfg.symbol, cfg.exchange_a, cfg.exchange_b, with_funding_history=False
+                )
+                step = await self._common_step()
+            except Exception as exc:
+                job.note(f"сверка позиций не удалась ({exc})")
+                continue
+
+            net = pos.net_delta
+            if abs(net) < step:
+                job.note("сверка: перекос устранён" if attempt else "сверка: ноги ровные")
+                job.unhedged = False
+                return
+
+            candidates = [leg for leg in pos.legs if leg.qty != 0 and (leg.qty > 0) == (net > 0)]
+            leg = max(candidates, key=lambda item: abs(item.qty))
+            adapter = get_adapter(leg.exchange)
+            side = "SELL" if net > 0 else "BUY"
+            try:
+                qty = (await adapter.market(cfg.symbol)).round_qty(min(abs(net), abs(leg.qty)))
+                job.note(f"сверка: перекос {net} — {side} {qty} на {leg.exchange}")
+                await self._submit(adapter, side, qty, role="c", type="MARKET", reduce_only=True)
+            except Exception as exc:
+                job.note(f"!! сверка: ордер на {leg.exchange} не прошёл ({exc})")
+
+        job.unhedged = True
+        job.note("!! перекос между ногами не устранён — нужна ручная проверка позиций")
+        if job.status is not JobStatus.FAILED:
+            job.status = JobStatus.FAILED
+            job.error = "перекос между ногами не устранён"
 
     # --- мейкерское исполнение ---
 
@@ -539,34 +876,58 @@ class SpreadExecutor:
         return maker_price(bid, ask, tick, side, self.cfg.maker_improve_ticks)
 
     async def _hedge(self, adapter: ExchangeAdapter, side: str, qty: Decimal) -> Order | None:
-        """Закрывает вторую ногу по рынку. Скорость здесь важнее цены:
-        пока хедж не встал, позиция голая."""
+        """Закрывает вторую ногу по рынку. Скорость здесь важнее цены: пока
+        хедж не встал, позиция голая.
+
+        None — объём меньше шага лота, хеджировать пока нечего. Отказ биржи
+        бросается наружу: решать, что с ним делать, должен вызывающий.
+        """
         market = await adapter.market(self.cfg.symbol)
         qty = market.round_qty(qty)
         if qty <= 0:
             return None
-        try:
-            return await adapter.place_order(
-                self.cfg.symbol,
-                side,  # type: ignore[arg-type]
-                qty,
-                type="MARKET",
-                reduce_only=self.cfg.reduce_only,
-            )
-        except ExchangeError as exc:
-            self.job.note(f"!! хедж {qty} на {adapter.name} не встал: {exc} — позиция голая")
-            return None
+        return await self._submit(
+            adapter, side, qty, role="h", type="MARKET", reduce_only=self.cfg.reduce_only
+        )
 
-    async def _cancel_quietly(self, adapter: ExchangeAdapter, order: Order) -> None:
-        try:
-            await adapter.cancel_order(self.cfg.symbol, order.order_id)
-        except ExchangeError:
-            # ордер мог исполниться или отмениться сам — исполнение всё равно подберём
-            pass
+    async def _cancel_confirmed(self, adapter: ExchangeAdapter, order: Order) -> Order:
+        """Снимает лимитку и дожидается, что её больше нет в стакане.
+
+        Ставить новую заявку, пока отмена старой не подтверждена, нельзя: если
+        старая жива, исполнятся обе. Раньше отказ отмены молча глотался, и
+        следом ставилась новая заявка.
+        """
+        last_error: Exception | None = None
+        for attempt in range(CANCEL_CONFIRM_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(self.cfg.maker_poll_sec)
+            try:
+                await adapter.cancel_order(self.cfg.symbol, order.order_id)
+            except ExchangeError as exc:
+                # Отказ отмены не значит, что заявка стоит: она могла
+                # исполниться или сняться сама. Что с ней, скажет статус.
+                last_error = exc
+            try:
+                fresh = await adapter.get_order(self.cfg.symbol, order.order_id)
+            except ExchangeError as exc:
+                last_error = exc
+                continue
+            if fresh.status in TERMINAL_STATUSES:
+                return fresh
+        self._trouble = True
+        raise OutcomeUnknown(
+            adapter.name,
+            f"отмена заявки {order.order_id} не подтверждена"
+            + (f": {last_error}" if last_error else ""),
+        )
 
     async def _fill_part_maker(self, side: SpreadSide, qty: Decimal, index: int) -> PartFill:
         """Одна порция мейкером: держим лимитку, переставляем за ценой,
-        каждое исполнение немедленно хеджируем на второй бирже."""
+        каждое исполнение немедленно хеджируем на второй бирже.
+
+        Не встал хедж — новых заявок не ставим: иначе мейкерская нога
+        продолжала бы набирать объём, не покрытый ничем.
+        """
         maker_ad, taker_ad, maker_side, taker_side = await self._maker_roles(side)
         market = await maker_ad.market(self.cfg.symbol)
         tick = market.tick_size
@@ -578,23 +939,42 @@ class SpreadExecutor:
             "hedge_notional": ZERO,
             "counted": ZERO,         # учтено по текущему ордеру
         }
+        unhedged = False
         order: Order | None = None
         order_price: Decimal | None = None
         deadline = time.time() + self.cfg.maker_timeout_sec
 
         async def absorb(fresh: Order) -> None:
-            """Подбирает новое исполнение и сразу хеджирует именно его."""
+            """Подбирает новое исполнение и сразу хеджирует непокрытое."""
+            nonlocal unhedged
             new = fresh.filled_qty - state["counted"]
-            if new <= 0:
+            if new > 0:
+                state["counted"] = fresh.filled_qty
+                state["filled"] += new
+                state["maker_notional"] += new * (fresh.avg_price or order_price or ZERO)
+            outstanding = state["filled"] - state["hedged"]
+            if outstanding <= 0 or unhedged:
                 return
-            state["counted"] = fresh.filled_qty
-            state["filled"] += new
-            state["maker_notional"] += new * (fresh.avg_price or order_price or ZERO)
-            hedge = await self._hedge(taker_ad, taker_side, new)
-            if hedge is not None:
-                state["hedged"] += hedge.filled_qty
-                state["hedge_notional"] += hedge.filled_qty * (
-                    hedge.avg_price or ZERO
+            try:
+                hedge = await self._hedge(taker_ad, taker_side, outstanding)
+            except ExchangeError as exc:
+                unhedged = True
+                self._trouble = True
+                self.job.note(
+                    f"!! хедж {outstanding} на {taker_ad.name} не встал: {exc} — "
+                    "новые заявки не ставим"
+                )
+                return
+            if hedge is None:
+                return
+            state["hedged"] += hedge.filled_qty
+            state["hedge_notional"] += hedge.filled_qty * (hedge.avg_price or ZERO)
+            if hedge.filled_qty < hedge.qty:
+                unhedged = True
+                self._trouble = True
+                self.job.note(
+                    f"!! хедж на {taker_ad.name} исполнился частично: "
+                    f"{hedge.filled_qty} из {hedge.qty} — новые заявки не ставим"
                 )
 
         try:
@@ -602,6 +982,7 @@ class SpreadExecutor:
                 state["filled"] < qty
                 and time.time() < deadline
                 and not self._stop.is_set()
+                and not unhedged
             ):
                 best = await self._best_price(maker_ad, maker_side, tick)
                 if best is None:
@@ -614,28 +995,31 @@ class SpreadExecutor:
                     and abs(target - order_price) >= tick * self.cfg.repeg_ticks
                 )
                 if order is not None and moved:
-                    await self._cancel_quietly(maker_ad, order)
-                    try:
-                        await absorb(await maker_ad.get_order(self.cfg.symbol, order.order_id))
-                    except ExchangeError:
-                        pass
-                    order, order_price, state["counted"] = None, None, ZERO
+                    fresh = await self._cancel_confirmed(maker_ad, order)
+                    order = None
+                    await absorb(fresh)
+                    order_price, state["counted"] = None, ZERO
+                    continue
 
                 if order is None:
                     remaining = market.round_qty(qty - state["filled"])
                     if remaining <= 0:
                         break
                     try:
-                        order = await maker_ad.place_order(
-                            self.cfg.symbol,
-                            maker_side,  # type: ignore[arg-type]
+                        order = await self._submit(
+                            maker_ad,
+                            maker_side,
                             remaining,
+                            role="m",
                             type="LIMIT",
                             price=target,
                             time_in_force="GTX",
                             reduce_only=self.cfg.reduce_only,
                         )
                         order_price, state["counted"] = target, ZERO
+                    except OutcomeUnknown:
+                        # Стоит ли заявка, неизвестно — новую поверх не ставим
+                        raise
                     except ExchangeError as exc:
                         # GTX отклоняется, если заявка встала бы тейкером: цена ушла.
                         self.job.note(f"мейкер: заявка отклонена ({exc}), пробуем заново")
@@ -653,24 +1037,28 @@ class SpreadExecutor:
                     order, order_price, state["counted"] = None, None, ZERO
         finally:
             if order is not None:
-                await self._cancel_quietly(maker_ad, order)
-                try:
-                    await absorb(await maker_ad.get_order(self.cfg.symbol, order.order_id))
-                except ExchangeError:
-                    pass
+                fresh = await self._cancel_confirmed(maker_ad, order)
+                await absorb(fresh)
+
+        if unhedged:
+            raise ExchangeError(
+                "spread",
+                f"мейкер: хедж на {taker_ad.name} не встал — порция {index} остановлена, "
+                "новые заявки не ставим",
+            )
 
         filled = state["filled"]
         hedged = state["hedged"]
-        maker_price = state["maker_notional"] / filled if filled else ZERO
-        hedge_price = state["hedge_notional"] / hedged if hedged else ZERO
+        maker_avg = state["maker_notional"] / filled if filled else ZERO
+        hedge_avg = state["hedge_notional"] / hedged if hedged else ZERO
 
         if filled == 0:
             self.job.note(f"мейкер: порция {index} не исполнилась за {self.cfg.maker_timeout_sec}с")
 
         if maker_side == "BUY":
-            buy_price, buy_qty, sell_price, sell_qty = maker_price, filled, hedge_price, hedged
+            buy_price, buy_qty, sell_price, sell_qty = maker_avg, filled, hedge_avg, hedged
         else:
-            buy_price, buy_qty, sell_price, sell_qty = hedge_price, hedged, maker_price, filled
+            buy_price, buy_qty, sell_price, sell_qty = hedge_avg, hedged, maker_avg, filled
 
         # Комиссия круга здесь дешевле: одна нога мейкерская, вторая тейкерская.
         maker_fees, taker_fees = await asyncio.gather(
@@ -693,99 +1081,6 @@ class SpreadExecutor:
             fee_pct=fee_pct,
         )
 
-    async def _place(
-        self, adapter: ExchangeAdapter, side: str, qty: Decimal, reference: Decimal, tag: str
-    ) -> Order:
-        market = await adapter.market(self.cfg.symbol)
-        qty = market.round_qty(qty)
-
-        if self.cfg.order_style == "MARKET":
-            return await adapter.place_order(
-                self.cfg.symbol,
-                side,  # type: ignore[arg-type]
-                qty,
-                type="MARKET",
-                reduce_only=self.cfg.reduce_only,
-                client_order_id=tag,
-            )
-
-        # IOC по цене с допуском: берём ликвидность сразу, но не хуже лимита
-        slip = self.cfg.max_slippage_pct / Decimal(100)
-        limit = reference * (Decimal(1) + slip) if side == "BUY" else reference * (Decimal(1) - slip)
-        return await adapter.place_order(
-            self.cfg.symbol,
-            side,  # type: ignore[arg-type]
-            qty,
-            type="LIMIT",
-            price=market.round_price(limit),
-            time_in_force="IOC",
-            reduce_only=self.cfg.reduce_only,
-            client_order_id=tag,
-        )
-
-    async def _unwind(self, adapter: ExchangeAdapter, order: Order) -> None:
-        """Закрывает случайно оставшуюся голую ногу по рынку."""
-        if order.filled_qty <= 0:
-            return
-        opposite = "SELL" if order.side == "BUY" else "BUY"
-        try:
-            await adapter.place_order(
-                self.cfg.symbol,
-                opposite,  # type: ignore[arg-type]
-                order.filled_qty,
-                type="MARKET",
-                reduce_only=True,
-            )
-        except ExchangeError as exc:
-            self.job.note(f"!! не удалось закрыть голую ногу на {adapter.name}: {exc}")
-
-    async def _rebalance(
-        self,
-        long_ad: ExchangeAdapter,
-        short_ad: ExchangeAdapter,
-        buy: Order,
-        sell: Order,
-        step: Decimal,
-    ) -> tuple[Decimal, Decimal, Decimal]:
-        """Срезает перекос между ногами.
-
-        Возвращает (несрезанный остаток, срезано с длинной ноги, срезано с короткой).
-        Срезанное надо вычесть из учёта: в позиции этого объёма уже нет, и в
-        среднюю цену входа он попадать не должен.
-        """
-        delta = buy.filled_qty - sell.filled_qty
-        if abs(delta) < step:
-            return delta, ZERO, ZERO
-
-        heavy_adapter, heavy_side = (long_ad, "SELL") if delta > 0 else (short_ad, "BUY")
-        excess = abs(delta)
-        market = await heavy_adapter.market(self.cfg.symbol)
-        trim = market.round_qty(excess)
-
-        price = buy.avg_price if delta > 0 else sell.avg_price
-        if trim <= 0 or (price and trim * price < market.min_notional):
-            self.job.note(
-                f"перекос {excess} на {heavy_adapter.name} меньше минимального ордера — оставляем"
-            )
-            return delta, ZERO, ZERO
-
-        try:
-            await heavy_adapter.place_order(
-                self.cfg.symbol,
-                heavy_side,  # type: ignore[arg-type]
-                trim,
-                type="MARKET",
-                reduce_only=True,
-            )
-            self.job.note(f"перекос {trim} срезан на {heavy_adapter.name}")
-            residual = delta - (trim if delta > 0 else -trim)
-            if delta > 0:
-                return residual, trim, ZERO
-            return residual, ZERO, trim
-        except ExchangeError as exc:
-            self.job.note(f"!! перекос {excess} на {heavy_adapter.name} не срезан: {exc}")
-            return delta, ZERO, ZERO
-
 
 # --- реестр задач ---
 
@@ -794,7 +1089,10 @@ _executors: dict[str, SpreadExecutor] = {}
 
 
 def start_job(config: SpreadJobConfig) -> SpreadJob:
-    job = SpreadJob(id=uuid.uuid4().hex, config=config)
+    from .network import current, ensure_can_start
+
+    ensure_can_start("задачу исполнения")
+    job = SpreadJob(id=uuid.uuid4().hex, config=config, network=current())
     executor = SpreadExecutor(job)
     _jobs[job.id] = job
     _executors[job.id] = executor

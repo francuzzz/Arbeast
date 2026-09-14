@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from ..executor import SpreadJob, SpreadJobConfig, get_job, list_jobs, start_job, stop_job
+from ..network import SwitchRefused
 
 router = APIRouter(prefix="/api/executor", tags=["executor"])
 
@@ -68,6 +69,7 @@ def _job_json(job: SpreadJob) -> dict:
         "residualDelta": str(job.residual_delta),
         "parts": len(job.fills),
         "error": job.error,
+        "unhedged": job.unhedged,
         "startedAt": job.started_at,
         "finishedAt": job.finished_at,
         "fills": [
@@ -124,7 +126,10 @@ async def start(req: StartRequest) -> dict:
         maker_improve_ticks=req.makerImproveTicks,
         max_empty_parts=req.maxEmptyParts,
     )
-    return _job_json(start_job(config))
+    try:
+        return _job_json(start_job(config))
+    except SwitchRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/jobs")

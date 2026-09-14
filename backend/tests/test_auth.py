@@ -62,7 +62,7 @@ async def test_middleware_blocks_api_and_passes_health():
 
 
 async def test_no_token_configured_means_no_check():
-    """Локально проверка только мешает — при пустом секрете она выключена."""
+    """С этой же машины без токена можно: локально проверка только мешает."""
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
 
@@ -105,3 +105,31 @@ async def test_both_header_names_open_the_door():
             got = await client.get("/api/positions", headers={header: "s3cret"})
             assert got.status_code == 200, header
         assert (await client.get("/api/positions")).status_code == 401
+
+
+async def test_without_a_token_only_this_machine_gets_in():
+    """Пустой WEB_TOKEN раньше выключал проверку целиком, а порт Docker смотрел
+    наружу: одна пропущенная строка в .env открывала торговлю всем."""
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from app.auth import require_token
+
+    app = FastAPI()
+    app.state.web_token = ""
+    app.middleware("http")(require_token)
+
+    @app.get("/api/market/exchanges")
+    async def exchanges():
+        return ["binance"]
+
+    outside = ASGITransport(app=app, client=("172.21.0.3", 51234))
+    async with AsyncClient(transport=outside, base_url="http://test") as client:
+        assert (await client.get("/api/market/exchanges")).status_code == 401
+        # X-Forwarded-For прислать может кто угодно — ему не верим
+        spoofed = await client.get("/api/market/exchanges", headers={"X-Forwarded-For": "127.0.0.1"})
+        assert spoofed.status_code == 401
+
+    app.state.allow_no_auth = True
+    async with AsyncClient(transport=outside, base_url="http://test") as client:
+        assert (await client.get("/api/market/exchanges")).status_code == 200

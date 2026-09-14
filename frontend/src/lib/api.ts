@@ -257,6 +257,8 @@ export interface JobFill {
 export interface Job {
   id: string;
   status: JobStatus;
+  // Перекос между ногами не устранён даже сверкой — нужна ручная проверка
+  unhedged: boolean;
   symbol: string;
   exchanges: [string, string];
   totalQty: string;
@@ -353,7 +355,7 @@ export interface PositionList {
   positions: SpreadPosition[];
 }
 
-export type GuardStatus = "WATCHING" | "TRIGGERED" | "STOPPED" | "FAILED";
+export type GuardStatus = "WATCHING" | "CLOSING" | "TRIGGERED" | "STOPPED" | "FAILED";
 
 export interface Guard {
   id: string;

@@ -18,6 +18,7 @@ from ..hunter import (
     start_hunter,
     stop_hunter,
 )
+from ..network import SwitchRefused
 from ..universe import normalize_symbol
 
 router = APIRouter(prefix="/api/hunter", tags=["hunter"])
@@ -149,7 +150,10 @@ async def start(req: HunterRequest) -> dict:
         config.validate()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return _json(start_hunter(config))
+    try:
+        return _json(start_hunter(config))
+    except SwitchRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _round_json(r: Round) -> dict:

@@ -41,6 +41,7 @@ from .protection import (
     GuardStatus,
     check_thresholds,
     get_guard,
+    list_guards,
     start_guard,
     stop_guard,
     validate_thresholds,
@@ -55,6 +56,7 @@ MAX_EVENTS = 200
 # Паузу биржи пережидаем кусками: запись в журнал раз в пять минут показывает,
 # что охотник жив, а не завис.
 RATE_LIMIT_WAIT_STEP_SEC = 300.0
+BLOCKED_NOTE_EVERY_SEC = 60.0
 
 # Потолок плеча, который нельзя поднять из интерфейса.
 #
@@ -275,6 +277,8 @@ class HunterLoop:
         self.hunter = hunter
         self.cfg = hunter.config
         self._stop = asyncio.Event()
+        # Когда последний раз писали, что в пару заходить нельзя
+        self._blocked_noted: dict[str, float] = {}
 
     def stop(self) -> None:
         self._stop.set()
@@ -500,25 +504,26 @@ class HunterLoop:
         # задачи, ни сторожа у него нет.
         if shot.dry:
             return True
-        if shot.guard_id:
-            guard = get_guard(shot.guard_id)
-            if guard is not None and guard.status is GuardStatus.WATCHING:
+        guard = get_guard(shot.guard_id) if shot.guard_id else None
+        if guard is not None:
+            if guard.status in (GuardStatus.WATCHING, GuardStatus.CLOSING):
                 return True
-            if guard is not None and guard.status is GuardStatus.TRIGGERED:
-                # Сторож сработал и запустил закрытие. Статус TRIGGERED у него
-                # конечный — он таким и останется навсегда, поэтому занятость
-                # снимаем не по нему, а по задаче закрытия: пока она идёт, пара
-                # занята, а как закончилась — свободна. Раньше проверка шла по
-                # самому статусу, и пара оставалась занятой до перезапуска:
-                # охотник молча переставал заходить в неё вообще.
-                close_job = get_job(guard.job_id) if guard.job_id else None
-                return close_job is not None and close_job.status.value in (
-                    "WAITING",
-                    "FILLING",
-                )
+            if guard.status is GuardStatus.FAILED:
+                # Сторож не подтвердил закрытие или потерял связь с биржей:
+                # позиция могла остаться. Раньше пара освобождалась, как только
+                # задача закрытия переставала выполняться, — даже упавшая, — и
+                # охотник заходил поверх открытой позиции. Теперь пара
+                # заблокирована, пока человек не разберётся.
+                return True
+            if guard.status is GuardStatus.TRIGGERED:
+                # Закрытие подтверждено по обеим биржам — пара свободна
+                return False
 
         job = get_job(shot.job_id)
         if job is not None and job.status.value in ("WAITING", "FILLING"):
+            return True
+        if job is not None and job.unhedged:
+            # Перекос между ногами не устранён даже сверкой
             return True
 
         # Вход не состоялся и сторожа нет — держать пару занятой незачем,
@@ -604,6 +609,8 @@ class HunterLoop:
         if cfg.dry_run:
             self._shoot_dry(row)
             return
+        if not await self._pair_is_clear(row.symbol):
+            return
 
         job = start_job(
             SpreadJobConfig(
@@ -675,6 +682,48 @@ class HunterLoop:
         )
         shot.guard_id = guard.id
         hunter.note(f"{row.symbol}: защита {guard.id[:8]} поставлена")
+
+    async def _pair_is_clear(self, symbol: str) -> bool:
+        """Нет ли по паре уже чего-то на биржах — перед настоящим входом.
+
+        Занятость охотника живёт в памяти. После перезапуска, ручного входа или
+        закрытия, которое не удалось, позиция может стоять, а охотник о ней не
+        знать. Заходить поверх — удвоить позицию, которую никто не сторожит.
+        """
+        cfg = self.cfg
+        guarded = next(
+            (
+                g
+                for g in list_guards()
+                if g.config.symbol == symbol
+                and g.status in (GuardStatus.WATCHING, GuardStatus.CLOSING, GuardStatus.FAILED)
+            ),
+            None,
+        )
+        if guarded is not None:
+            self._note_blocked(symbol, f"по паре сторож {guarded.id[:8]} ({guarded.status.value})")
+            return False
+        try:
+            pos = await spread_position(
+                symbol, cfg.exchange_a, cfg.exchange_b, with_funding_history=False
+            )
+        except ExchangeError as exc:
+            self._note_blocked(symbol, f"позицию не проверить ({exc})")
+            return False
+        if pos.is_open:
+            legs = ", ".join(f"{leg.exchange} {leg.qty}" for leg in pos.legs)
+            self._note_blocked(symbol, f"на биржах уже есть позиция ({legs})")
+            return False
+        return True
+
+    def _note_blocked(self, symbol: str, why: str) -> None:
+        # Пара с хорошим спредом стоит в скане каждый проход — без паузы запись
+        # о ней забила бы журнал охотника.
+        now = time.time()
+        if now - self._blocked_noted.get(symbol, 0.0) < BLOCKED_NOTE_EVERY_SEC:
+            return
+        self._blocked_noted[symbol] = now
+        self.hunter.note(f"{symbol}: {why} — не заходим")
 
     def _shoot_dry(self, row: ScanRow) -> None:
         """Выстрел следопыта: считаем и записываем, ордеров не ставим."""
@@ -797,6 +846,9 @@ _loops: dict[str, HunterLoop] = {}
 
 
 def start_hunter(config: HunterConfig) -> Hunter:
+    from .network import ensure_can_start
+
+    ensure_can_start("охотника")
     hunter = Hunter(id=uuid.uuid4().hex, config=config)
     loop = HunterLoop(hunter)
     _hunters[hunter.id] = hunter

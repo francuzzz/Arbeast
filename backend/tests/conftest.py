@@ -9,11 +9,24 @@ from app import journal
 
 
 @pytest.fixture(autouse=True)
-def isolated_journal(tmp_path):
-    """Каждому тесту — свой журнал.
+def isolated_journal(tmp_path, monkeypatch):
+    """Каждому тесту — свой журнал, свои сторожа и мгновенные паузы.
 
     Без этого тесты охотника дописывали круги в настоящий файл истории, и в
-    интерфейсе появлялись входы, которых не было.
+    интерфейсе появлялись входы, которых не было. Сторожа из реестра прошлого
+    теста блокировали бы пару в следующем, а сохранённые — попали бы в
+    настоящий файл состояния.
     """
+    from app import executor, network, protection
+
     journal.configure(tmp_path / "hunts.jsonl")
+    protection._guards.clear()
+    protection._watchers.clear()
+    protection.configure_store(tmp_path / "guards.json")
+    monkeypatch.setattr(network, "guards_path", lambda net: tmp_path / f"guards-{net}.json")
+    # Паузы нужны живым биржам, чтобы успеть отразить сделки; фейковым — нет
+    monkeypatch.setattr(executor, "ORDER_LOOKUP_PAUSE_SEC", 0.0)
+    monkeypatch.setattr(executor, "SETTLE_DELAY_SEC", 0.0)
+    monkeypatch.setattr(protection, "CLOSE_SETTLE_SEC", 0.0)
     yield
+    protection.configure_store(None)

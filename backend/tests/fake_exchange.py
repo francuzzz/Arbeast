@@ -1,4 +1,9 @@
-"""Синтетическая биржа для тестов исполнителя: управляемый стакан и исполнение."""
+"""Синтетическая биржа для тестов исполнителя: управляемый стакан и исполнение.
+
+Позиция меняется от исполненных ордеров, а reduce-only ведёт себя как на
+настоящей бирже: ордер, который увеличил бы позицию, отклоняется. Без этого
+тесты не видели, что компенсация на выходе уходила не на ту ногу.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +19,7 @@ from app.exchanges.base import (
     Market,
     Order,
     OrderBook,
+    OutcomeUnknown,
     Position,
     Ticker,
 )
@@ -37,6 +43,11 @@ class FakeExchange(ExchangeAdapter):
         maker_fills_after: int | None = 1,
         reject_gtx: int = 0,
         open_position_qty: Decimal = D("0"),
+        fill_script: list[Decimal] | None = None,
+        lose_response_on: str | None = None,
+        drop_request_on: str | None = None,
+        lookup_failures: int = 0,
+        cancel_failures: int = 0,
     ) -> None:
         super().__init__()
         self.name = name
@@ -45,7 +56,16 @@ class FakeExchange(ExchangeAdapter):
         self.tick = tick
         self.depth_qty = depth_qty
         self.fill_ratio = fill_ratio      # какая доля заявки исполняется
+        # Доли исполнения для очередных рыночных и IOC-ордеров; кончились —
+        # берётся fill_ratio
+        self.fill_script = list(fill_script or [])
         self.fail_on_side = fail_on_side  # сторона, на которой биржа отдаёт ошибку
+        # Ордер исполняется, но ответ теряется: как таймаут чтения после приёма
+        self.lose_response_on = lose_response_on
+        # Запрос теряется до биржи, но клиенту это неизвестно
+        self.drop_request_on = drop_request_on
+        self.lookup_failures = lookup_failures    # сколько поисков ордера упадёт
+        self.cancel_failures = cancel_failures    # сколько отмен упадёт
         self.funding_rate = funding_rate
         self.taker_fee = taker_fee
         self.maker_fee = taker_fee / 2 if maker_fee is None else maker_fee
@@ -54,7 +74,7 @@ class FakeExchange(ExchangeAdapter):
         self.reject_gtx = reject_gtx      # сколько первых GTX-заявок отклонить
         self.cancels: list[str] = []
         self._polls: dict[str, int] = {}
-        # >0 long, <0 short, 0 flat — имитирует уже открытую позицию для теста закрытия
+        # >0 long, <0 short, 0 flat — меняется от исполненных ордеров
         self.open_position_qty = open_position_qty
         # цена входа позиции, если она отличается от текущей рыночной
         self.entry_override: Decimal | None = None
@@ -148,7 +168,42 @@ class FakeExchange(ExchangeAdapter):
         ]
 
     async def open_orders(self, symbol: str | None = None) -> list[Order]:
-        return []
+        return [
+            self._order_from(record, str(i + 1))
+            for i, record in enumerate(self.orders)
+            if record["tif"] == "GTX" and not record["canceled"] and record["filled"] < record["qty"]
+        ]
+
+    def _reducible(self, side: str) -> Decimal:
+        """Сколько reduce-only ордер в эту сторону может уменьшить позицию."""
+        pos = self.open_position_qty
+        if side == "SELL" and pos > 0:
+            return pos
+        if side == "BUY" and pos < 0:
+            return -pos
+        return D("0")
+
+    def _apply_fill(self, side: str, qty: Decimal) -> None:
+        self.open_position_qty += qty if side == "BUY" else -qty
+
+    def _order_from(self, record: dict[str, Any], order_id: str) -> Order:
+        if record["filled"] >= record["qty"]:
+            status = "FILLED"
+        elif record["canceled"]:
+            status = "CANCELED"
+        elif record["tif"] == "GTX":
+            status = "NEW"
+        else:
+            # IOC и рыночный неисполненный остаток не держат
+            status = "EXPIRED"
+        return Order(
+            exchange=self.name, symbol="BTCUSDT", order_id=order_id,
+            client_order_id=record["client_order_id"], side=record["side"],
+            type=record["type"], status=status, price=record["price"], qty=record["qty"],
+            filled_qty=record["filled"],
+            avg_price=(record["price"] if record["tif"] == "GTX" else self.price)
+            if record["filled"] else D("0"),
+        )
 
     async def place_order(
         self,
@@ -164,75 +219,77 @@ class FakeExchange(ExchangeAdapter):
     ) -> Order:
         if self.fail_on_side == side:
             raise ExchangeError(self.name, f"тестовый отказ на {side}")
+        if self.drop_request_on == side:
+            raise OutcomeUnknown(self.name, "сеть недоступна: ReadTimeout — запрос мог исполниться")
 
         if time_in_force == "GTX" and self.reject_gtx > 0:
             self.reject_gtx -= 1
             raise ExchangeError(self.name, "Order would immediately match and take")
 
-        filled = qty * self.fill_ratio
-        exec_price = price if price is not None else self.price
-        if time_in_force == "GTX":
-            # лимитка встаёт в стакан: исполнение появится при опросе get_order
-            record = {
-                "side": side,
-                "qty": qty,
-                "filled": D("0"),
-                "type": type,
-                "price": price if price is not None else self.price,
-                "reduce_only": reduce_only,
-                "tif": time_in_force,
-            }
-            self.orders.append(record)
-            oid = str(len(self.orders))
-            self._polls[oid] = 0
-            return Order(
-                exchange=self.name, symbol=symbol, order_id=oid,
-                client_order_id=client_order_id or "", side=side, type=type,
-                status="NEW", price=record["price"], qty=qty,
-                filled_qty=D("0"), avg_price=D("0"),
-            )
+        if reduce_only and self._reducible(side) <= 0:
+            raise ExchangeError(self.name, "ReduceOnly Order is rejected.", -2022)
 
-        record = {
+        record: dict[str, Any] = {
             "side": side,
             "qty": qty,
-            "filled": filled,
+            "filled": D("0"),
             "type": type,
-            "price": exec_price,
+            "price": price if price is not None else self.price,
             "reduce_only": reduce_only,
             "tif": time_in_force,
+            "client_order_id": client_order_id or "",
+            "canceled": False,
         }
         self.orders.append(record)
-        return Order(
-            exchange=self.name,
-            symbol=symbol,
-            order_id=str(len(self.orders)),
-            client_order_id=client_order_id or "",
-            side=side,
-            type=type,
-            status="FILLED" if filled == qty else "PARTIALLY_FILLED",
-            price=exec_price,
-            qty=qty,
-            filled_qty=filled,
-            avg_price=self.price,
-        )
+        oid = str(len(self.orders))
+
+        if time_in_force == "GTX":
+            # лимитка встаёт в стакан: исполнение появится при опросе get_order
+            self._polls[oid] = 0
+        else:
+            ratio = self.fill_script.pop(0) if self.fill_script else self.fill_ratio
+            filled = qty * ratio
+            if reduce_only:
+                filled = min(filled, self._reducible(side))
+            record["filled"] = filled
+            self._apply_fill(side, filled)
+
+        if self.lose_response_on == side:
+            raise OutcomeUnknown(self.name, "сеть недоступна: ReadTimeout — запрос мог исполниться")
+        return self._order_from(record, oid)
 
     async def get_order(self, symbol: str, order_id: str) -> Order:
         record = self.orders[int(order_id) - 1]
-        if record["tif"] == "GTX" and self.maker_fills_after is not None:
+        if (
+            record["tif"] == "GTX"
+            and not record["canceled"]
+            and self.maker_fills_after is not None
+            and record["filled"] < record["qty"]
+        ):
             self._polls[order_id] = self._polls.get(order_id, 0) + 1
             if self._polls[order_id] >= self.maker_fills_after:
-                record["filled"] = record["qty"]
-        status = "FILLED" if record["filled"] >= record["qty"] else "NEW"
-        return Order(
-            exchange=self.name, symbol=symbol, order_id=order_id, client_order_id="",
-            side=record["side"], type=record["type"], status=status,
-            price=record["price"], qty=record["qty"],
-            filled_qty=record["filled"],
-            avg_price=record["price"] if record["filled"] else D("0"),
-        )
+                fill = record["qty"] - record["filled"]
+                if record["reduce_only"]:
+                    fill = min(fill, self._reducible(record["side"]))
+                record["filled"] += fill
+                self._apply_fill(record["side"], fill)
+        return self._order_from(record, order_id)
+
+    async def find_order(self, symbol: str, client_order_id: str) -> Order | None:
+        if self.lookup_failures > 0:
+            self.lookup_failures -= 1
+            raise ExchangeError(self.name, "сеть недоступна: ReadTimeout")
+        for i, record in enumerate(self.orders):
+            if record["client_order_id"] == client_order_id:
+                return self._order_from(record, str(i + 1))
+        return None
 
     async def cancel_order(self, symbol: str, order_id: str) -> None:
+        if self.cancel_failures > 0:
+            self.cancel_failures -= 1
+            raise ExchangeError(self.name, "сеть недоступна: ReadTimeout")
         self.cancels.append(order_id)
+        self.orders[int(order_id) - 1]["canceled"] = True
 
     async def cancel_all(self, symbol: str) -> None: ...
 

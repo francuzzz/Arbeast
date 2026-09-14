@@ -3,13 +3,15 @@ import { n, pct, signColor, exLabel } from "../lib/format";
 
 const STATUS_LABEL: Record<Guard["status"], string> = {
   WATCHING: "следит",
-  TRIGGERED: "сработал",
+  CLOSING: "закрывает",
+  TRIGGERED: "закрыт",
   STOPPED: "снят",
   FAILED: "ошибка",
 };
 
 const STATUS_COLOR: Record<Guard["status"], string> = {
   WATCHING: "text-accent",
+  CLOSING: "text-accent",
   TRIGGERED: "text-up",
   STOPPED: "text-text-dim",
   FAILED: "text-down",
