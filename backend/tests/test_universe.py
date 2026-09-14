@@ -226,3 +226,81 @@ async def test_bulk_data_is_cached(monkeypatch):
     await universe.select(filter="divergence")
 
     assert len(a.public_calls) == 3
+
+
+async def test_mixed_takes_liquid_core_and_net_divergence(monkeypatch):
+    """Половина по объёму, половина — где разъехалось сильнее с учётом выхода."""
+    use_shared(monkeypatch, ["BIGUSDT", "MIDUSDT", "WIDEUSDT", "GAPUSDT", "CALMUSDT"])
+    venue("binance", {
+        "BIGUSDT": {"volume": "90000000", "bid": "100", "ask": "100.01"},
+        "MIDUSDT": {"volume": "50000000", "bid": "100", "ask": "100.01"},
+        "WIDEUSDT": {"volume": "300000", "bid": "100", "ask": "100.80"},   # разъехалось, но выход съедает
+        "GAPUSDT": {"volume": "300000", "bid": "100", "ask": "100.02"},
+        "CALMUSDT": {"volume": "400000", "bid": "100", "ask": "100.02"},
+    })
+    venue("aster", {
+        "BIGUSDT": {"volume": "90000000", "bid": "100", "ask": "100.01"},
+        "MIDUSDT": {"volume": "50000000", "bid": "100", "ask": "100.01"},
+        "WIDEUSDT": {"volume": "300000", "bid": "100.6", "ask": "101.40"},
+        "GAPUSDT": {"volume": "300000", "bid": "100.4", "ask": "100.42"},
+        "CALMUSDT": {"volume": "400000", "bid": "100", "ask": "100.02"},
+    })
+
+    sel = await universe.select(filter="mixed", limit=3)
+
+    assert sel.symbols == ["BIGUSDT", "MIDUSDT", "GAPUSDT"]
+
+
+async def test_mismatched_contracts_never_enter_a_filter(monkeypatch):
+    """MEMEUSDT на двух биржах — разные контракты: 195% «расхождения»."""
+    use_shared(monkeypatch, ["MEMEUSDT", "LSKUSDT"])
+    venue("binance", {
+        "MEMEUSDT": {"volume": "5000000", "bid": "0.001", "ask": "0.00101"},
+        "LSKUSDT": {"volume": "5000000", "bid": "1", "ask": "1.001"},
+    })
+    venue("aster", {
+        "MEMEUSDT": {"volume": "5000000", "bid": "0.1", "ask": "0.101"},
+        "LSKUSDT": {"volume": "5000000", "bid": "1.002", "ask": "1.003"},
+    })
+
+    for f in ("divergence", "mixed", "liquidity"):
+        sel = await universe.select(filter=f)
+        assert sel.symbols == ["LSKUSDT"], f
+        assert sel.mismatched == ("MEMEUSDT",)
+
+
+async def test_pinned_pairs_ride_on_top_of_the_limit(monkeypatch):
+    """Закреплённые — сверх лимита, без порога объёма, короткие тикеры дополняются."""
+    use_shared(monkeypatch, ["BTCUSDT", "ETHUSDT", "ONUSDT", "REZUSDT"])
+    markets = {
+        "BTCUSDT": {"volume": "9000000", "bid": "1", "ask": "1.001"},
+        "ETHUSDT": {"volume": "8000000", "bid": "1", "ask": "1.001"},
+        "ONUSDT": {"volume": "1000", "bid": "1", "ask": "1.001"},    # ниже порога
+        "REZUSDT": {"volume": "5000000", "bid": "1", "ask": "1.001"},
+    }
+    venue("binance", markets)
+    venue("aster", markets)
+
+    sel = await universe.select(filter="liquidity", limit=2, pinned=["on", "BTC", "nope", "on"])
+
+    assert sel.symbols == ["BTCUSDT", "ETHUSDT", "ONUSDT"]
+    assert [r.pinned for r in sel.rows] == [False, False, True]
+
+
+async def test_usdt_only_drops_other_quotes_unless_switched_off(monkeypatch):
+    use_shared(monkeypatch, ["BTCUSDT", "BTCUSD1"])
+    markets = {
+        "BTCUSDT": {"volume": "9000000", "bid": "1", "ask": "1.001"},
+        "BTCUSD1": {"volume": "8000000", "bid": "1", "ask": "1.001"},
+    }
+    venue("binance", markets)
+    venue("aster", markets)
+
+    assert (await universe.select()).symbols == ["BTCUSDT"]
+    assert (await universe.select(usdt_only=False)).symbols == ["BTCUSDT", "BTCUSD1"]
+
+
+def test_normalize_symbol():
+    assert universe.normalize_symbol(" rez ") == "REZUSDT"
+    assert universe.normalize_symbol("btcusd1") == "BTCUSD1"
+    assert universe.normalize_symbol("龙虾") == "龙虾USDT"

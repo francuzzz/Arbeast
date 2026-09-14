@@ -9,7 +9,14 @@ import {
   type UniverseParams,
   type UniverseSelection,
 } from "../lib/api";
-import { DEFAULT_UNIVERSE_LIMIT, UNIVERSE_FILTERS, parseSymbols } from "../lib/universe";
+import {
+  DEFAULT_MIN_VOLUME_K,
+  DEFAULT_UNIVERSE_FILTER,
+  DEFAULT_UNIVERSE_LIMIT,
+  UNIVERSE_FILTERS,
+  parseSymbols,
+  volumeFloorUsd,
+} from "../lib/universe";
 import { usePolling } from "../hooks/usePolling";
 import { n, pct, signColor, fmtTime, exLabel, decimalInput } from "../lib/format";
 
@@ -45,15 +52,29 @@ export function ScannerPanel({ exchangeA, exchangeB, onPick }: Props) {
 
   // Какие пары сканировать. На боевой сети общих пар около 400, и скан всех
   // разом довёл Aster до 429 — поэтому всегда выборка, по умолчанию 30 пар.
-  const [filter, setFilter] = useState<UniverseFilter>("liquidity");
+  const [filter, setFilter] = useState<UniverseFilter>(DEFAULT_UNIVERSE_FILTER);
   const [limit, setLimit] = useState(String(DEFAULT_UNIVERSE_LIMIT));
   const [manual, setManual] = useState("");
+  const [minVolumeK, setMinVolumeK] = useState(DEFAULT_MIN_VOLUME_K);
+  const [pinnedRaw, setPinnedRaw] = useState("");
+  const [usdtOnly, setUsdtOnly] = useState(true);
+  const pinned = parseSymbols(pinnedRaw);
   const universeParams: UniverseParams = {
     filter,
     limit: parseInt(limit) || DEFAULT_UNIVERSE_LIMIT,
     symbols: filter === "manual" ? parseSymbols(manual) : undefined,
+    minVolumeUsd: volumeFloorUsd(minVolumeK),
+    pinned,
+    usdtOnly,
   };
-  const universeKey = `${filter}|${universeParams.limit}|${filter === "manual" ? manual : ""}`;
+  const universeKey = [
+    filter,
+    universeParams.limit,
+    filter === "manual" ? manual : "",
+    universeParams.minVolumeUsd,
+    pinned.join(","),
+    usdtOnly,
+  ].join("|");
 
   const scan = usePolling<ScanRow[]>(
     () => api.scan({ a: exchangeA, b: exchangeB, notional, ref: refVenue || undefined, universe: universeParams }),
@@ -132,13 +153,44 @@ export function ScannerPanel({ exchangeA, exchangeB, onPick }: Props) {
               className="w-12 bg-bg-raised border border-bg-border rounded px-2 py-0.5 num"
               inputMode="numeric"
             />
-            <span className="text-text-faint">пар</span>
+            <span className="text-text-faint">пар, объём от $</span>
+            <input
+              value={minVolumeK}
+              onChange={(e) => setMinVolumeK(decimalInput(e.target.value))}
+              title="суточный объём на более тонкой бирже, тысяч долларов"
+              className="w-14 bg-bg-raised border border-bg-border rounded px-2 py-0.5 num"
+              inputMode="decimal"
+            />
+            <span className="text-text-faint">тыс</span>
+            <label className="flex items-center gap-1 ml-1 text-text-dim" title="без BTCUSD1 и других котировок">
+              <input type="checkbox" checked={usdtOnly} onChange={(e) => setUsdtOnly(e.target.checked)} />
+              только USDT
+            </label>
           </span>
         )}
+        <span className="flex items-center gap-1.5">
+          <span className="text-text-faint" title="всегда в скане сверх выборки, без порога объёма">
+            + закрепить
+          </span>
+          <input
+            value={pinnedRaw}
+            onChange={(e) => setPinnedRaw(e.target.value)}
+            placeholder="REZ, ON, LSK"
+            className="w-36 bg-bg-raised border border-bg-border rounded px-2 py-0.5 num"
+          />
+        </span>
         <span className="ml-auto text-[11px] text-text-faint">
           {selection.data
             ? `${selection.data.rows.length} из ${selection.data.totalShared} общих · ${activeFilter?.hint ?? ""}`
             : activeFilter?.hint}
+          {selection.data && selection.data.mismatched.length > 0 && (
+            <span
+              className="text-down ml-1.5"
+              title="цены на биржах отличаются больше чем на 5% — под одним тикером разные контракты"
+            >
+              · исключены разные контракты: {selection.data.mismatched.join(", ")}
+            </span>
+          )}
         </span>
       </div>
 
@@ -242,10 +294,25 @@ export function ScannerPanel({ exchangeA, exchangeB, onPick }: Props) {
                 key={r.symbol}
                 onClick={() => onPick(r.symbol)}
                 className={`border-b border-bg-border/50 cursor-pointer hover:bg-bg-raised/50 ${
-                  parseFloat(r.roundNetPct) > 0 ? "bg-up/5" : ""
+                  r.priceMismatch ? "opacity-50" : parseFloat(r.roundNetPct) > 0 ? "bg-up/5" : ""
                 }`}
               >
-                <td className="px-3 py-1.5 font-medium">{r.symbol}</td>
+                <td className="px-3 py-1.5 font-medium">
+                  {r.symbol}
+                  {pinned.includes(r.symbol) && (
+                    <span className="text-accent ml-1" title="закреплена">
+                      •
+                    </span>
+                  )}
+                  {r.priceMismatch && (
+                    <span
+                      className="text-down text-[10px] ml-1.5 font-normal"
+                      title="цены на биржах отличаются больше чем на 5% — это разные контракты, спред не настоящий"
+                    >
+                      разные контракты
+                    </span>
+                  )}
+                </td>
                 <td className="py-1.5 text-text-dim capitalize">
                   {exLabel(r.longExchange)} → {exLabel(r.shortExchange)}
                 </td>

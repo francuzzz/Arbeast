@@ -9,7 +9,14 @@ import {
   type NetworkState,
   type UniverseFilter,
 } from "../lib/api";
-import { DEFAULT_UNIVERSE_LIMIT, UNIVERSE_FILTERS, parseSymbols } from "../lib/universe";
+import {
+  DEFAULT_MIN_VOLUME_K,
+  DEFAULT_UNIVERSE_FILTER,
+  DEFAULT_UNIVERSE_LIMIT,
+  UNIVERSE_FILTERS,
+  parseSymbols,
+  volumeFloorUsd,
+} from "../lib/universe";
 import { usePolling } from "../hooks/usePolling";
 import { n, pct, signColor, fmtTime, exLabel, decimalInput, dur } from "../lib/format";
 
@@ -400,9 +407,12 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
   const onMainnet = net.data?.network === "mainnet";
   const dryRun = onMainnet || dryRunChoice;
   const [maxExitCostPct, setMaxExitCostPct] = useState("0.10");
-  const [universeFilter, setUniverseFilter] = useState<UniverseFilter>("liquidity");
+  const [universeFilter, setUniverseFilter] = useState<UniverseFilter>(DEFAULT_UNIVERSE_FILTER);
   const [universeLimit, setUniverseLimit] = useState(String(DEFAULT_UNIVERSE_LIMIT));
   const [manualSymbols, setManualSymbols] = useState("");
+  const [minVolumeK, setMinVolumeK] = useState(DEFAULT_MIN_VOLUME_K);
+  const [pinnedRaw, setPinnedRaw] = useState("");
+  const [usdtOnly, setUsdtOnly] = useState(true);
   const [takeProfitUsdt, setTakeProfitUsdt] = useState("");
   const [takeProfitPct, setTakeProfitPct] = useState("0.20");
   const [stopLossUsdt, setStopLossUsdt] = useState("");
@@ -452,6 +462,9 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
         universeFilter,
         universeLimit: parseInt(universeLimit) || DEFAULT_UNIVERSE_LIMIT,
         symbols: universeFilter === "manual" ? parseSymbols(manualSymbols) : null,
+        minVolumeUsd: volumeFloorUsd(minVolumeK),
+        pinned: parseSymbols(pinnedRaw),
+        usdtOnly,
         dryRun,
         maxExitCostPct: maxExitCostPct.trim() || null,
         leverage: lev,
@@ -525,14 +538,39 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
               />
             )}
           </div>
-          {universeFilter === "manual" && (
+          {universeFilter === "manual" ? (
             <input
               value={manualSymbols}
               onChange={(e) => setManualSymbols(e.target.value)}
               placeholder="BTCUSDT, ETHUSDT, SOLUSDT"
               className={inputCls}
             />
+          ) : (
+            <div className="flex items-center gap-2 mt-1 text-xs">
+              <span className="text-text-faint">объём от $</span>
+              <input
+                value={minVolumeK}
+                onChange={(e) => setMinVolumeK(decimalInput(e.target.value))}
+                title="суточный объём на более тонкой бирже, тысяч долларов"
+                className="w-16 bg-bg-raised border border-bg-border rounded px-2 py-1 num"
+                inputMode="decimal"
+              />
+              <span className="text-text-faint">тыс</span>
+              <label className="flex items-center gap-1 ml-auto text-text-dim" title="без BTCUSD1 и других котировок">
+                <input type="checkbox" checked={usdtOnly} onChange={(e) => setUsdtOnly(e.target.checked)} />
+                только USDT
+              </label>
+            </div>
           )}
+        </Field>
+
+        <Field label="закрепить пары" hint="всегда в скане сверх выборки, без порога объёма">
+          <input
+            value={pinnedRaw}
+            onChange={(e) => setPinnedRaw(e.target.value)}
+            placeholder="REZ, ON, LSK"
+            className={inputCls}
+          />
         </Field>
 
         <div className="mt-2">
@@ -566,7 +604,8 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
         )}
 
         <div className="text-[11px] text-text-faint mt-2 leading-relaxed">
-          {exLabel(exchangeA)} ⇄ {exLabel(exchangeB)}, все общие пары. Спред живёт секунды,
+          {exLabel(exchangeA)} ⇄ {exLabel(exchangeB)}, выборка общих пар по фильтру. Пары,
+          где цены расходятся больше чем на 5%, — разные контракты, в них не входим. Спред живёт секунды,
           поэтому порог проверяется ещё раз в момент постановки ордеров.
         </div>
         {/* Стоимость выхода уже вычтена из метрики круга. Ограничение нужно не

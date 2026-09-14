@@ -89,8 +89,12 @@ class HunterConfig:
     symbols: list[str] | None = None
     # Какие пары обходить, если явного списка нет. Весь рынок обходить нельзя:
     # на бою это около 400 пар и сотни запросов за проход.
-    universe_filter: str = "liquidity"
+    universe_filter: str = "mixed"
     universe_limit: int = 30
+    min_volume_usd: Decimal = Decimal(200_000)
+    # Пары сверх выборки — всегда в скане, без порога объёма
+    pinned: list[str] | None = None
+    usdt_only: bool = True
     # Политика: сколько пар держать открытыми одновременно
     max_positions: int = 3
     order_style: OrderStyle = "IOC"
@@ -183,7 +187,7 @@ class HunterConfig:
             self.stop_loss_pct,
             self.stop_loss_usdt,
         )
-        from .universe import FILTERS, MAX_LIMIT
+        from .universe import FILTERS, MAX_LIMIT, MAX_PINNED
 
         if self.universe_filter not in FILTERS:
             raise ValueError(f"неизвестный фильтр пар: {self.universe_filter}")
@@ -191,6 +195,10 @@ class HunterConfig:
             raise ValueError("для своего списка нужны пары")
         if not 1 <= self.universe_limit <= MAX_LIMIT:
             raise ValueError(f"выборка — от 1 до {MAX_LIMIT} пар")
+        if self.pinned and len(self.pinned) > MAX_PINNED:
+            raise ValueError(f"закрепить можно не больше {MAX_PINNED} пар")
+        if self.min_volume_usd < 0:
+            raise ValueError("порог объёма не может быть отрицательным")
         if not self.dry_run and is_mainnet():
             # На боевой сети охотник пока только следопыт: экономика тестнета к
             # бою отношения не имеет, и пороги, настроенные там, здесь не
@@ -332,14 +340,23 @@ class HunterLoop:
         может из неё выпасть. Если на ней в этот момент бумажный круг, его
         всё равно надо досчитать, а для этого её строка должна быть в скане.
         """
+        from .universe import normalize_symbol, select
+
         cfg = self.cfg
         if cfg.symbols:
-            picked = [s.upper() for s in cfg.symbols]
+            picked = list(dict.fromkeys(normalize_symbol(s) for s in cfg.symbols))
+            picked += [s for s in map(normalize_symbol, cfg.pinned or []) if s not in picked]
         else:
-            from .universe import select
-
             picked = (
-                await select(cfg.exchange_a, cfg.exchange_b, cfg.universe_filter, cfg.universe_limit)
+                await select(
+                    cfg.exchange_a,
+                    cfg.exchange_b,
+                    cfg.universe_filter,
+                    cfg.universe_limit,
+                    cfg.min_volume_usd,
+                    pinned=cfg.pinned,
+                    usdt_only=cfg.usdt_only,
+                )
             ).symbols
         extra = [s for s in self.hunter.busy if s not in picked]
         return picked + extra
@@ -385,6 +402,10 @@ class HunterLoop:
         if row.symbol in hunter.busy:
             return False
         if len(hunter.busy) >= cfg.max_positions:
+            return False
+        if row.price_mismatch:
+            # Молча: такая пара стоит в скане каждый проход, и запись о ней
+            # раз в две секунды забила бы журнал. Сканер помечает её сам.
             return False
         if not row.is_fillable:
             # Спред красивый, но стакан не вмещает нужный объём — заходить нечем

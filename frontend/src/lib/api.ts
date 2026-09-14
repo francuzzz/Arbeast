@@ -391,6 +391,7 @@ export interface GuardRequest {
 }
 
 export type UniverseFilter =
+  | "mixed"
   | "liquidity"
   | "divergence"
   | "funding"
@@ -406,6 +407,10 @@ export interface UniverseRow {
   fundingGapPct: string;
   exitCostPct: string;
   movePct: string;
+  // Закреплена человеком сверх выборки
+  pinned: boolean;
+  // Цены так далеко, что это разные контракты под одним тикером
+  mismatch: boolean;
 }
 
 export interface UniverseSelection {
@@ -415,6 +420,8 @@ export interface UniverseSelection {
   // Прошли порог объёма
   eligible: number;
   rows: UniverseRow[];
+  // Исключены из фильтров как разные контракты
+  mismatched: string[];
 }
 
 export interface UniverseParams {
@@ -422,6 +429,8 @@ export interface UniverseParams {
   limit: number;
   minVolumeUsd?: string;
   symbols?: string[];
+  pinned?: string[];
+  usdtOnly?: boolean;
 }
 
 function universeQuery(q: URLSearchParams, u: UniverseParams): void {
@@ -429,6 +438,8 @@ function universeQuery(q: URLSearchParams, u: UniverseParams): void {
   q.set("limit", String(u.limit));
   if (u.minVolumeUsd) q.set("minVolumeUsd", u.minVolumeUsd);
   if (u.filter === "manual" && u.symbols?.length) q.set("symbols", u.symbols.join(","));
+  if (u.pinned?.length) q.set("pinned", u.pinned.join(","));
+  if (u.usdtOnly === false) q.set("usdtOnly", "false");
 }
 
 export interface ReferenceQuote {
@@ -457,6 +468,8 @@ export interface ScanRow {
   funding24hPct: string;
   fillableQty: string;
   isFillable: boolean;
+  // Разные контракты под одним тикером: «спред» — ошибка, входить нельзя
+  priceMismatch: boolean;
   source: "ws" | "rest" | "mixed";
   bookAgeMs: number;
   // Третья площадка для сравнения; null, если инструмента там нет
@@ -494,6 +507,11 @@ export interface Hunter {
   orderStyle: OrderStyle;
   // Следопыт: считает и пишет в журнал, ордеров не ставит
   dryRun: boolean;
+  universeFilter: UniverseFilter;
+  universeLimit: number;
+  minVolumeUsd: string;
+  pinned: string[];
+  usdtOnly: boolean;
   maxExitCostPct: string | null;
   takeProfitPct: string | null;
   takeProfitUsdt: string | null;
@@ -522,6 +540,9 @@ export interface HunterRequest {
   // Какие пары обходить: фильтр выборки и её размер
   universeFilter?: UniverseFilter;
   universeLimit?: number;
+  minVolumeUsd?: string;
+  pinned?: string[] | null;
+  usdtOnly?: boolean;
   dryRun?: boolean;
   maxExitCostPct?: string | null;
   leverage?: number;

@@ -33,6 +33,7 @@ def _row_json(r: ScanRow) -> dict:
         "funding24hPct": str(r.funding_24h_pct),
         "fillableQty": str(r.fillable_qty),
         "isFillable": r.is_fillable,
+        "priceMismatch": r.price_mismatch,
         "source": r.source,
         "bookAgeMs": r.book_age_ms,
         "reference": (
@@ -68,13 +69,15 @@ async def spreads(
     limit: int = Query(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT),
     minVolumeUsd: Decimal = Query(default=DEFAULT_MIN_VOLUME_USD, ge=0),
     symbols: str | None = None,
+    pinned: str | None = None,
+    usdtOnly: bool = True,
 ) -> list[dict]:
     """Спреды по выборке пар, лучшие сверху.
 
     Сканируется не весь рынок, а выборка по фильтру: на боевой сети общих пар
     около 400, и полный обход — сотни запросов за проход.
     """
-    sel = await resolve(a, b, filter, limit, minVolumeUsd, symbols)
+    sel = await resolve(a, b, filter, limit, minVolumeUsd, symbols, pinned, usdtOnly)
     if not sel.symbols:
         # Пустой список нельзя отдавать в scan: там он означал бы «выборку по
         # умолчанию», а человек выбрал свой список и ещё ничего не ввёл.

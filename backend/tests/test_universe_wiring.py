@@ -107,3 +107,50 @@ def test_hunter_refuses_bad_universe_settings():
         HunterConfig(take_profit_pct=D("0.2"), universe_filter="manual").validate()
     with pytest.raises(ValueError, match="от 1 до"):
         HunterConfig(take_profit_pct=D("0.2"), universe_limit=500).validate()
+
+
+async def test_hunter_passes_volume_floor_pins_and_quote_to_the_selection(monkeypatch):
+    from app.hunter import Hunter, HunterConfig, HunterLoop
+
+    seen: dict = {}
+
+    async def fake_select(*args, **kwargs):
+        seen["args"], seen["kwargs"] = args, kwargs
+        return selection(["BTCUSDT", "REZUSDT"])
+
+    monkeypatch.setattr("app.universe.select", fake_select)
+
+    cfg = HunterConfig(
+        take_profit_pct=D("0.2"), min_volume_usd=D("50000"), pinned=["REZUSDT"], usdt_only=False
+    )
+    await HunterLoop(Hunter(id="h", config=cfg))._targets()
+
+    assert seen["args"][2:] == ("mixed", 30, D("50000"))
+    assert seen["kwargs"] == {"pinned": ["REZUSDT"], "usdt_only": False}
+
+
+def test_hunter_never_takes_mismatched_contracts():
+    """«Круг» 7824% на MEMEUSDT — разные контракты, а не возможность."""
+    from app.hunter import Hunter, HunterConfig, HunterLoop
+    from app.scanner import ScanRow
+
+    def row(gross: str, reverse: str) -> ScanRow:
+        return ScanRow(
+            symbol="MEMEUSDT", direction="A_LONG_B_SHORT", long_exchange="binance",
+            short_exchange="aster", qty=D("1"), notional=D("150"), gross_pct=D(gross),
+            fee_pct=D("0.16"), net_pct=D(gross), exit_cost_pct=D("0.01"),
+            round_net_pct=D(gross), reverse_pct=D(reverse), funding_24h_pct=ZERO,
+            fillable_qty=D("1"), source="ws", book_age_ms=0,
+        )
+
+    loop = HunterLoop(Hunter(id="h", config=HunterConfig(take_profit_pct=D("0.2"))))
+
+    assert not loop._can_take(row("8110", "-98"))
+    assert loop._can_take(row("0.6", "-0.7"))
+
+
+def test_hunter_refuses_too_many_pins():
+    from app.hunter import HunterConfig
+
+    with pytest.raises(ValueError, match="закрепить"):
+        HunterConfig(take_profit_pct=D("0.2"), pinned=[f"S{i}USDT" for i in range(21)]).validate()

@@ -25,6 +25,11 @@ ZERO = Decimal(0)
 SCAN_CONCURRENCY = 6
 PRICE_TTL_SEC = 60.0
 SYMBOLS_TTL_SEC = 600.0
+# Цены одного и того же контракта на двух биржах так далеко не расходятся.
+# Если расходятся — под одним тикером разные контракты (другой множитель,
+# другой токен), и «спред» — это арифметическая ошибка, а не возможность:
+# у MEMEUSDT он выходил 8110%.
+MAX_PRICE_GAP_PCT = Decimal(5)
 
 
 @dataclass(frozen=True)
@@ -72,6 +77,11 @@ class ScanRow:
     @property
     def is_fillable(self) -> bool:
         return self.fillable_qty >= self.qty
+
+    @property
+    def price_mismatch(self) -> bool:
+        """Разные контракты под одним тикером — входить нельзя ни при каком спреде."""
+        return abs(self.gross_pct) > MAX_PRICE_GAP_PCT or abs(self.reverse_pct) > MAX_PRICE_GAP_PCT
 
 
 _symbols_cache: dict[tuple[str, str], tuple[float, list[str]]] = {}
@@ -226,6 +236,9 @@ async def scan(
     rows = await asyncio.gather(*(one(s) for s in targets))
     return sorted(
         # Сортируем по метрике круга: она честнее нетто, потому что учитывает
-        # ещё и обратный переход через спред.
-        (r for r in rows if r is not None), key=lambda r: r.round_net_pct, reverse=True
+        # ещё и обратный переход через спред. Разные контракты — в самый низ:
+        # их «круг» в тысячи процентов иначе стоял бы первым.
+        (r for r in rows if r is not None),
+        key=lambda r: (not r.price_mismatch, r.round_net_pct),
+        reverse=True,
     )
