@@ -72,6 +72,8 @@ def normalize_symbol(raw: str) -> str:
     if symbol and not symbol.endswith(QUOTE_SUFFIXES):
         symbol += "USDT"
     return symbol
+
+
 BULK_TTL_SEC = 60.0
 
 BULK_PATHS = ("/fapi/v1/ticker/24hr", "/fapi/v1/ticker/bookTicker", "/fapi/v1/premiumIndex")
@@ -285,3 +287,26 @@ async def select(
     eligible = [c for c in candidates if c.volume_usd >= min_volume_usd and not c.mismatch]
     rows = _with_pinned(_ranked(filter, eligible, limit), pinned, shared, bulk_a, bulk_b)
     return Selection(filter, limit, len(shared), len(eligible), rows, mismatched)
+
+
+async def market_data(exchange: str) -> dict[str, dict[str, Any]]:
+    """Массовые данные биржи по всем инструментам (кэш на минуту)."""
+    return await _bulk(exchange)
+
+
+async def candidates(
+    exchange_a: str = "binance", exchange_b: str = "aster", usdt_only: bool = True
+) -> list[Candidate]:
+    """Все общие пары с данными обеих бирж — без порогов и сортировки.
+
+    Нужны тем, кому выборка из 30 пар мала: например, сбору истории фандинга.
+    """
+    from .scanner import shared_symbols
+
+    shared = await shared_symbols(exchange_a, exchange_b)
+    bulk_a, bulk_b = await asyncio.gather(_bulk(exchange_a), _bulk(exchange_b))
+    return [
+        _candidate(s, bulk_a[s], bulk_b[s])
+        for s in shared
+        if s in bulk_a and s in bulk_b and (not usdt_only or s.endswith("USDT"))
+    ]

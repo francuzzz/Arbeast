@@ -88,6 +88,8 @@ class FakeExchange(ExchangeAdapter):
         # Ответы массовых эндпоинтов по пути: объём, лучшие цены, фандинг
         self.bulk: dict[str, list[dict[str, Any]]] = {}
         self.public_calls: list[str] = []
+        # Обработчик публичных запросов с параметрами: (path, params) -> ответ
+        self.public_handler = None
 
     # --- public ---
 
@@ -110,6 +112,8 @@ class FakeExchange(ExchangeAdapter):
 
     async def get_public(self, path: str, params: dict | None = None) -> Any:
         self.public_calls.append(path)
+        if self.public_handler is not None:
+            return self.public_handler(path, params or {})
         return self.bulk.get(path, [])
 
     async def ticker(self, symbol: str) -> Ticker:

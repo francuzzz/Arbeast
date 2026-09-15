@@ -444,6 +444,68 @@ function universeQuery(q: URLSearchParams, u: UniverseParams): void {
   if (u.usdtOnly === false) q.set("usdtOnly", "false");
 }
 
+export interface FundingCollectorStatus {
+  network: Network;
+  running: boolean;
+  // Сейчас идёт проход сборщика
+  busy: boolean;
+  pairsTotal: number;
+  // Пары, по которым есть история на обеих биржах
+  pairsReady: number;
+  requests: number;
+  lastCycleAt: number | null;
+  lastError: string | null;
+  historyDays: number;
+}
+
+export interface FundingFarmRow {
+  symbol: string;
+  longExchange: string;
+  shortExchange: string;
+  // Полных дней общей истории в окне
+  days: number;
+  avgDailyPct: string;
+  aprPct: string;
+  positiveSharePct: string;
+  stdevDailyPct: string;
+  worstDayPct: string;
+  worstStreakDays: number;
+  totalPct: string;
+  nowDailyPct: string | null;
+  // Вход и выход: комиссии и два перехода через спред
+  roundCostPct: string;
+  breakevenDays: string | null;
+  intervalLongH: number;
+  intervalShortH: number;
+  volumeUsd: string;
+  exitCostPct: string;
+  anomaly: boolean;
+}
+
+export interface FundingFarm {
+  status: FundingCollectorStatus;
+  window: number;
+  minDays: number;
+  analyzed: number;
+  eligible: number;
+  rows: FundingFarmRow[];
+}
+
+export interface FundingDay {
+  day: number;
+  longPct: string;
+  shortPct: string;
+  gapPct: string;
+  cumPct: string;
+}
+
+export interface FundingPairSeries {
+  symbol: string;
+  longExchange: string;
+  shortExchange: string;
+  days: FundingDay[];
+}
+
 export interface ReferenceQuote {
   exchange: string;
   markPrice: string;
@@ -740,6 +802,28 @@ export const api = {
     if (params.ref) q.set("ref", params.ref);
     universeQuery(q, params.universe);
     return request<ScanRow[]>(`/scanner/spreads?${q.toString()}`);
+  },
+  fundingFarm: (p: {
+    a: string;
+    b: string;
+    window: number;
+    minSharePct: number;
+    minVolumeUsd: string;
+    anomalies: boolean;
+  }) => {
+    const q = new URLSearchParams({
+      a: p.a,
+      b: p.b,
+      window: String(p.window),
+      minSharePct: String(p.minSharePct),
+      minVolumeUsd: p.minVolumeUsd,
+      anomalies: String(p.anomalies),
+    });
+    return request<FundingFarm>(`/funding/farm?${q.toString()}`);
+  },
+  fundingPair: (p: { symbol: string; a: string; b: string; days: number }) => {
+    const q = new URLSearchParams({ symbol: p.symbol, a: p.a, b: p.b, days: String(p.days) });
+    return request<FundingPairSeries>(`/funding/pair?${q.toString()}`);
   },
   universe: (params: { a: string; b: string } & UniverseParams) => {
     const q = new URLSearchParams({ a: params.a, b: params.b });

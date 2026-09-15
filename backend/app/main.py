@@ -15,8 +15,10 @@ from .executor import stop_all
 from .alerts import stop_all as stop_alerts
 from .hunter import reconcile_rounds, stop_all as stop_hunters
 from .protection import configure_store as configure_guard_store, restore_guards, stop_all as stop_guards
+from .funding_farm import collector as funding_collector
 from .routers import (
     account,
+    funding,
     executor,
     market,
     pnl,
@@ -48,7 +50,11 @@ async def lifespan(app: FastAPI):
             logger.info("история охоты: досчитано кругов после перезапуска — %s", closed)
     except Exception as exc:
         logger.warning("сверка истории охоты не выполнена: %s", exc)
+    # История фандинга догружается в фоне: первый проход — минуты, дальше
+    # по запросу на пару раз в выплату.
+    funding_collector.start()
     yield
+    await funding_collector.stop()
     await stop_hunters()
     await stop_alerts()
     await stop_guards()
@@ -93,6 +99,7 @@ app.include_router(pnl.router)
 app.include_router(hunter.router)
 app.include_router(network.router)
 app.include_router(universe.router)
+app.include_router(funding.router)
 
 
 @app.get("/api/health")

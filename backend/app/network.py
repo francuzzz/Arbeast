@@ -152,4 +152,8 @@ async def switch(target: Network) -> Network:
         _switching = False
     # Сторожа этой сети, оставшиеся с прошлого раза, снова берут свои позиции
     restore_guards()
+    # История фандинга у каждой сети своя — начать собирать новую сразу
+    from .funding_farm import collector
+
+    collector.wake()
     return target
