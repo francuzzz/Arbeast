@@ -183,3 +183,16 @@ def test_requests_per_minute_are_counted():
 
     assert breaker.requests_last_min == 1
     assert breaker.last_used_weight == 42
+
+
+def test_requests_are_broken_down_by_endpoint():
+    """Чтобы видеть, что именно набирает частоту, а не только сколько."""
+    clock = Clock()
+    breaker = RateLimitBreaker("aster", clock)
+    for _ in range(3):
+        breaker.observe(200, {}, "/fapi/v1/ticker/bookTicker")
+    breaker.observe(200, {}, "/fapi/v3/depth")
+    clock.now += 61
+    breaker.observe(200, {}, "/fapi/v3/depth")
+
+    assert breaker.requests_by_path() == {"/fapi/v3/depth": 1}

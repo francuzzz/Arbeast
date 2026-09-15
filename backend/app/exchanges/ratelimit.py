@@ -58,9 +58,9 @@ class RateLimitBreaker:
         self.reason: str | None = None
         self.strikes = 0
         self._last_strike_at = 0.0
-        # Время ответов за последнюю минуту — чтобы видеть свою частоту
-        # до того, как её покажет биржа отказом.
-        self._responses: deque[float] = deque()
+        # Ответы за последнюю минуту (время, путь) — чтобы видеть свою частоту и
+        # что именно её набирает до того, как это покажет биржа отказом.
+        self._responses: deque[tuple[float, str]] = deque()
         self.last_used_weight: int | None = None
 
     @property
@@ -72,8 +72,16 @@ class RateLimitBreaker:
         self._trim(self._clock())
         return len(self._responses)
 
+    def requests_by_path(self) -> dict[str, int]:
+        """Запросы за минуту по эндпоинтам, самые частые первыми."""
+        self._trim(self._clock())
+        counts: dict[str, int] = {}
+        for _, path in self._responses:
+            counts[path] = counts.get(path, 0) + 1
+        return dict(sorted(counts.items(), key=lambda item: item[1], reverse=True))
+
     def _trim(self, now: float) -> None:
-        while self._responses and now - self._responses[0] > 60.0:
+        while self._responses and now - self._responses[0][0] > 60.0:
             self._responses.popleft()
 
     def check(self, method: str = "GET") -> None:
@@ -87,10 +95,10 @@ class RateLimitBreaker:
             self.name, f"запросы на паузе ещё {remaining:.0f} с — {self.reason}", remaining
         )
 
-    def observe(self, status: int, headers: Mapping[str, str]) -> None:
+    def observe(self, status: int, headers: Mapping[str, str], path: str = "") -> None:
         """Разбирает ответ биржи и при необходимости ставит паузу."""
         now = self._clock()
-        self._responses.append(now)
+        self._responses.append((now, path))
         self._trim(now)
         if status in (418, 429):
             retry_after = _retry_after(headers)

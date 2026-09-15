@@ -40,6 +40,7 @@ async def limits() -> list[dict]:
                 "hard": breaker.hard,
                 "strikes": breaker.strikes,
                 "reason": breaker.reason if breaker.remaining_sec > 0 else None,
+                "topPaths": dict(list(breaker.requests_by_path().items())[:8]),
             }
         )
     return out

@@ -174,7 +174,7 @@ class AsterFutures(ExchangeAdapter):
                 # Таймаут на ордере — не «ордера нет»: см. OutcomeUnknown.
                 raise transport_error(self.name, method, exc) from exc
 
-        self.rate_limit.observe(resp.status_code, resp.headers)
+        self.rate_limit.observe(resp.status_code, resp.headers, path)
         if resp.status_code >= 400:
             try:
                 body = resp.json()
