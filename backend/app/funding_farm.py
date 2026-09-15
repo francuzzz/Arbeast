@@ -57,6 +57,8 @@ INTERVALS_TTL_SEC = 3600.0
 # Разница больше процента в сутки — не фарм, а особый режим рынка: делистинг,
 # ставка на границе. У MTLUSDT было 2.87% в сутки.
 ANOMALY_DAILY_PCT = 1.0
+# Цены разошлись больше чем на 5% — это разные контракты, как MEMEUSDT
+ANOMALY_SPREAD_PCT = 5.0
 # Какую долю окна должна покрывать общая история пары
 MIN_COVERAGE = 0.9
 # Комиссии круга: четыре тейкерские сделки по типовой ставке
@@ -428,6 +430,9 @@ class FarmRow:
     volume_usd: float
     exit_cost_pct: float
     anomaly: bool
+    # Спред входа сейчас по лучшим ценам: продаём по биду шорта, покупаем по
+    # аску лонга. None — цен нет
+    entry_spread_pct: float | None = None
 
     @property
     def apr_pct(self) -> float:
@@ -445,6 +450,7 @@ def analyze(
     volume_usd: float,
     exit_cost_pct: float,
     fee_pct: float = ROUND_FEE_PCT,
+    entry_spread_pct: float | None = None,
 ) -> FarmRow:
     gaps = series.gap_pct
     count = len(gaps)
@@ -462,9 +468,20 @@ def analyze(
             now_short_rate * 24 / interval_short_h - now_long_rate * 24 / interval_long_h
         ) * 100
 
-    round_cost = fee_pct + 2 * exit_cost_pct
-    anomaly = max(abs(g) for g in gaps) > ANOMALY_DAILY_PCT or (
-        now is not None and abs(now) > ANOMALY_DAILY_PCT
+    if entry_spread_pct is None:
+        # Цен нет — считаем, что они на биржах совпадают: два перехода через спред
+        round_cost = fee_pct + 2 * exit_cost_pct
+    else:
+        # Вход по текущему спреду — переход через стакан на входе в нём уже
+        # есть, — и выход при сошедшихся ценах: ещё один переход. Шорт сейчас
+        # дороже лонга — вход сам приносит часть стоимости круга, дешевле —
+        # добавляет к ней.
+        round_cost = fee_pct + exit_cost_pct - entry_spread_pct
+    anomaly = (
+        max(abs(g) for g in gaps) > ANOMALY_DAILY_PCT
+        or (now is not None and abs(now) > ANOMALY_DAILY_PCT)
+        # Цены разошлись так, что это, скорее всего, разные контракты
+        or (entry_spread_pct is not None and abs(entry_spread_pct) > ANOMALY_SPREAD_PCT)
     )
     return FarmRow(
         symbol=symbol,
@@ -479,13 +496,30 @@ def analyze(
         total_pct=sum(gaps),
         now_daily_pct=now,
         round_cost_pct=round_cost,
-        breakeven_days=round_cost / avg if avg > 0 else None,
+        # Круг, который окупается уже на входе, окупается сразу, а не «за −2 дня»
+        breakeven_days=max(round_cost, 0.0) / avg if avg > 0 else None,
         interval_long_h=interval_long_h,
         interval_short_h=interval_short_h,
         volume_usd=volume_usd,
         exit_cost_pct=exit_cost_pct,
         anomaly=anomaly,
+        entry_spread_pct=entry_spread_pct,
     )
+
+
+def entry_spread_pct(long_item: dict | None, short_item: dict | None) -> float | None:
+    """Спред входа по верхушке стакана: бид шорта против аска лонга, в %.
+
+    На объёме больше лучшего уровня будет хуже — это оценка, а не котировка.
+    """
+    try:
+        ask = float(long_item["askPrice"])  # type: ignore[index]
+        bid = float(short_item["bidPrice"])  # type: ignore[index]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if ask <= 0 or bid <= 0:
+        return None
+    return (bid - ask) / ask * 100
 
 
 def _rate(item: dict | None) -> float | None:
@@ -527,6 +561,9 @@ async def farm(exchange_a: str, exchange_b: str, window_days: int, now_ms: int |
                 now_short_rate=_rate(rates[short_ex].get(cand.symbol)),
                 volume_usd=float(cand.volume_usd),
                 exit_cost_pct=float(cand.exit_cost_pct),
+                entry_spread_pct=entry_spread_pct(
+                    rates[long_ex].get(cand.symbol), rates[short_ex].get(cand.symbol)
+                ),
             )
         )
     return rows

@@ -165,7 +165,19 @@ export function FundingPanel({ exchangeA, exchangeB, onPick }: Props) {
               </th>
               <th
                 className="font-normal py-1.5 text-right"
-                title="через сколько дней фандинг покроет вход и выход: комиссии и два перехода через спред"
+                title="спред входа сейчас по лучшим ценам: продаём по биду шорта, покупаем по аску лонга. Плюс — шорт дороже лонга, вход в плюсе; минус — вход стоит денег"
+              >
+                Спред входа
+              </th>
+              <th
+                className="font-normal py-1.5 text-right"
+                title="стоимость круга: комиссии, вход по текущему спреду и выход при сошедшихся ценах"
+              >
+                Круг стоит
+              </th>
+              <th
+                className="font-normal py-1.5 text-right"
+                title="через сколько дней фандинг покроет стоимость круга"
               >
                 Окупится
               </th>
@@ -182,7 +194,7 @@ export function FundingPanel({ exchangeA, exchangeB, onPick }: Props) {
             ))}
             {rows.length === 0 && (
               <tr>
-                <td colSpan={12} className="px-3 py-6 text-center text-text-faint">
+                <td colSpan={14} className="px-3 py-6 text-center text-text-faint">
                   {farm.error
                     ? farm.error
                     : st && st.pairsReady === 0
@@ -232,7 +244,13 @@ function FarmRowView({
       <td className="py-1.5 text-right num text-text-dim">{r.worstStreakDays} дн</td>
       <td className="py-1.5 text-right num text-text-faint">{parseFloat(r.stdevDailyPct).toFixed(4)}</td>
       <td className={`py-1.5 text-right num ${signColor(r.nowDailyPct ?? "0")}`}>{signed(r.nowDailyPct, 4)}</td>
-      <td className="py-1.5 text-right num text-text-dim">{r.breakevenDays ? `${r.breakevenDays} дн` : "—"}</td>
+      <td className={`py-1.5 text-right num ${signColor(r.entrySpreadPct ?? "0")}`}>
+        {signed(r.entrySpreadPct, 3)}
+      </td>
+      <td className="py-1.5 text-right num text-text-dim">{signed(r.roundCostPct, 3).replace("+", "")}</td>
+      <td className="py-1.5 text-right num text-text-dim">
+        {r.breakevenDays === null ? "—" : parseFloat(r.breakevenDays) === 0 ? "сразу" : `${r.breakevenDays} дн`}
+      </td>
       <td
         className={`py-1.5 text-right num ${mismatch ? "text-accent" : "text-text-faint"}`}
         title={mismatch ? "интервалы разные: между выплатами позиция получает фандинг только с одной стороны" : ""}
@@ -326,7 +344,9 @@ const FundingPairChart = memo(function FundingPairChart({
           <span className="text-text-faint num">
             в сутки <span className="text-text">{signed(row.avgDailyPct, 4)}</span> · годовых{" "}
             <span className="text-text">{signed(row.aprPct, 1)}</span> · в нашу сторону{" "}
-            <span className="text-text">{parseFloat(row.positiveSharePct).toFixed(0)}%</span> дней
+            <span className="text-text">{parseFloat(row.positiveSharePct).toFixed(0)}%</span> дней · спред входа{" "}
+            <span className={signColor(row.entrySpreadPct ?? "0")}>{signed(row.entrySpreadPct, 3)}</span> · круг
+            стоит <span className="text-text">{signed(row.roundCostPct, 3).replace("+", "")}</span>
           </span>
         )}
         {total !== null && (
@@ -467,7 +487,7 @@ const FundingPairChart = memo(function FundingPairChart({
             </div>
             {row && (
               <div className="text-[10px] text-text-faint mt-0.5">
-                линия {signed(row.roundCostPct, 2)} — стоимость входа и выхода: выше неё круг окупился
+                линия {signed(row.roundCostPct, 2)} — стоимость круга по текущему спреду: выше неё круг окупился
               </div>
             )}
           </div>

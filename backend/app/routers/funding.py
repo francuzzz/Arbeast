@@ -62,6 +62,7 @@ def _row_json(r: FarmRow) -> dict:
         "intervalShortH": r.interval_short_h,
         "volumeUsd": _f(r.volume_usd, 0),
         "exitCostPct": _f(r.exit_cost_pct),
+        "entrySpreadPct": _f(r.entry_spread_pct),
         "anomaly": r.anomaly,
     }
 

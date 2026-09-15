@@ -213,3 +213,41 @@ async def test_wake_during_a_cycle_starts_the_next_one_right_away(monkeypatch):
     await collector.stop()
 
     assert calls == 2
+
+
+def test_entry_spread_is_short_bid_against_long_ask():
+    long_item = {"bidPrice": "99.9", "askPrice": "100"}
+    short_item = {"bidPrice": "100.3", "askPrice": "100.4"}
+
+    assert ff.entry_spread_pct(long_item, short_item) == pytest.approx(0.3)
+    assert ff.entry_spread_pct(long_item, {"bidPrice": "0"}) is None
+    assert ff.entry_spread_pct(None, short_item) is None
+
+
+def test_round_cost_and_breakeven_use_the_current_price_spread():
+    """Шорт дороже лонга — вход сам окупает часть круга; дешевле — добавляет к стоимости."""
+    series = ff.PairDays("binance", "aster", [0, 1], [0.0, 0.0], [0.0, 0.0], [0.1, 0.1])
+    common = dict(
+        interval_long_h=8, interval_short_h=8, now_long_rate=None, now_short_rate=None,
+        volume_usd=1e6, exit_cost_pct=0.02, fee_pct=0.16,
+    )
+
+    flat = ff.analyze("X", series, **common)
+    favorable = ff.analyze("X", series, entry_spread_pct=0.1, **common)
+    costly = ff.analyze("X", series, entry_spread_pct=-0.2, **common)
+    free = ff.analyze("X", series, entry_spread_pct=0.5, **common)
+
+    assert flat.round_cost_pct == pytest.approx(0.2)            # цен нет: два перехода
+    assert favorable.round_cost_pct == pytest.approx(0.08)      # 0.16 + 0.02 − 0.1
+    assert costly.round_cost_pct == pytest.approx(0.38)
+    assert costly.breakeven_days == pytest.approx(3.8)
+    assert free.breakeven_days == 0, "круг, окупившийся на входе, окупается сразу"
+
+
+def test_prices_apart_by_more_than_five_percent_are_an_anomaly():
+    series = ff.PairDays("binance", "aster", [0, 1], [0.0, 0.0], [0.0, 0.0], [0.1, 0.1])
+    row = ff.analyze(
+        "MEMEUSDT", series, interval_long_h=8, interval_short_h=8, now_long_rate=None,
+        now_short_rate=None, volume_usd=1e6, exit_cost_pct=0.02, entry_spread_pct=195.0,
+    )
+    assert row.anomaly

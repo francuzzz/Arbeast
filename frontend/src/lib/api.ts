@@ -480,6 +480,8 @@ export interface FundingFarmRow {
   volumeUsd: string;
   exitCostPct: string;
   anomaly: boolean;
+  // Спред входа сейчас по лучшим ценам в направлении позиции: плюс — шорт дороже лонга
+  entrySpreadPct: string | null;
 }
 
 export interface FundingFarm {
