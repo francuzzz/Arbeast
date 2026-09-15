@@ -132,6 +132,7 @@ def test_quiet_book_on_a_live_connection_is_still_good():
     """Тонкая пара стоит десятки секунд — это не повод идти за стаканом по REST."""
     s = MarketStream("aster", "wss://example.invalid/stream")
     s.connected, s.connected_since = True, time.time() - 120
+    s.last_message_at = time.time()          # по другим парам сообщения идут
     s._books["LSKUSDT"] = _book(age=30)
 
     assert s.book("LSKUSDT") is not None
@@ -155,6 +156,34 @@ def test_quiet_book_has_a_ceiling():
 
     s = MarketStream("aster", "wss://example.invalid/stream")
     s.connected, s.connected_since = True, time.time() - 1000
+    s.last_message_at = time.time()
     s._books["LSKUSDT"] = _book(age=QUIET_BOOK_MAX_SEC + 5)
 
     assert s.book("LSKUSDT") is None
+
+
+def test_stalled_connection_is_not_a_quiet_market():
+    """Соединение висит, а пинг ещё не истёк: замёрзший стакан — не тихий рынок.
+
+    На LSKUSDT при резком росте цены так получилось ложное расхождение 1.69%.
+    """
+    from app.exchanges.stream import STREAM_STALL_SEC
+
+    s = MarketStream("binance", "wss://example.invalid/stream")
+    s.connected, s.connected_since = True, time.time() - 120
+    s.last_message_at = time.time() - (STREAM_STALL_SEC + 5)    # соединение молчит
+
+    s._books["LSKUSDT"] = _book(age=4)          # моложе порога свежести в 5 с
+    assert s.book("LSKUSDT") is None, "замёрзший стакан не должен сходить за свежий"
+    s._books["LSKUSDT"] = _book(age=30)
+    assert s.book("LSKUSDT") is None, "и за тихий тоже"
+
+    s._books["LSKUSDT"] = _book(age=1)          # только что пришёл — ему верим
+    assert s.book("LSKUSDT") is not None
+
+
+def test_any_message_marks_the_connection_alive():
+    s = MarketStream("binance", "wss://example.invalid/stream")
+    s.last_message_at = 0.0
+    s._handle('{"result": null, "id": 1}')     # служебный ответ на подписку
+    assert time.time() - s.last_message_at < 1

@@ -34,6 +34,17 @@ DEFAULT_STALENESS_SEC = 5.0
 # хотя стрим жив и сообщил бы о любом изменении. Предел всё же есть: подписку
 # на отдельную пару биржа может потерять молча.
 QUIET_BOOK_MAX_SEC = 60.0
+# Сколько соединение может молчать, прежде чем его стаканам перестать верить.
+# Зависшее соединение обнаруживается по таймауту пинга не сразу, а до того
+# замёрзший стакан сходил бы и за свежий, и за тихий. 15.09.2026 на LSKUSDT при
+# росте цены на 4.7% за две минуты локальный стенд, где стрим Binance то и дело
+# зависал, увидел расхождение 1.69%, а прод в ту же секунду — 0.24%. По 30–50
+# парам сообщения идут постоянно, и молчание дольше пары секунд — это зависание,
+# а не тихий рынок.
+STREAM_STALL_SEC = 3.0
+# Пинг чаще: зависшее соединение закрывается и переподключается за 20 с, а не за 40
+PING_INTERVAL_SEC = 10.0
+PING_TIMEOUT_SEC = 10.0
 # Биржа рвёт соединение с 1008 «Too many requests», если слать SUBSCRIBE
 # по одному на символ. Копим и отправляем одним сообщением.
 SUBSCRIBE_BATCH_DELAY_SEC = 0.25
@@ -113,6 +124,8 @@ class MarketStream:
         self.connected = False
         # Когда поднялось текущее соединение; None — если его нет
         self.connected_since: float | None = None
+        # Когда соединение последний раз хоть что-то прислало
+        self.last_message_at = 0.0
         self.last_error: str | None = None
 
     # --- управление подпиской ---
@@ -201,13 +214,19 @@ class MarketStream:
         if snapshot is None:
             return None
         age = snapshot.age_sec
+        if age <= STREAM_STALL_SEC:
+            return snapshot
+        # Стакан старше пары секунд — верим ему, только если соединение живо
+        # прямо сейчас, то есть что-то присылает. Иначе это может быть не тихий
+        # рынок, а зависшее соединение.
+        if not self.connected or time.time() - self.last_message_at > STREAM_STALL_SEC:
+            return None
         if age <= self.staleness_sec:
             return snapshot
         # Тихий рынок: стакан старый, но соединение живо с момента его прихода,
         # значит изменений просто не было.
         quiet = (
-            self.connected
-            and self.connected_since is not None
+            self.connected_since is not None
             and snapshot.updated_at >= self.connected_since
             and age <= QUIET_BOOK_MAX_SEC
         )
@@ -248,7 +267,10 @@ class MarketStream:
             started: float | None = None
             try:
                 async with websockets.connect(
-                    self._url(), open_timeout=15, ping_interval=20, ping_timeout=20
+                    self._url(),
+                    open_timeout=15,
+                    ping_interval=PING_INTERVAL_SEC,
+                    ping_timeout=PING_TIMEOUT_SEC,
                 ) as ws:
                     self._ws = ws
                     self.connected = True
@@ -257,6 +279,7 @@ class MarketStream:
                     # Стаканы, пришедшие до этого соединения, тихими не считаются:
                     # пока его не было, изменения могли пройти мимо.
                     self.connected_since = time.time()
+                    self.last_message_at = self.connected_since
                     await self._subscribe(sorted(self._symbols))
                     logger.info("%s: стрим подключён, пар %d", self.name, len(self._symbols))
                     async for raw in ws:
@@ -280,6 +303,8 @@ class MarketStream:
             delay = min(wait * 2, MAX_RECONNECT_DELAY_SEC)
 
     def _handle(self, raw: str | bytes) -> None:
+        # Любое сообщение — признак живого соединения, даже служебное
+        self.last_message_at = time.time()
         try:
             msg = json.loads(raw)
         except ValueError:
