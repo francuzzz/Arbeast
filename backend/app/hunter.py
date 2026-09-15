@@ -93,8 +93,9 @@ class HunterConfig:
     exchange_a: str = "binance"
     exchange_b: str = "aster"
     symbols: list[str] | None = None
-    # Какие пары обходить, если явного списка нет. Весь рынок обходить нельзя:
-    # на бою это около 400 пар и сотни запросов за проход.
+    # Какие пары обходить, если явного списка нет. Точный скан всех ~400 пар по
+    # стакану — сотни запросов за проход; «wide» оценивает весь рынок по лучшим
+    # ценам и отдаёт в точный скан только лучшие.
     universe_filter: str = "mixed"
     universe_limit: int = 30
     min_volume_usd: Decimal = Decimal(200_000)
@@ -304,7 +305,13 @@ class HunterLoop:
 
                 try:
                     rows = await scan(
-                        cfg.exchange_a, cfg.exchange_b, cfg.leg_notional, await self._targets()
+                        cfg.exchange_a,
+                        cfg.exchange_b,
+                        cfg.leg_notional,
+                        await self._targets(),
+                        # Широкий отбор меняет выборку на ходу: за стаканом новой
+                        # пары по REST не ходим, он придёт из стрима
+                        allow_rest=cfg.universe_filter != "wide",
                     )
                 except RateLimited as exc:
                     # Пауза за частоту запросов — не поломка. Раньше охотник

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from .exchanges import get_adapter, get_stream
-from .spread import SpreadSide, quote_spread
+from .spread import NoLiveBook, SpreadSide, quote_spread, require_live_books
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +104,7 @@ async def shared_symbols(exchange_a: str, exchange_b: str) -> list[str]:
     return shared
 
 
-async def _reference_price(exchange: str, symbol: str) -> Decimal:
+async def _reference_price(exchange: str, symbol: str, allow_rest: bool = True) -> Decimal:
     """Цена для пересчёта номинала в количество.
 
     Берётся из стрима, если он прогрет, иначе разово по REST — точность здесь
@@ -114,6 +114,8 @@ async def _reference_price(exchange: str, symbol: str) -> Decimal:
     book = stream.book(symbol) if stream is not None else None
     if book is not None and book.best_bid and book.best_ask:
         return (book.best_bid + book.best_ask) / 2
+    if not allow_rest:
+        raise NoLiveBook(exchange, f"{symbol}: стакана из стрима ещё нет")
 
     key = (exchange, symbol)
     hit = _price_cache.get(key)
@@ -154,10 +156,13 @@ async def _scan_one(
     exchange_b: str,
     notional: Decimal,
     reference: str | None = None,
+    allow_rest: bool = True,
 ) -> ScanRow | None:
+    if not allow_rest:
+        await require_live_books(symbol, (exchange_a, exchange_b))
     adapter = get_adapter(exchange_a)
     market = await adapter.market(symbol)
-    price = await _reference_price(exchange_a, symbol)
+    price = await _reference_price(exchange_a, symbol, allow_rest)
     if price <= 0:
         return None
 
@@ -168,7 +173,7 @@ async def _scan_one(
         # Номинал ниже минимального ордера биржи — заходить всё равно нельзя.
         return None
 
-    quote = await quote_spread(symbol, exchange_a, exchange_b, qty)
+    quote = await quote_spread(symbol, exchange_a, exchange_b, qty, allow_rest=allow_rest)
     side: SpreadSide = quote.best
     # Закрытие — это те же сделки, что вход в противоположную сторону:
     # длинную ногу продаём, короткую выкупаем.
@@ -205,6 +210,7 @@ async def scan(
     notional: Decimal = Decimal("100"),
     symbols: list[str] | None = None,
     reference: str | None = None,
+    allow_rest: bool = True,
 ) -> list[ScanRow]:
     """Спреды по всем общим парам на заданном номинале, лучшие сверху.
 
@@ -225,7 +231,10 @@ async def scan(
     async def one(sym: str) -> ScanRow | None:
         async with limiter:
             try:
-                return await _scan_one(sym, exchange_a, exchange_b, notional, reference)
+                return await _scan_one(sym, exchange_a, exchange_b, notional, reference, allow_rest)
+            except NoLiveBook:
+                # Пара только что попала в выборку, стакан придёт из стрима следом
+                return None
             except Exception as exc:
                 # Одна нерабочая пара не должна ронять весь список: сканер
                 # обходит полтора десятка инструментов, и любой из них может

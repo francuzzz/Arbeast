@@ -7,6 +7,7 @@ import type { UniverseFilter } from "./api";
  * «где искать».
  */
 export const UNIVERSE_FILTERS: { id: UniverseFilter; label: string; hint: string }[] = [
+  { id: "wide", label: "Весь рынок", hint: "все общие пары: оценка по лучшим ценам раз в секунду, по стакану считаются лучшие" },
   { id: "mixed", label: "Смешанный", hint: "половина — самые ликвидные, половина — где разъехалось сильнее всего за вычетом выхода" },
   { id: "liquidity", label: "Ликвидность", hint: "по объёму на более тонкой бирже — торговать можно только тем, что она вмещает" },
   { id: "divergence", label: "Расхождение", hint: "где цены разъехались прямо сейчас" },

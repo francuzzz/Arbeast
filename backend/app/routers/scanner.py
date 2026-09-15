@@ -83,7 +83,10 @@ async def spreads(
         # умолчанию», а человек выбрал свой список и ещё ничего не ввёл.
         return []
     try:
-        rows = await scan(a, b, notional, symbols=sel.symbols, reference=ref)
+        # Широкий отбор меняет выборку на ходу — стаканы только из стримов, без REST
+        rows = await scan(
+            a, b, notional, symbols=sel.symbols, reference=ref, allow_rest=filter != "wide"
+        )
     except ExchangeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return [_row_json(r) for r in rows]

@@ -180,9 +180,12 @@ export function ScannerPanel({ exchangeA, exchangeB, onPick }: Props) {
           />
         </span>
         <span className="ml-auto text-[11px] text-text-faint">
-          {selection.data
-            ? `${selection.data.rows.length} из ${selection.data.totalShared} общих · ${activeFilter?.hint ?? ""}`
-            : activeFilter?.hint}
+          {selection.data?.wide && !selection.data.note
+            ? `оценено ${selection.data.wide.evaluated} из ${selection.data.wide.eligible} пар по лучшим ценам раз в ${selection.data.wide.pollSec} с · по стакану — лучшие ${selection.data.rows.length}`
+            : selection.data
+              ? `${selection.data.rows.length} из ${selection.data.totalShared} общих · ${activeFilter?.hint ?? ""}`
+              : activeFilter?.hint}
+          {selection.data?.note && <span className="text-accent ml-1.5">· {selection.data.note}</span>}
           {selection.data && selection.data.mismatched.length > 0 && (
             <span
               className="text-down ml-1.5"

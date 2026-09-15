@@ -393,6 +393,7 @@ export interface GuardRequest {
 }
 
 export type UniverseFilter =
+  | "wide"
   | "mixed"
   | "liquidity"
   | "divergence"
@@ -413,6 +414,19 @@ export interface UniverseRow {
   pinned: boolean;
   // Цены так далеко, что это разные контракты под одним тикером
   mismatch: boolean;
+  // Оценка за круг по лучшим ценам — только в широком отборе
+  estimateRoundPct: string | null;
+}
+
+export interface WideStatus {
+  running: boolean;
+  network: Network | null;
+  pollSec: number;
+  // Прошли порог объёма / оценены по свежим ценам
+  eligible: number;
+  evaluated: number;
+  evaluatedAgoMs: number | null;
+  exchanges: { exchange: string; instruments: number; polls: number; ageMs: number | null; error: string | null }[];
 }
 
 export interface UniverseSelection {
@@ -424,6 +438,9 @@ export interface UniverseSelection {
   rows: UniverseRow[];
   // Исключены из фильтров как разные контракты
   mismatched: string[];
+  // Что пошло не так, как просили: например, широкий отбор ещё прогревается
+  note: string | null;
+  wide: WideStatus | null;
 }
 
 export interface UniverseParams {

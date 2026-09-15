@@ -38,10 +38,17 @@ def _row_json(c: Candidate) -> dict:
         "movePct": str(c.move_pct.quantize(Decimal("0.01"))),
         "pinned": c.pinned,
         "mismatch": c.mismatch,
+        "estimateRoundPct": (
+            str(c.estimate_round_pct.quantize(Decimal("0.0001")))
+            if c.estimate_round_pct is not None
+            else None
+        ),
     }
 
 
-def selection_json(sel: Selection) -> dict:
+def selection_json(sel: Selection, a: str = "binance", b: str = "aster") -> dict:
+    from ..prescreen import get_prescreen
+
     return {
         "filter": sel.filter,
         "limit": sel.limit,
@@ -49,6 +56,8 @@ def selection_json(sel: Selection) -> dict:
         "eligible": sel.eligible,
         "rows": [_row_json(r) for r in sel.rows],
         "mismatched": list(sel.mismatched),
+        "note": sel.note,
+        "wide": get_prescreen(a, b).status() if sel.filter == "wide" else None,
     }
 
 
@@ -86,4 +95,4 @@ async def get_universe(
     usdtOnly: bool = True,
 ) -> dict:
     sel = await resolve(a, b, filter, limit, minVolumeUsd, symbols, pinned, usdtOnly)
-    return selection_json(sel)
+    return selection_json(sel, a, b)

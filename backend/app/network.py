@@ -135,7 +135,11 @@ async def switch(target: Network) -> Network:
     _switching = True
     try:
         # Клиенты и стримы смотрят в хосты старой сети — закрываем, новые
-        # построятся при первом обращении уже с адресами новой.
+        # построятся при первом обращении уже с адресами новой. Широкий отбор
+        # опрашивает биржи сам — его останавливаем раньше клиентов.
+        from .prescreen import stop_all as stop_prescreens
+
+        await stop_prescreens()
         await close_all()
         _current = target
         # История графика, курсы, фандинг и список пар — данные другого рынка.

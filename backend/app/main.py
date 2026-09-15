@@ -55,6 +55,9 @@ async def lifespan(app: FastAPI):
     funding_collector.start()
     yield
     await funding_collector.stop()
+    from .prescreen import stop_all as stop_prescreens
+
+    await stop_prescreens()
     await stop_hunters()
     await stop_alerts()
     await stop_guards()

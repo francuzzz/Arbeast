@@ -16,6 +16,7 @@ from typing import Literal
 from . import history
 from .exchanges import (
     ExchangeAdapter,
+    ExchangeError,
     Fees,
     Funding,
     Market,
@@ -181,12 +182,68 @@ async def cached_funding(adapter: ExchangeAdapter, symbol: str) -> Funding:
     hit = _funding_cache.get(key)
     if hit and now - hit[0] < FUNDING_TTL_SEC:
         return hit[1]
-    funding = await adapter.funding(symbol)
+    funding = await _bulk_funding(adapter, symbol)
+    if funding is None:
+        funding = await adapter.funding(symbol)
     _funding_cache[key] = (now, funding)
     return funding
 
 
-async def _leg(adapter: ExchangeAdapter, symbol: str, depth: int) -> LegQuote:
+async def _bulk_funding(adapter: ExchangeAdapter, symbol: str) -> Funding | None:
+    """Фандинг из массового premiumIndex, который отбор пар и так берёт раз в минуту.
+
+    Запрос фандинга по каждой паре отдельно был основным расходом REST: около 70
+    запросов в минуту на биржу при выборке в 30–50 пар. Из массового ответа он
+    бесплатен и не растёт с числом пар. None — данных по паре там нет.
+    """
+    from .universe import market_data
+
+    try:
+        item = (await market_data(adapter.name)).get(symbol)
+    except ExchangeError:
+        return None
+    if not item or item.get("lastFundingRate") in (None, ""):
+        return None
+    interval_getter = getattr(adapter, "_funding_interval", None)
+    interval = await interval_getter(symbol) if interval_getter else 8
+    return Funding(
+        symbol=symbol,
+        rate=Decimal(str(item.get("lastFundingRate") or "0")),
+        interval_hours=interval,
+        next_funding_time=int(item.get("nextFundingTime") or 0),
+        mark_price=Decimal(str(item.get("markPrice") or "0")),
+        index_price=Decimal(str(item.get("indexPrice") or "0")),
+    )
+
+
+class NoLiveBook(ExchangeError):
+    """Стакана из стрима по паре ещё нет, а откат на REST запрещён.
+
+    Широкий отбор меняет хвост выборки на ходу. Если за стаканом новой пары
+    ходить по REST, пока стрим не прислал её первый снимок, каждая смена выборки
+    стоила бы по четыре запроса на пару. Такая пара просто пропускается: через
+    проход-другой стакан придёт из стрима.
+    """
+
+
+async def require_live_books(symbol: str, exchanges: tuple[str, ...]) -> None:
+    """Подписывает пару на стримы всех бирж сразу и проверяет, что стаканы есть.
+
+    Подписка — на обе ноги до проверки: иначе нога, упавшая первой, не дала бы
+    подписаться второй, и пара не дождалась бы стакана никогда.
+    """
+    missing = []
+    for name in exchanges:
+        stream = get_stream(name)
+        if stream is not None:
+            await stream.watch(symbol)
+        if stream is None or stream.book(symbol) is None:
+            missing.append(name)
+    if missing:
+        raise NoLiveBook("spread", f"{symbol}: стакана из стрима ещё нет ({', '.join(missing)})")
+
+
+async def _leg(adapter: ExchangeAdapter, symbol: str, depth: int, allow_rest: bool = True) -> LegQuote:
     market, funding, fees = await asyncio.gather(
         adapter.market(symbol),
         cached_funding(adapter, symbol),
@@ -206,6 +263,8 @@ async def _leg(adapter: ExchangeAdapter, symbol: str, depth: int) -> LegQuote:
         best_bid, best_ask = book.best_bid, book.best_ask
         last = (best_bid + best_ask) / 2 if best_bid and best_ask else funding.mark_price
     else:
+        if not allow_rest:
+            raise NoLiveBook(adapter.name, f"{symbol}: стакан из стрима устарел")
         # Стрим ещё не прогрелся или отвалился — откатываемся на REST.
         ticker, book = await asyncio.gather(
             adapter.ticker(symbol), adapter.order_book(symbol, depth)
@@ -230,12 +289,19 @@ async def quote_spread(
     exchange_b: str = "aster",
     qty: Decimal | None = None,
     depth: int = 20,
+    allow_rest: bool = True,
 ) -> SpreadQuote:
-    """Снимок спреда по паре бирж для конкретного объёма."""
+    """Снимок спреда по паре бирж для конкретного объёма.
+
+    `allow_rest=False` — только по стримам: пара без живого стакана бросает
+    NoLiveBook, а не идёт за ним по REST.
+    """
     a_adapter = get_adapter(exchange_a)
     b_adapter = get_adapter(exchange_b)
+    if not allow_rest:
+        await require_live_books(symbol, (exchange_a, exchange_b))
     a, b = await asyncio.gather(
-        _leg(a_adapter, symbol, depth), _leg(b_adapter, symbol, depth)
+        _leg(a_adapter, symbol, depth, allow_rest), _leg(b_adapter, symbol, depth, allow_rest)
     )
 
     if qty is None:

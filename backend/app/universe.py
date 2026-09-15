@@ -13,6 +13,9 @@
 
 Фильтры — это разные ответы на вопрос «где искать»:
 
+* `wide` — весь рынок: оценка за круг по лучшим ценам всех общих пар раз в
+  секунду, в выборку идут лучшие по оценке (см. prescreen). Пока оценка
+  прогревается, выборка смешанная.
 * `mixed` — половина выборки по ликвидности, половина по расхождению за
   вычетом стоимости выхода. По умолчанию: ликвидное ядро не теряется, а
   разъехавшиеся пары середины списка (ON, FLOCK) в выборку всё же попадают.
@@ -53,7 +56,7 @@ from .scanner import MAX_PRICE_GAP_PCT
 ZERO = Decimal(0)
 HUNDRED = Decimal(100)
 
-FILTERS = ("mixed", "liquidity", "divergence", "funding", "cheap_exit", "volatility", "manual")
+FILTERS = ("wide", "mixed", "liquidity", "divergence", "funding", "cheap_exit", "volatility", "manual")
 DEFAULT_FILTER = "mixed"
 DEFAULT_LIMIT = 30
 # Потолок выборки. Стрим держит до 100 пар на соединение; половина запаса —
@@ -88,6 +91,8 @@ class Candidate:
     exit_cost_pct: Decimal     # цена одного перехода через спред
     move_pct: Decimal          # суточное движение цены, большее из двух площадок
     pinned: bool = False       # закреплена человеком, а не отобрана фильтром
+    # Оценка за круг по лучшим ценам — только в широком отборе
+    estimate_round_pct: Decimal | None = None
 
     @property
     def mismatch(self) -> bool:
@@ -108,6 +113,7 @@ class Selection:
     eligible: int              # прошли порог объёма
     rows: list[Candidate]
     mismatched: tuple[str, ...] = ()   # исключены как разные контракты
+    note: str | None = None            # что пошло не так, как просили
 
     @property
     def symbols(self) -> list[str]:
@@ -278,6 +284,18 @@ async def select(
         return Selection(filter, limit, len(shared), len(picked), rows)
 
     bulk_a, bulk_b = await asyncio.gather(_bulk(exchange_a), _bulk(exchange_b))
+    rank_by, note = filter, None
+    if filter == "wide":
+        from .prescreen import get_prescreen
+
+        wide = await get_prescreen(exchange_a, exchange_b).top(limit, min_volume_usd, usdt_only)
+        if wide is not None:
+            rows, eligible_count, mismatched = wide
+            rows = _with_pinned(rows, pinned, shared, bulk_a, bulk_b)
+            return Selection(filter, limit, len(shared), eligible_count, rows, mismatched)
+        # Оценка ещё прогревается: выборка на это время смешанная, а не пустая
+        rank_by, note = "mixed", "широкий отбор прогревается — пока смешанная выборка"
+
     candidates = [
         _candidate(s, bulk_a[s], bulk_b[s])
         for s in shared
@@ -285,8 +303,8 @@ async def select(
     ]
     mismatched = tuple(c.symbol for c in candidates if c.mismatch)
     eligible = [c for c in candidates if c.volume_usd >= min_volume_usd and not c.mismatch]
-    rows = _with_pinned(_ranked(filter, eligible, limit), pinned, shared, bulk_a, bulk_b)
-    return Selection(filter, limit, len(shared), len(eligible), rows, mismatched)
+    rows = _with_pinned(_ranked(rank_by, eligible, limit), pinned, shared, bulk_a, bulk_b)
+    return Selection(filter, limit, len(shared), len(eligible), rows, mismatched, note)
 
 
 async def market_data(exchange: str) -> dict[str, dict[str, Any]]:
