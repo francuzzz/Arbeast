@@ -1,7 +1,18 @@
 import { useState } from "react";
 import { useEffect } from "react";
-import { api, ApiError, type ExchangeInfo, type Guard, type Job, type OrderStyle, type SpreadPosition, type SpreadQuote } from "../lib/api";
-import { n, pct, signColor, decimalInput } from "../lib/format";
+import {
+  api,
+  ApiError,
+  type ExchangeInfo,
+  type FundingFarmRow,
+  type Guard,
+  type Job,
+  type OrderStyle,
+  type SpreadDirection,
+  type SpreadPosition,
+  type SpreadQuote,
+} from "../lib/api";
+import { n, pct, signColor, decimalInput, exLabel } from "../lib/format";
 
 interface Props {
   symbol: string;
@@ -13,6 +24,9 @@ interface Props {
   onTriggerChange: (v: string) => void;
   onStarted: (job: Job) => void;
   onGuardStarted: (guard: Guard) => void;
+  // План фарма фандинга из вкладки «Фандинг»: задаёт направление входа
+  farmPlan?: FundingFarmRow | null;
+  onClearFarmPlan?: () => void;
 }
 
 type Mode = "open" | "close" | "protect";
@@ -30,6 +44,8 @@ export function EntryForm({
   onTriggerChange,
   onStarted,
   onGuardStarted,
+  farmPlan = null,
+  onClearFarmPlan,
 }: Props) {
   const [mode, setMode] = useState<Mode>("open");
   const [totalQty, setTotalQty] = useState("");
@@ -65,7 +81,19 @@ export function EntryForm({
   const partQty =
     totalQty && parts && Number(parts) > 0 ? (Number(totalQty) / Number(parts)).toString() : "";
 
-  const feeHint = quote?.best;
+  // Фарм фандинга держит лонг там, где ставка ниже. Без явного направления
+  // исполнитель взял бы сторону, выгодную по спреду сейчас, — а она бывает
+  // обратной, и позиция платила бы фандинг вместо того, чтобы получать.
+  const planDirection: SpreadDirection | null = !farmPlan
+    ? null
+    : farmPlan.longExchange === exchangeA && farmPlan.shortExchange === exchangeB
+      ? "A_LONG_B_SHORT"
+      : farmPlan.longExchange === exchangeB && farmPlan.shortExchange === exchangeA
+        ? "B_LONG_A_SHORT"
+        : null;
+  const planSide = planDirection ? quote?.sides.find((s) => s.direction === planDirection) ?? null : null;
+
+  const feeHint = planSide ?? quote?.best;
   const netAtTrigger = feeHint ? Number(triggerPct) - Number(feeHint.feePct) : null;
 
   async function submitGuard() {
@@ -113,6 +141,8 @@ export function EntryForm({
         totalQty,
         partQty,
         triggerSpreadPct: triggerPct,
+        // На закрытии направление определяет позиция, а не план
+        direction: mode === "open" ? planDirection : null,
         intervalSec: Number(intervalSec) || 0,
         orderStyle,
         maxSlippagePct,
@@ -147,6 +177,43 @@ export function EntryForm({
         <TabButton active={mode === "close"} onClick={() => setMode("close")} label="Закрыть" />
         <TabButton active={mode === "protect"} onClick={() => setMode("protect")} label="TP/SL" />
       </div>
+
+      {farmPlan && mode === "open" && (
+        <div className="text-xs bg-accent/10 border-b border-accent/30 px-3 py-2 flex flex-col gap-1">
+          <div className="flex items-center justify-between">
+            <span className="text-accent font-medium">Фандинг-фарм · {farmPlan.symbol}</span>
+            {onClearFarmPlan && (
+              <button onClick={onClearFarmPlan} className="text-text-faint hover:text-text">
+                сбросить
+              </button>
+            )}
+          </div>
+          {planDirection ? (
+            <>
+              <div className="text-text-dim capitalize">
+                лонг {exLabel(farmPlan.longExchange)} · шорт {exLabel(farmPlan.shortExchange)}
+              </div>
+              <div className="text-text-faint num">
+                фандинг {pct(farmPlan.avgDailyPct, 3)}/сут · круг {pct(farmPlan.roundCostPct, 3)}
+                {farmPlan.breakevenDays !== null && ` · окупится за ${farmPlan.breakevenDays} дн`}
+              </div>
+              <div className="text-text-faint num">
+                спред входа сейчас{" "}
+                {planSide ? (
+                  <span className={signColor(planSide.spreadPct)}>{pct(planSide.spreadPct, 3)}</span>
+                ) : (
+                  "—"
+                )}{" "}
+                · зайдём, когда он не ниже триггера
+              </div>
+            </>
+          ) : (
+            <div className="text-down">
+              биржи в терминале не совпадают с планом — направление не задано, выберите пару бирж плана
+            </div>
+          )}
+        </div>
+      )}
 
       {mode === "protect" ? (
         <div className="p-3 flex flex-col gap-3 text-sm">

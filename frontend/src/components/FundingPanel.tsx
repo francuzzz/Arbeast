@@ -44,10 +44,11 @@ const usd = (v: string) => {
 interface Props {
   exchangeA: string;
   exchangeB: string;
-  onPick: (symbol: string) => void;
+  // Открыть пару в терминале вместе с направлением фарма
+  onOpenFarm: (row: FundingFarmRow) => void;
 }
 
-export function FundingPanel({ exchangeA, exchangeB, onPick }: Props) {
+export function FundingPanel({ exchangeA, exchangeB, onOpenFarm }: Props) {
   const [windowDays, setWindowDays] = useState(30);
   const [minShare, setMinShare] = useState("80");
   const [minVolumeK, setMinVolumeK] = useState(DEFAULT_MIN_VOLUME_K);
@@ -137,7 +138,7 @@ export function FundingPanel({ exchangeA, exchangeB, onPick }: Props) {
           days={windowDays}
           row={selectedRow}
           onClose={() => setSelected(null)}
-          onPick={onPick}
+          onOpenFarm={onOpenFarm}
         />
       )}
 
@@ -190,7 +191,16 @@ export function FundingPanel({ exchangeA, exchangeB, onPick }: Props) {
           </thead>
           <tbody>
             {rows.map((r) => (
-              <FarmRowView key={r.symbol} row={r} selected={r.symbol === selected} onSelect={setSelected} />
+              <FarmRowView
+                key={r.symbol}
+                row={r}
+                selected={r.symbol === selected}
+                onSelect={(row) => {
+                  // Клик — и график, и рынок в терминале: смотреть и торговать одну пару
+                  setSelected(row.symbol);
+                  onOpenFarm(row);
+                }}
+              />
             ))}
             {rows.length === 0 && (
               <tr>
@@ -219,12 +229,13 @@ function FarmRowView({
 }: {
   row: FundingFarmRow;
   selected: boolean;
-  onSelect: (s: string) => void;
+  onSelect: (row: FundingFarmRow) => void;
 }) {
   const mismatch = r.intervalLongH !== r.intervalShortH;
   return (
     <tr
-      onClick={() => onSelect(r.symbol)}
+      onClick={() => onSelect(r)}
+      title="график и рынок в терминале с направлением фарма"
       className={`border-b border-bg-border/50 cursor-pointer hover:bg-bg-raised/50 ${selected ? "bg-bg-raised/70" : ""}`}
     >
       <td className="px-3 py-1.5 font-medium">
@@ -286,7 +297,7 @@ const FundingPairChart = memo(function FundingPairChart({
   days,
   row,
   onClose,
-  onPick,
+  onOpenFarm,
 }: {
   symbol: string;
   exchangeA: string;
@@ -294,7 +305,7 @@ const FundingPairChart = memo(function FundingPairChart({
   days: number;
   row: FundingFarmRow | null;
   onClose: () => void;
-  onPick: (s: string) => void;
+  onOpenFarm: (row: FundingFarmRow) => void;
 }) {
   const [showTable, setShowTable] = useState(false);
   // История меняется раз в выплату — чаще раза в пять минут спрашивать незачем
@@ -358,9 +369,18 @@ const FundingPairChart = memo(function FundingPairChart({
           <button onClick={() => setShowTable((v) => !v)} className="text-text-dim hover:text-text">
             {showTable ? "график" : "по дням"}
           </button>
-          <button onClick={() => onPick(symbol)} className="text-text-dim hover:text-text">
-            в терминал
-          </button>
+          {row && (
+            <button
+              onClick={() => {
+                onOpenFarm(row);
+                window.scrollTo({ top: 0, behavior: "smooth" });
+              }}
+              className="text-accent hover:text-text"
+              title="пара, направление и триггер уже в форме входа"
+            >
+              торговать ↑
+            </button>
+          )}
           <button onClick={onClose} className="text-text-faint hover:text-text" aria-label="закрыть">
             ✕
           </button>

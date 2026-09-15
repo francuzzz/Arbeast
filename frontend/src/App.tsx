@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type ExchangeInfo, type Guard, type Job, type SpreadQuote, type DepthResponse, type SpreadPosition, type OpenOrder } from "./lib/api";
+import { api, type ExchangeInfo, type FundingFarmRow, type Guard, type Job, type SpreadQuote, type DepthResponse, type SpreadPosition, type OpenOrder } from "./lib/api";
 import { usePolling } from "./hooks/usePolling";
 import { TopBar } from "./components/TopBar";
 import { SpreadTable } from "./components/SpreadTable";
@@ -8,6 +8,15 @@ import { OrderBooks } from "./components/OrderBooks";
 import { EntryForm } from "./components/EntryForm";
 import { BottomPanel } from "./components/BottomPanel";
 import { TokenGate } from "./components/TokenGate";
+
+// Триггер для входа в фарм: текущий спред входа с допуском на движение цены.
+// Зайдём по нему или лучше, но не ждать же, пока спред станет ровно таким.
+const FARM_TRIGGER_SLACK_PCT = 0.02;
+
+function farmTrigger(entrySpreadPct: string): string {
+  const value = Math.floor((parseFloat(entrySpreadPct) - FARM_TRIGGER_SLACK_PCT) * 1000) / 1000;
+  return value.toFixed(3);
+}
 
 export default function App() {
   const [symbol, setSymbol] = useState("BTCUSDT");
@@ -18,6 +27,16 @@ export default function App() {
   const [guards, setGuards] = useState<Guard[]>([]);
   const [venues, setVenues] = useState<ExchangeInfo[]>([]);
   const [needsToken, setNeedsToken] = useState(false);
+  // План фарма фандинга, открытый из вкладки «Фандинг». Действует, пока в
+  // терминале та же пара: выбрали другую — план к ней отношения не имеет.
+  const [farmPlan, setFarmPlan] = useState<FundingFarmRow | null>(null);
+  const activeFarmPlan = farmPlan && farmPlan.symbol === symbol ? farmPlan : null;
+
+  function openFarm(row: FundingFarmRow) {
+    setSymbol(row.symbol);
+    setFarmPlan(row);
+    if (row.entrySpreadPct !== null) setTriggerPct(farmTrigger(row.entrySpreadPct));
+  }
 
   useEffect(() => {
     api
@@ -129,6 +148,8 @@ export default function App() {
             position={positionPoll.data}
             triggerPct={triggerPct}
             onTriggerChange={setTriggerPct}
+            farmPlan={activeFarmPlan}
+            onClearFarmPlan={() => setFarmPlan(null)}
             onStarted={(job) => {
               setJobs((prev) => [job, ...prev]);
               refreshJobs();
@@ -148,6 +169,7 @@ export default function App() {
           exchangeA={exchangeA}
           exchangeB={exchangeB}
           onPickSymbol={setSymbol}
+          onOpenFarm={openFarm}
           symbol={symbol}
         />
       </div>

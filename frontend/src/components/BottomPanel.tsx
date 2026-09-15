@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { Guard, Job } from "../lib/api";
+import type { FundingFarmRow, Guard, Job } from "../lib/api";
 import { PositionsPanel } from "./PositionsPanel";
 import { JobsPanel } from "./JobsPanel";
 import { GuardsPanel } from "./GuardsPanel";
@@ -36,6 +36,8 @@ interface Props {
   exchangeA: string;
   exchangeB: string;
   onPickSymbol: (symbol: string) => void;
+  // Открыть пару фарма в терминале: пара, направление и триггер входа
+  onOpenFarm: (row: FundingFarmRow) => void;
   symbol: string;
 }
 
@@ -47,6 +49,7 @@ export function BottomPanel({
   exchangeA,
   exchangeB,
   onPickSymbol,
+  onOpenFarm,
   symbol,
 }: Props) {
   const [tab, setTab] = useState<Tab>("positions");
@@ -85,7 +88,7 @@ export function BottomPanel({
           />
         )}
         {tab === "funding" && (
-          <FundingPanel exchangeA={exchangeA} exchangeB={exchangeB} onPick={onPickSymbol} />
+          <FundingPanel exchangeA={exchangeA} exchangeB={exchangeB} onOpenFarm={onOpenFarm} />
         )}
         {tab === "positions" && (
           <PositionsPanel
