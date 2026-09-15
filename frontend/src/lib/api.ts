@@ -677,11 +677,25 @@ export interface PnlReport {
   legs: PnlLeg[];
 }
 
+export interface DataDirState {
+  path: string;
+  // Можно ли писать журнал и состояние сторожей
+  writable: boolean;
+  // Папка новая и пустая: первый запуск — или хранилище не подключилось
+  fresh: boolean;
+  error: string | null;
+}
+
+export interface Health {
+  status: "ok" | "degraded";
+  network: Network;
+  binance: { testnet: boolean; keys: boolean };
+  aster: { testnet: boolean; keys: boolean };
+  data: DataDirState | null;
+}
+
 export const api = {
-  health: () =>
-    request<{ status: string; binance: { testnet: boolean; keys: boolean }; aster: { testnet: boolean; keys: boolean } }>(
-      "/health"
-    ),
+  health: () => request<Health>("/health"),
   exchanges: () => request<ExchangeInfo[]>("/market/exchanges"),
   network: () => request<NetworkState>("/network"),
   setNetwork: (network: Network) =>

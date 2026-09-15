@@ -8,9 +8,14 @@ services:
     # образе ему делать нечего, а pydantic-settings читает окружение и без него.
     env_file: .env
     volumes:
-      # Журнал охоты должен пережить пересборку образа, и смотреть его удобнее
-      # с хоста — это те же данные, что при локальном запуске.
-      - ./backend/data:/app/data
+      # Журнал охоты и состояние сторожей — в именованном томе Docker, а не в
+      # папке WSL. Однажды Docker Desktop перезапустился раньше, чем подключилась
+      # папка из WSL, и вместо данных контейнер получил пустую папку root:
+      # история пропала из интерфейса, а сторожей писать было некуда. Том живёт
+      # внутри Docker и от WSL не зависит. Удаляет его только
+      # `docker compose down -v` — без -v он переживает всё.
+      # Выгрузить данные: docker compose cp backend:/app/data ./data-backup
+      - arbeast-data:/app/data
     healthcheck:
       # curl в slim-образе нет, а python есть.
       test:
@@ -39,3 +44,9 @@ services:
       backend:
         condition: service_healthy
     restart: unless-stopped
+
+volumes:
+  arbeast-data:
+    # Имя без префикса проекта: том не должен потеряться, если папку проекта
+    # переименуют
+    name: arbeast-data

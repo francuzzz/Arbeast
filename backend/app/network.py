@@ -65,9 +65,21 @@ class SwitchRefused(Exception):
 
 
 def ensure_can_start(what: str) -> None:
-    """Отказывает в запуске торговли, пока сеть переключается."""
+    """Отказывает в запуске торговли, пока сеть переключается или некуда писать.
+
+    Без папки данных не сохранятся журнал и сторожа: позиция, открытая сейчас,
+    осталась бы без защиты после первого же перезапуска.
+    """
+    from . import storage
+
     if _switching:
         raise SwitchRefused(f"идёт переключение сети — {what} сейчас не запустить")
+    data = storage.status()
+    if data is not None and not data.writable:
+        raise SwitchRefused(
+            f"папка данных {data.path} недоступна для записи ({data.error}) — {what} не запустить: "
+            "не сохранятся журнал и сторожа"
+        )
 
 
 def busy_reasons() -> list[str]:

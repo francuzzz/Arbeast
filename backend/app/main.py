@@ -1,9 +1,11 @@
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from . import storage
 from .auth import require_token
 from .config import get_settings
 from .exchanges import close_all, get_adapter
@@ -55,6 +57,16 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Arbeast", version="0.1.0", lifespan=lifespan)
+# Папку данных проверяем раньше всего остального: без неё не сохранятся ни
+# журнал, ни сторожа, и торговля не запустится (см. storage).
+data_dir = storage.check(Path(get_settings().journal_path).parent)
+if not data_dir.writable:
+    logger.error(
+        "папка данных %s недоступна для записи (%s) — торговля не запустится",
+        data_dir.path, data_dir.error,
+    )
+elif data_dir.fresh:
+    logger.warning("папка данных %s новая: истории нет. Если она была — том не подключился", data_dir.path)
 configure_journal(journal_path(current_network()))
 configure_guard_store(guards_path(current_network()))
 app.state.web_token = get_settings().web_token
@@ -86,8 +98,17 @@ app.include_router(universe.router)
 @app.get("/api/health")
 async def health() -> dict:
     testnet = not is_mainnet()
+    data = storage.status()
     return {
-        "status": "ok",
+        "status": "ok" if data is None or data.writable else "degraded",
+        # Путь и ошибку не прячем: health открыт без токена, но путь внутри
+        # контейнера ничего чувствительного не раскрывает, а без него не понять,
+        # что сломалось
+        "data": (
+            {"path": data.path, "writable": data.writable, "fresh": data.fresh, "error": data.error}
+            if data is not None
+            else None
+        ),
         "network": current_network(),
         "binance": {"testnet": testnet, "keys": get_adapter("binance").has_credentials},
         "aster": {"testnet": testnet, "keys": get_adapter("aster").has_credentials},

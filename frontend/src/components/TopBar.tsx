@@ -1,3 +1,4 @@
+import type { Health } from "../lib/api";
 import { useEffect, useState } from "react";
 import {
   api,
@@ -66,6 +67,16 @@ export function TopBar({
 
   const mainnet = net?.network === "mainnet";
 
+  // Папка данных: если писать некуда, журнал и сторожа не сохраняются — это
+  // должно быть видно сразу, а не когда история окажется пустой.
+  const [health, setHealth] = useState<Health | null>(null);
+  useEffect(() => {
+    const load = () => api.health().then(setHealth).catch(() => {});
+    load();
+    const t = setInterval(load, 30000);
+    return () => clearInterval(t);
+  }, []);
+
   useEffect(() => {
     api.exchanges().then(setExchanges).catch(() => {});
   }, []);
@@ -91,6 +102,24 @@ export function TopBar({
 
   return (
     <>
+      {health?.data && !health.data.writable && (
+        <div className="bg-down/15 border-b border-down/40 text-down text-xs px-4 py-1 flex items-center gap-3 flex-wrap">
+          <span className="font-semibold tracking-wide">НЕКУДА ПИСАТЬ ДАННЫЕ</span>
+          <span>
+            папка {health.data.path} недоступна для записи — журнал и сторожа не сохраняются,
+            торговля не запускается
+          </span>
+          {health.data.error && <span className="text-down/80">{health.data.error}</span>}
+        </div>
+      )}
+      {health?.data?.writable && health.data.fresh && (
+        <div className="bg-accent/10 border-b border-accent/30 text-accent text-xs px-4 py-1 flex items-center gap-3 flex-wrap">
+          <span className="font-semibold tracking-wide">НОВАЯ ПАПКА ДАННЫХ</span>
+          <span>
+            истории охоты нет. Если она была — хранилище данных не подключилось: проверьте том Docker
+          </span>
+        </div>
+      )}
       {/* Боевую сеть должно быть невозможно не заметить: полоса во всю ширину. */}
       {mainnet && (
         <div className="bg-down/15 border-b border-down/40 text-down text-xs px-4 py-1 flex items-center gap-3">
