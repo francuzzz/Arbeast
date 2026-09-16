@@ -629,7 +629,7 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
           />
         </Field>
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-2 gap-2 mt-2 first:mt-0 [&>*]:mt-0">
           <Field label="плечо">
             <input
               value={leverage}
@@ -684,7 +684,7 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
 
       {/* ---------------------------- сторожок ---------------------------- */}
       <Block title="Сторожок на каждую позицию">
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-2 gap-2 mt-2 first:mt-0 [&>*]:mt-0">
           <Field label="тейк, %">
             <input
               value={takeProfitPct}
