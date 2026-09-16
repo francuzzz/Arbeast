@@ -64,6 +64,12 @@ EIP712_TYPED_DATA: dict[str, Any] = {
     "message": {"msg": ""},
 }
 
+# chainId домена подписи у сетей разный: 714 на тестнете, 1666 на бою. С
+# тестовым значением боевой Aster отвечает «Signature check failed» (-1000) —
+# проверено на субаккаунте 16.09.2026 запросом баланса.
+CHAIN_ID_TESTNET = 714
+CHAIN_ID_MAINNET = 1666
+
 WS_TESTNET = "wss://fstream.asterdex-testnet.com/stream"
 WS_MAINNET = "wss://fstream.asterdex.com/stream"
 
@@ -124,6 +130,10 @@ class AsterFutures(ExchangeAdapter):
         return WS_TESTNET if self._testnet else WS_MAINNET
 
     @property
+    def chain_id(self) -> int:
+        return CHAIN_ID_TESTNET if self._testnet else CHAIN_ID_MAINNET
+
+    @property
     def has_credentials(self) -> bool:
         return bool(self._signer and self._private_key)
 
@@ -139,7 +149,11 @@ class AsterFutures(ExchangeAdapter):
         params["signer"] = self._signer
         query = urllib.parse.urlencode(params)
 
-        typed = {**EIP712_TYPED_DATA, "message": {"msg": query}}
+        typed = {
+            **EIP712_TYPED_DATA,
+            "domain": {**EIP712_TYPED_DATA["domain"], "chainId": self.chain_id},
+            "message": {"msg": query},
+        }
         try:
             signed = Account.sign_message(
                 encode_typed_data(full_message=typed), private_key=self._private_key
