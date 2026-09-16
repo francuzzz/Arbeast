@@ -124,16 +124,20 @@ async def test_switch_is_refused_while_a_guard_watches(monkeypatch):
         protection._guards.pop("g", None)
 
 
-def test_live_hunting_on_mainnet_is_refused_but_tracker_is_allowed():
-    """На боевой сети охотник пока только следопыт."""
+def test_live_hunting_on_mainnet_needs_allow_mainnet(monkeypatch):
+    """Живой охотник на боевой сети — только при ALLOW_MAINNET, следопыт — всегда."""
+    from app.config import get_settings
     from app.hunter import HunterConfig
 
     network._current = "mainnet"
+    monkeypatch.setattr(get_settings(), "allow_mainnet", False)
     live = HunterConfig(take_profit_pct=D("0.2"))
-    with pytest.raises(ValueError, match="следопыт"):
+    with pytest.raises(ValueError, match="ALLOW_MAINNET"):
         live.validate()
-
     HunterConfig(take_profit_pct=D("0.2"), dry_run=True).validate()
+
+    monkeypatch.setattr(get_settings(), "allow_mainnet", True)
+    live.validate()
 
 
 async def test_switch_forgets_the_old_network_symbol_list(tmp_path, monkeypatch):

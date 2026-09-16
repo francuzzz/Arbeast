@@ -30,6 +30,7 @@ from decimal import Decimal
 from enum import Enum
 
 from . import journal
+from .config import get_settings
 from .network import is_mainnet
 from .exchanges import ExchangeError, get_adapter
 from .exchanges.base import RateLimited
@@ -206,12 +207,12 @@ class HunterConfig:
             raise ValueError(f"закрепить можно не больше {MAX_PINNED} пар")
         if self.min_volume_usd < 0:
             raise ValueError("порог объёма не может быть отрицательным")
-        if not self.dry_run and is_mainnet():
-            # На боевой сети охотник пока только следопыт: экономика тестнета к
-            # бою отношения не имеет, и пороги, настроенные там, здесь не
-            # проверены. Сначала смотрим на настоящий рынок вхолостую.
+        if not self.dry_run and is_mainnet() and not get_settings().allow_mainnet:
+            # Живой охотник на боевой сети — только когда торговля там открыта
+            # осознанно (ALLOW_MAINNET). Иначе исполнитель всё равно отказал бы,
+            # но уже после того, как охотник нашёл вход.
             raise ValueError(
-                "на боевой сети охотник пока работает только следопытом — "
+                "торговля на боевой сети закрыта (ALLOW_MAINNET=false) — "
                 "включите «считать, но не торговать»"
             )
         if self.leverage < 1:

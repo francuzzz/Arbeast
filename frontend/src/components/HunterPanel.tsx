@@ -400,12 +400,13 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
   const [orderStyle, setOrderStyle] = useState<OrderStyle>("IOC");
   const [maxSlippagePct, setMaxSlippagePct] = useState("0.05");
   const [dryRunChoice, setDryRun] = useState(false);
-  // На боевой сети охотник пока только следопыт: пороги, настроенные на
-  // тестнете, к настоящему рынку отношения не имеют. Бэкенд откажет и сам,
-  // но флажок, который нельзя снять, честнее отказа после нажатия.
+  // На боевой сети, пока торговля там не открыта (ALLOW_MAINNET), охотник —
+  // только следопыт. Бэкенд откажет и сам, но флажок, который нельзя снять,
+  // честнее отказа после нажатия.
   const net = usePolling<NetworkState>(() => api.network(), 10000, []);
   const onMainnet = net.data?.network === "mainnet";
-  const dryRun = onMainnet || dryRunChoice;
+  const paperOnly = onMainnet && !net.data?.mainnetTradingAllowed;
+  const dryRun = paperOnly || dryRunChoice;
   const [maxExitCostPct, setMaxExitCostPct] = useState("0.10");
   const [universeFilter, setUniverseFilter] = useState<UniverseFilter>(DEFAULT_UNIVERSE_FILTER);
   const [universeLimit, setUniverseLimit] = useState(String(DEFAULT_UNIVERSE_LIMIT));
@@ -739,13 +740,13 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
           <input
             type="checkbox"
             checked={dryRun}
-            disabled={onMainnet}
+            disabled={paperOnly}
             onChange={(e) => setDryRun(e.target.checked)}
             className="accent-accent disabled:opacity-60"
           />
           <span className={dryRun ? "text-accent" : "text-text-dim"}>
             следопыт — считать, но не торговать
-            {onMainnet && <span className="text-down"> · на боевой сети только так</span>}
+            {paperOnly && <span className="text-down"> · торговля на боевой сети закрыта</span>}
           </span>
         </label>
 
