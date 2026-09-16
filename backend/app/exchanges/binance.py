@@ -29,6 +29,7 @@ from .base import (
     Side,
     Ticker,
     TimeInForce,
+    parse_balances,
     parse_markets,
     valid_depth,
 )
@@ -183,8 +184,7 @@ class BinanceFutures(ExchangeAdapter):
         return self._funding_intervals.get(symbol, 8)
 
     async def balance(self) -> dict[str, Decimal]:
-        data = await self._request("GET", "/fapi/v3/balance", signed=True)
-        return {a["asset"]: Decimal(a["availableBalance"]) for a in data}
+        return parse_balances(await self._request("GET", "/fapi/v3/balance", signed=True))
 
     async def positions(self, symbol: str | None = None) -> list[Position]:
         data = await self._request(

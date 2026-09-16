@@ -168,6 +168,28 @@ class Fees:
 DEFAULT_FEES = (Decimal("0.0002"), Decimal("0.0004"))
 
 
+def parse_balances(data: Any) -> dict[str, Decimal]:
+    """Доступная маржа по активам из ответа `GET /fapi/v3/balance`.
+
+    В режиме нескольких активов биржа отдаёт `availableBalance` по каждой
+    монете — это доступная маржа, пересчитанная в неё, а не сама монета. На
+    субаккаунте Aster со 100 USDT ответ показывал 15 084 CDL, 121.8 ASTER и
+    0.001256 BTC. Поэтому берутся только активы, которые реально лежат в
+    кошельке. USDT остаётся всегда: его «доступно» и есть вся маржа в USDT,
+    которую проверяет бюджет охотника.
+    """
+    out: dict[str, Decimal] = {}
+    for item in data if isinstance(data, list) else []:
+        asset = item.get("asset")
+        if not asset:
+            continue
+        wallet = Decimal(str(item.get("crossWalletBalance") or item.get("balance") or "0"))
+        if wallet == 0 and asset != "USDT":
+            continue
+        out[asset] = Decimal(str(item.get("availableBalance") or "0"))
+    return out
+
+
 @dataclass(frozen=True)
 class Income:
     """Строка истории начислений: фандинг, комиссия, реализованный PnL."""
