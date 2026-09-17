@@ -8,13 +8,15 @@ import { BalancesPanel } from "./BalancesPanel";
 import { ScannerPanel } from "./ScannerPanel";
 import { HunterPanel } from "./HunterPanel";
 import { FundingPanel } from "./FundingPanel";
+import { BasisPanel } from "./BasisPanel";
 
-type Tab = "scanner" | "hunter" | "funding" | "positions" | "jobs" | "pnl" | "balances";
+type Tab = "scanner" | "hunter" | "funding" | "basis" | "positions" | "jobs" | "pnl" | "balances";
 
 const TABS: { id: Tab; label: string; badge?: (jobs: Job[], guards: Guard[]) => number }[] = [
   { id: "scanner", label: "Сканер" },
   { id: "hunter", label: "Охотник" },
   { id: "funding", label: "Фандинг" },
+  { id: "basis", label: "Анализатор" },
   { id: "positions", label: "Позиции" },
   {
     id: "jobs",
@@ -90,6 +92,7 @@ export function BottomPanel({
         {tab === "funding" && (
           <FundingPanel exchangeA={exchangeA} exchangeB={exchangeB} onOpenFarm={onOpenFarm} />
         )}
+        {tab === "basis" && <BasisPanel />}
         {tab === "positions" && (
           <PositionsPanel
             exchangeA={exchangeA}

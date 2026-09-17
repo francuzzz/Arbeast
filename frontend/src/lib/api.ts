@@ -501,6 +501,76 @@ export interface FundingFarmRow {
   entrySpreadPct: string | null;
 }
 
+export interface BasisStatus {
+  network: string;
+  running: boolean;
+  samples: number;
+  lastSampleAt: number | null;
+  pairs: number;
+  bucketsWritten: number;
+  lastError: string | null;
+  exchangeErrors: Record<string, string>;
+  exchanges: string[];
+  bucketSec: number;
+  retentionDays: number;
+}
+
+// Всплеск расхождения сверх обычного уровня по паре на паре бирж
+export interface BasisRow {
+  symbol: string;
+  exchangeA: string;
+  exchangeB: string;
+  buckets: number;
+  coveragePct: string;
+  baselinePct: string;
+  sigmaPct: string;
+  p10Pct: string;
+  p90Pct: string;
+  nowPct: string;
+  deviationPct: string;
+  z: string;
+  longExchange: string;
+  shortExchange: string;
+  entryPct: string;
+  exitCostPct: string;
+  edgePct: string;
+  spikesLikeNow: number;
+  maxDeviationPct: string;
+  carry7dPct: string | null;
+  carry30dPct: string | null;
+  positiveShare30dPct: string | null;
+  carryNowPct: string | null;
+  fundingOk: boolean;
+  spikeOk: boolean;
+  signal: boolean;
+}
+
+export interface BasisAnalysis {
+  status: BasisStatus;
+  window: number;
+  minZ: number;
+  analyzed: number;
+  signals: number;
+  rows: BasisRow[];
+}
+
+export interface BasisBucket {
+  ts: number;
+  midPct: string;
+  minPct: string;
+  maxPct: string;
+  longAMaxPct: string;
+  longBMaxPct: string;
+  exitPct: string;
+}
+
+export interface BasisPairSeries {
+  symbol: string;
+  exchangeA: string;
+  exchangeB: string;
+  buckets: BasisBucket[];
+}
+
 export interface FundingFarm {
   status: FundingCollectorStatus;
   window: number;
@@ -842,6 +912,26 @@ export const api = {
       anomalies: String(p.anomalies),
     });
     return request<FundingFarm>(`/funding/farm?${q.toString()}`);
+  },
+  basisAnalyze: (p: {
+    window: number;
+    exchanges: string[];
+    minZ: number;
+    signalsOnly: boolean;
+    fundingOnly: boolean;
+  }) => {
+    const q = new URLSearchParams({
+      window: String(p.window),
+      exchanges: p.exchanges.join(","),
+      minZ: String(p.minZ),
+      signalsOnly: String(p.signalsOnly),
+      fundingOnly: String(p.fundingOnly),
+    });
+    return request<BasisAnalysis>(`/basis/analyze?${q.toString()}`);
+  },
+  basisPair: (p: { symbol: string; a: string; b: string; window: number }) => {
+    const q = new URLSearchParams({ symbol: p.symbol, a: p.a, b: p.b, window: String(p.window) });
+    return request<BasisPairSeries>(`/basis/pair?${q.toString()}`);
   },
   fundingPair: (p: { symbol: string; a: string; b: string; days: number }) => {
     const q = new URLSearchParams({ symbol: p.symbol, a: p.a, b: p.b, days: String(p.days) });
