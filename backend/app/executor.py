@@ -58,6 +58,44 @@ SETTLE_DELAY_SEC = 1.0
 REST_POLL_FLOOR_SEC = 1.0
 
 
+# Плечо на паре выставляется один раз и запоминается. Раньше каждый вход слал
+# его заново на обе биржи по очереди — это ~300 мс между сигналом и первым
+# замером, а спред 17.09.2026 на UAIUSDT прожил меньше 100 мс. Запоминаем не
+# навсегда: плечо могут поменять руками на бирже.
+LEVERAGE_CACHE_SEC = 1800.0
+_leverage_set: dict[tuple[str, str, str], tuple[int, float]] = {}
+
+
+def leverage_is_set(exchange: str, symbol: str, leverage: int) -> bool:
+    from .network import current
+
+    cached = _leverage_set.get((current(), exchange, symbol))
+    return cached is not None and cached[0] == leverage and time.time() - cached[1] < LEVERAGE_CACHE_SEC
+
+
+async def ensure_leverage(symbol: str, exchanges: tuple[str, ...], leverage: int) -> dict[str, str]:
+    """Выставляет плечо там, где оно ещё не выставлено, на всех биржах разом.
+
+    Возвращает ошибки по биржам; удачно выставленное запоминается.
+    """
+    from .network import current
+
+    todo = [name for name in exchanges if not leverage_is_set(name, symbol, leverage)]
+
+    async def one(name: str) -> None:
+        await get_adapter(name).set_leverage(symbol, leverage)
+        _leverage_set[(current(), name, symbol)] = (leverage, time.time())
+
+    results = await asyncio.gather(*(one(n) for n in todo), return_exceptions=True)
+    errors = {}
+    for name, res in zip(todo, results):
+        if isinstance(res, BaseException) and not isinstance(res, Exception):
+            raise res
+        if isinstance(res, Exception):
+            errors[name] = str(res)
+    return errors
+
+
 def poll_pause(configured: float, streaming: bool) -> float:
     """Шаг опроса спреда.
 
@@ -137,6 +175,10 @@ class SpreadJobConfig:
     # закрытие спреда вместо набора
     reduce_only: bool = False
     depth: int = 20
+    # Когда охотник увидел сигнал (time.time()). Задача отмечает в логе, сколько
+    # от него прошло до плеча, замера и ордеров: спред живёт доли секунды, и
+    # без этих отметок не видно, где теряется время.
+    signal_ts: float | None = None
 
 
 @dataclass
@@ -251,6 +293,9 @@ class SpreadExecutor:
         self._trouble = False
         # Последний замер спреда: по нему видно, какие стаканы стояли за решением
         self._last_quote: SpreadQuote | None = None
+        # Отметки времени от сигнала охотника, ещё не записанные в лог
+        self._marks: list[str] = []
+        self._last_quote_marked = False
 
     def stop(self) -> None:
         self._stop.set()
@@ -405,11 +450,24 @@ class SpreadExecutor:
     async def _apply_leverage(self) -> None:
         if not self.cfg.leverage:
             return
-        for name in (self.cfg.exchange_a, self.cfg.exchange_b):
-            try:
-                await get_adapter(name).set_leverage(self.cfg.symbol, self.cfg.leverage)
-            except ExchangeError as exc:
-                self.job.note(f"плечо на {name} не выставлено: {exc}")
+        errors = await ensure_leverage(
+            self.cfg.symbol, (self.cfg.exchange_a, self.cfg.exchange_b), self.cfg.leverage
+        )
+        for name, err in errors.items():
+            self.job.note(f"плечо на {name} не выставлено: {err}")
+        self._mark("плечо")
+
+    def _mark(self, step: str) -> None:
+        """Запоминает, через сколько миллисекунд от сигнала пройден шаг."""
+        if self.cfg.signal_ts is not None:
+            self._marks.append(f"{step} +{(time.time() - self.cfg.signal_ts) * 1000:.0f}")
+
+    def _flush_marks(self) -> str:
+        if not self._marks:
+            return ""
+        out = "; от сигнала, мс: " + ", ".join(self._marks)
+        self._marks = []
+        return out
 
     async def _sleep(self, seconds: float) -> None:
         """Спим, но просыпаемся сразу, если попросили остановиться."""
@@ -454,6 +512,9 @@ class SpreadExecutor:
                 cfg.symbol, cfg.exchange_a, cfg.exchange_b, part, cfg.depth
             )
             self._last_quote = quote
+            if self._last_quote_marked is False:
+                self._mark("замер")
+                self._last_quote_marked = True
             # Пока стакан приходит стримом, опрос почти бесплатен. Если стрим
             # отвалился и мы ходим по HTTP, замедляемся, чтобы не выесть лимиты.
             streaming = quote.a.source == "ws" and quote.b.source == "ws"
@@ -469,7 +530,7 @@ class SpreadExecutor:
                     if side.fillable_qty >= part:
                         job.note(
                             f"триггер: {label} {metric:.4f}% ≥ {cfg.trigger_spread_pct:.4f}%; "
-                            f"{self._describe_books(quote)}"
+                            f"{self._describe_books(quote)}{self._flush_marks()}"
                         )
                         return side
                     job.note(
@@ -485,6 +546,7 @@ class SpreadExecutor:
                         f"ждём: {label} {metric:.4f}% "
                         f"(нетто {metric_net:.4f}%) < "
                         f"триггера {cfg.trigger_spread_pct}%"
+                        + (f"; {self._describe_books(quote)}{self._flush_marks()}" if self._marks else "")
                     )
                     last_note = time.time()
                 last_seen = metric
@@ -618,11 +680,15 @@ class SpreadExecutor:
         long_ad = get_adapter(side.long_exchange)
         short_ad = get_adapter(side.short_exchange)
 
+        self._mark("ордера")
         buy_res, sell_res = await asyncio.gather(
             self._place(long_ad, "BUY", qty, side.buy_price, "l"),
             self._place(short_ad, "SELL", qty, side.sell_price, "s"),
             return_exceptions=True,
         )
+        self._mark("ответы")
+        if self._marks:
+            self.job.note(f"порция {index}: ордера ушли{self._flush_marks()}")
         for res in (buy_res, sell_res):
             if isinstance(res, BaseException) and not isinstance(res, Exception):
                 raise res  # отмена задачи и подобное не глотаем

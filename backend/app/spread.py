@@ -63,6 +63,7 @@ class LegQuote:
     source: str = "rest"       # откуда стакан: ws или rest
     book_age_ms: int = 0       # возраст данных на момент расчёта
     book_lag_ms: int = 0       # на сколько стакан опоздал к нам от события на бирже
+    book_event_ts: float | None = None  # время события стакана по часам биржи
 
     def buy_price(self, qty: Decimal) -> tuple[Decimal, Decimal]:
         """Во сколько обойдётся покупка qty (идём по аскам)."""
@@ -262,6 +263,7 @@ async def _leg(adapter: ExchangeAdapter, symbol: str, depth: int, allow_rest: bo
         book = OrderBook(symbol=symbol, bids=snapshot.bids, asks=snapshot.asks)
         source, age_ms = "ws", int(snapshot.age_sec * 1000)
         lag_ms = int(snapshot.lag_sec * 1000)
+        event_ts = snapshot.event_ts
         best_bid, best_ask = book.best_bid, book.best_ask
         last = (best_bid + best_ask) / 2 if best_bid and best_ask else funding.mark_price
     else:
@@ -272,6 +274,7 @@ async def _leg(adapter: ExchangeAdapter, symbol: str, depth: int, allow_rest: bo
             adapter.ticker(symbol), adapter.order_book(symbol, depth)
         )
         source, age_ms, lag_ms, last = "rest", 0, 0, ticker.price
+        event_ts = None
 
     return LegQuote(
         exchange=adapter.name,
@@ -283,6 +286,7 @@ async def _leg(adapter: ExchangeAdapter, symbol: str, depth: int, allow_rest: bo
         source=source,
         book_age_ms=age_ms,
         book_lag_ms=lag_ms,
+        book_event_ts=event_ts,
     )
 
 

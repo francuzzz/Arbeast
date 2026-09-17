@@ -73,6 +73,8 @@ class ScanRow:
     source: str
     book_age_ms: int
     book_lag_ms: int = 0
+    # Время последнего события в стаканах пары по часам биржи
+    book_event_ts: float | None = None
     reference: ReferenceQuote | None = None
 
     @property
@@ -202,6 +204,10 @@ async def _scan_one(
         source=quote.a.source if quote.a.source == quote.b.source else "mixed",
         book_age_ms=max(quote.a.book_age_ms, quote.b.book_age_ms),
         book_lag_ms=max(quote.a.book_lag_ms, quote.b.book_lag_ms),
+        book_event_ts=max(
+            (t for t in (quote.a.book_event_ts, quote.b.book_event_ts) if t is not None),
+            default=None,
+        ),
         reference=ref,
     )
 

@@ -15,6 +15,7 @@ import contextlib
 import json
 import logging
 import time
+from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
 
@@ -193,10 +194,27 @@ class MarketStream:
         # Когда соединение последний раз хоть что-то прислало
         self.last_message_at = 0.0
         self.last_error: str | None = None
+        # Кого звать при обновлении стакана: fn(биржа, символ). Вызов идёт прямо
+        # из разбора сообщения, поэтому слушатель должен быть дешёвым.
+        self._listeners: list[Callable[[str, str], None]] = []
         # Опоздание последнего сообщения и максимумы по секундам за минуту
         self.lag_sec = 0.0
         self._lag_by_second: dict[int, float] = {}
         self._lag_warned_at = 0.0
+
+    def add_listener(self, fn: Callable[[str, str], None]) -> None:
+        self._listeners.append(fn)
+
+    def remove_listener(self, fn: Callable[[str, str], None]) -> None:
+        with contextlib.suppress(ValueError):
+            self._listeners.remove(fn)
+
+    def _notify(self, symbol: str) -> None:
+        for fn in list(self._listeners):
+            try:
+                fn(self.name, symbol)
+            except Exception:
+                logger.exception("%s: слушатель стакана упал", self.name)
 
     @property
     def max_lag_sec_1m(self) -> float:
@@ -434,6 +452,10 @@ class MarketStream:
                 top_bid=(data["b"], data["B"]),
                 top_ask=(data["a"], data["A"]),
             )
+        else:
+            return
+        if self._listeners:
+            self._notify(symbol)
 
 
 def _levels(raw: Any) -> list[tuple[Decimal, Decimal]]:

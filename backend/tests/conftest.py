@@ -28,5 +28,7 @@ def isolated_journal(tmp_path, monkeypatch):
     monkeypatch.setattr(executor, "ORDER_LOOKUP_PAUSE_SEC", 0.0)
     monkeypatch.setattr(executor, "SETTLE_DELAY_SEC", 0.0)
     monkeypatch.setattr(protection, "CLOSE_SETTLE_SEC", 0.0)
+    # Плечо, выставленное в одном тесте, не должно считаться выставленным в другом
+    executor._leverage_set.clear()
     yield
     protection.configure_store(None)

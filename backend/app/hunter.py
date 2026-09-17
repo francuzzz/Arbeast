@@ -32,9 +32,16 @@ from enum import Enum
 from . import journal, tradelog
 from .config import get_settings
 from .network import is_mainnet
-from .exchanges import ExchangeError, get_adapter
+from .exchanges import ExchangeError, get_adapter, get_stream
 from .exchanges.base import RateLimited
-from .executor import OrderStyle, SpreadJobConfig, get_job, start_job
+from .executor import (
+    OrderStyle,
+    SpreadJobConfig,
+    ensure_leverage,
+    get_job,
+    leverage_is_set,
+    start_job,
+)
 from .pnl import pnl_report
 from .positions import spread_position
 from .protection import (
@@ -47,7 +54,8 @@ from .protection import (
     stop_guard,
     validate_thresholds,
 )
-from .scanner import ScanRow, scan
+from .scanner import ScanRow, _scan_one, scan
+from .spread import NoLiveBook
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +79,28 @@ HARD_MAX_LEVERAGE = 20
 # Сколько ждём, что вход состоится, прежде чем освободить пару. Спред живёт
 # недолго: если за это время не залилось, ловить в нём уже нечего.
 ENTRY_TIMEOUT_SEC = 60.0
+
+# --- реакция на стакан ---
+#
+# Скан раз в пару секунд опаздывает к спреду, который живёт доли секунды:
+# 17.09.2026 на UAIUSDT Binance провалился на 0.8%, Aster догнал его через
+# 47 мс, а скан заметил расхождение через 163 мс. Поэтому охотник слушает
+# стримы и проверяет пару сразу, как только у неё сменился стакан. Скан
+# остаётся: он обновляет выборку, лучший спред и бумажные круги.
+#
+# Обновления одной пары копим столько, прежде чем проверять
+REACT_BATCH_SEC = 0.02
+# Полный расчёт пары не чаще этого: дешёвая проверка лучших цен идёт на каждом
+# проходе, а дорогой расчёт — только когда она прошла
+REACT_RECHECK_SEC = 0.25
+# Снимок позиций на биржах для проверки пары перед входом. Раньше перед
+# каждым входом позиции спрашивались по REST — ещё сотня-другая миллисекунд.
+EXPOSURE_REFRESH_SEC = 3.0
+EXPOSURE_MAX_AGE_SEC = 6.0
+# Плечо заранее выставляется парам, чей круг дотягивает хотя бы до этой доли
+# порога: к моменту входа оно уже стоит
+LEVERAGE_PREWARM_SHARE = Decimal("0.5")
+SKIP_NOTE_EVERY_SEC = 10.0
 
 
 class HunterStatus(str, Enum):
@@ -282,6 +312,21 @@ class HunterLoop:
         self._stop = asyncio.Event()
         # Когда последний раз писали, что в пару заходить нельзя
         self._blocked_noted: dict[str, float] = {}
+        self._skip_noted: dict[str, float] = {}
+        # Пары текущей выборки — на их стаканы охотник реагирует
+        self._targets_now: set[str] = set()
+        # Пары со сменившимся стаканом: символ → когда пришло первое обновление
+        self._dirty: dict[str, float] = {}
+        self._wake = asyncio.Event()
+        self._evaluated_at: dict[str, float] = {}
+        # Вход из скана и из реакции на стакан не должен пройти дважды
+        self._shoot_lock = asyncio.Lock()
+        # Снимок позиций: биржа → символ → количество
+        self._exposure: dict[str, dict[str, Decimal]] = {}
+        self._exposure_at = 0.0
+        self._background: list[asyncio.Task] = []
+        self._listening: list = []
+        self._prewarming: set[str] = set()
 
     def stop(self) -> None:
         self._stop.set()
@@ -301,16 +346,20 @@ class HunterLoop:
             # Следопыту маржа не нужна: он ничего не занимает.
             if not cfg.dry_run:
                 await self._check_budget()
+            self._start_background()
 
             while not self._stop.is_set():
                 await self._release_finished()
 
                 try:
+                    scan_started = time.time()
+                    targets = await self._targets()
+                    self._targets_now = set(targets)
                     rows = await scan(
                         cfg.exchange_a,
                         cfg.exchange_b,
                         cfg.leg_notional,
-                        await self._targets(),
+                        targets,
                         # Широкий отбор меняет выборку на ходу: за стаканом новой
                         # пары по REST не ходим, он придёт из стрима
                         allow_rest=cfg.universe_filter != "wide",
@@ -338,12 +387,11 @@ class HunterLoop:
                 hunter.best_now = rows[0] if rows else None
                 await self._review_paper(rows)
 
+                self._prewarm_leverage(rows)
                 for row in rows:
                     if row.round_net_pct < cfg.min_round_pct:
                         break  # список отсортирован — дальше только хуже
-                    if not self._can_take(row):
-                        continue
-                    await self._shoot(row)
+                    await self._consider(row, scan_started, "скан")
 
                 await self._sleep(cfg.poll_interval_sec)
             hunter.status = HunterStatus.STOPPED
@@ -358,7 +406,148 @@ class HunterLoop:
             hunter.error = str(exc) or type(exc).__name__
             hunter.note(f"ошибка: {hunter.error}")
         finally:
+            await self._stop_background()
             hunter.finished_at = time.time()
+
+    async def _consider(self, row: ScanRow, signal_ts: float, source: str) -> bool:
+        """Заходит по строке, если её можно взять. Один вход за раз."""
+        if row.round_net_pct < self.cfg.min_round_pct:
+            return False
+        async with self._shoot_lock:
+            if not self._can_take(row):
+                return False
+            await self._shoot(row, signal_ts, source)
+        return True
+
+    # --- фоновые задачи: реакция на стакан, снимок позиций ---
+
+    def _start_background(self) -> None:
+        cfg = self.cfg
+        streams = [get_stream(name) for name in (cfg.exchange_a, cfg.exchange_b)]
+        if all(s is not None for s in streams):
+            for stream in streams:
+                stream.add_listener(self._on_book)
+            self._listening = streams
+            self._background.append(asyncio.create_task(self._react()))
+        if not cfg.dry_run:
+            self._background.append(asyncio.create_task(self._refresh_exposure()))
+
+    async def _stop_background(self) -> None:
+        for stream in self._listening:
+            stream.remove_listener(self._on_book)
+        self._listening = []
+        tasks, self._background = self._background, []
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _on_book(self, exchange: str, symbol: str) -> None:
+        # Зовётся на каждое сообщение стрима — только отметка, никаких расчётов
+        if symbol in self._targets_now and symbol not in self._dirty:
+            self._dirty[symbol] = time.time()
+            self._wake.set()
+
+    def _top_spread_passes(self, symbol: str) -> bool:
+        """Дешёвая проверка по лучшим ценам: есть ли смысл считать пару целиком.
+
+        Круг — это спред минус комиссии, стоимость выхода и проход по стакану,
+        так что спред по лучшим ценам ниже порога круга не даст входа точно.
+        """
+        cfg = self.cfg
+        books = []
+        for name in (cfg.exchange_a, cfg.exchange_b):
+            stream = get_stream(name)
+            book = stream.book(symbol) if stream is not None else None
+            if book is None:
+                return False
+            books.append(book)
+        a_bid, a_ask = books[0].best_bid, books[0].best_ask
+        b_bid, b_ask = books[1].best_bid, books[1].best_ask
+        if not (a_bid and a_ask and b_bid and b_ask):
+            return False
+        gross = max((b_bid - a_ask) / a_ask, (a_bid - b_ask) / b_ask) * Decimal(100)
+        return gross >= cfg.min_round_pct
+
+    async def _react(self) -> None:
+        hunter, cfg = self.hunter, self.cfg
+        while not self._stop.is_set():
+            await self._wake.wait()
+            self._wake.clear()
+            await asyncio.sleep(REACT_BATCH_SEC)
+            dirty, self._dirty = self._dirty, {}
+            for symbol, seen_at in dirty.items():
+                if symbol in hunter.busy or len(hunter.busy) >= cfg.max_positions:
+                    continue
+                if not self._top_spread_passes(symbol):
+                    continue
+                now = time.time()
+                if now - self._evaluated_at.get(symbol, 0.0) < REACT_RECHECK_SEC:
+                    # Считали только что — вернёмся, когда пройдёт пауза
+                    self._dirty.setdefault(symbol, seen_at)
+                    continue
+                self._evaluated_at[symbol] = now
+                try:
+                    row = await _scan_one(
+                        symbol, cfg.exchange_a, cfg.exchange_b, cfg.leg_notional, allow_rest=False
+                    )
+                except (NoLiveBook, RateLimited):
+                    continue
+                except Exception as exc:
+                    logger.warning("охотник: расчёт %s по стакану не прошёл: %s", symbol, exc)
+                    continue
+                if row is not None:
+                    await self._consider(row, seen_at, "стакан")
+            if self._dirty:
+                # Отложенные пары: проверим на следующем проходе
+                await asyncio.sleep(REACT_RECHECK_SEC / 5)
+                self._wake.set()
+
+    async def _refresh_exposure(self) -> None:
+        cfg = self.cfg
+        names = (cfg.exchange_a, cfg.exchange_b)
+        while not self._stop.is_set():
+            try:
+                found = await asyncio.gather(*(get_adapter(n).positions() for n in names))
+                self._exposure = {
+                    name: {p.symbol: p.qty for p in positions if p.qty != 0}
+                    for name, positions in zip(names, found)
+                }
+                self._exposure_at = time.time()
+            except RateLimited as exc:
+                await self._sleep(min(exc.retry_in, RATE_LIMIT_WAIT_STEP_SEC))
+                continue
+            except ExchangeError as exc:
+                logger.warning("охотник: снимок позиций не получен: %s", exc)
+            await self._sleep(EXPOSURE_REFRESH_SEC)
+
+    def _prewarm_leverage(self, rows: list[ScanRow]) -> None:
+        """Выставляет плечо заранее парам, которые близки к порогу."""
+        cfg = self.cfg
+        if cfg.dry_run or not cfg.leverage:
+            return
+        floor = cfg.min_round_pct * LEVERAGE_PREWARM_SHARE
+        names = (cfg.exchange_a, cfg.exchange_b)
+        for row in rows:
+            if row.round_net_pct < floor:
+                break
+            if row.symbol in self._prewarming or row.price_mismatch:
+                continue
+            if all(leverage_is_set(n, row.symbol, cfg.leverage) for n in names):
+                continue
+            self._prewarming.add(row.symbol)
+            self._background.append(asyncio.create_task(self._prewarm_one(row.symbol)))
+
+    async def _prewarm_one(self, symbol: str) -> None:
+        try:
+            errors = await ensure_leverage(
+                symbol, (self.cfg.exchange_a, self.cfg.exchange_b), self.cfg.leverage
+            )
+            for name, err in errors.items():
+                logger.warning("охотник: плечо %s на %s заранее не выставлено: %s", symbol, name, err)
+        finally:
+            self._prewarming.discard(symbol)
+            self._background = [t for t in self._background if not t.done()]
 
     async def _targets(self) -> list[str]:
         """Пары на этот проход: выборка по фильтру и те, где уже идёт круг.
@@ -436,14 +625,15 @@ class HunterLoop:
             return False
         if not row.is_fillable:
             # Спред красивый, но стакан не вмещает нужный объём — заходить нечем
-            hunter.note(
-                f"{row.symbol}: за круг {row.round_net_pct:.4f}%, но стакан не вмещает объём"
+            self._note_skip(
+                row.symbol, f"{row.symbol}: за круг {row.round_net_pct:.4f}%, но стакан не вмещает объём"
             )
             return False
         if cfg.max_exit_cost_pct is not None and row.exit_cost_pct > cfg.max_exit_cost_pct:
-            hunter.note(
+            self._note_skip(
+                row.symbol,
                 f"{row.symbol}: за круг {row.round_net_pct:.4f}%, но выход стоит "
-                f"{row.exit_cost_pct:.4f}% при пределе {cfg.max_exit_cost_pct}%"
+                f"{row.exit_cost_pct:.4f}% при пределе {cfg.max_exit_cost_pct}%",
             )
             return False
         return True
@@ -610,16 +800,19 @@ class HunterLoop:
 
     # --- выстрел ---
 
-    async def _shoot(self, row: ScanRow) -> None:
+    async def _shoot(self, row: ScanRow, signal_ts: float | None = None, source: str = "скан") -> None:
         hunter, cfg = self.hunter, self.cfg
         qty = row.qty
         parts = max(1, cfg.parts)
+        signal_ts = signal_ts or time.time()
 
         if cfg.dry_run:
             self._shoot_dry(row)
             return
+        decided = time.time()
         if not await self._pair_is_clear(row.symbol):
             return
+        cleared = time.time()
 
         job = start_job(
             SpreadJobConfig(
@@ -640,6 +833,7 @@ class HunterLoop:
                 interval_sec=cfg.interval_sec,
                 # Спред живёт недолго: не дождались — отпускаем пару
                 timeout_sec=ENTRY_TIMEOUT_SEC,
+                signal_ts=signal_ts,
             )
         )
 
@@ -662,7 +856,15 @@ class HunterLoop:
             f"{row.symbol}: вход {qty} ({row.long_exchange}→{row.short_exchange}), "
             f"за круг {row.round_net_pct:.4f}% (спред {row.gross_pct:.4f}%, комиссии {row.fee_pct:.4f}%, "
             f"выход {row.exit_cost_pct:.4f}%; стакан {row.source}, возраст {row.book_age_ms} мс, "
-            f"опоздание {row.book_lag_ms} мс), задача {job.id[:8]}"
+            f"опоздание {row.book_lag_ms} мс), задача {job.id[:8]}; "
+            f"сигнал: {source}"
+            + (
+                f", от события на бирже {(signal_ts - row.book_event_ts) * 1000:.0f} мс"
+                if row.book_event_ts
+                else ""
+            )
+            + f", решение +{(decided - signal_ts) * 1000:.0f} мс, "
+            f"проверка пары +{(cleared - signal_ts) * 1000:.0f} мс"
         )
         journal.record_entry(
             round_id=job.id,
@@ -714,6 +916,13 @@ class HunterLoop:
         if guarded is not None:
             self._note_blocked(symbol, f"по паре сторож {guarded.id[:8]} ({guarded.status.value})")
             return False
+        names = (cfg.exchange_a, cfg.exchange_b)
+        if time.time() - self._exposure_at <= EXPOSURE_MAX_AGE_SEC and not any(
+            symbol in self._exposure.get(name, {}) for name in names
+        ):
+            # Свежий снимок: позиции нет. Если снимок её показывает, проверяем
+            # по REST — она могла закрыться после снимка.
+            return True
         try:
             pos = await spread_position(
                 symbol, cfg.exchange_a, cfg.exchange_b, with_funding_history=False
@@ -726,6 +935,14 @@ class HunterLoop:
             self._note_blocked(symbol, f"на биржах уже есть позиция ({legs})")
             return False
         return True
+
+    def _note_skip(self, symbol: str, text: str) -> None:
+        # Реакция на стакан проверяет пару много раз в секунду — пишем реже
+        now = time.time()
+        if now - self._skip_noted.get(symbol, 0.0) < SKIP_NOTE_EVERY_SEC:
+            return
+        self._skip_noted[symbol] = now
+        self.hunter.note(text)
 
     def _note_blocked(self, symbol: str, why: str) -> None:
         # Пара с хорошим спредом стоит в скане каждый проход — без паузы запись

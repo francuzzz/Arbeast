@@ -629,3 +629,95 @@ async def test_hunter_does_not_enter_on_top_of_an_existing_position():
 
     assert a.orders == [] and b.orders == []
     assert any("уже есть позиция" in line for line in hunter.log)
+
+
+# --- скорость входа ---
+
+
+def _stream_pair():
+    """Фейковые биржи со стримами, которые никуда не подключаются."""
+    import json
+
+    from app.exchanges import registry
+    from app.exchanges.stream import MarketStream
+
+    streams = {}
+    for name in ("binance", "aster"):
+        s = MarketStream(name, "wss://example.invalid/ws")
+        s.connected, s.connected_since = True, time.time() - 60
+        s.last_message_at = time.time()
+        s._symbols.add("BTCUSDT")
+        registry._streams[name] = s
+        streams[name] = s
+
+    def tick(name: str, bid: str, ask: str) -> None:
+        streams[name]._handle(json.dumps({
+            "e": "bookTicker", "E": int(time.time() * 1000), "s": "BTCUSDT",
+            "b": bid, "B": "1000", "a": ask, "A": "1000",
+        }))
+
+    return streams, tick
+
+
+async def test_hunter_reacts_to_the_book_between_scans():
+    """Спред, появившийся между сканами, берётся сразу, а не на следующем скане.
+
+    17.09.2026 на UAIUSDT спред прожил меньше 100 мс, а скан шёл раз в две
+    секунды и заметил его через 163 мс после события.
+    """
+    make_pair(spread="0")
+    streams, tick = _stream_pair()
+    tick("binance", "100.00", "100.01")
+    tick("aster", "100.00", "100.01")
+
+    hunter = Hunter(id="reacttest", config=config(dry_run=True, poll_interval_sec=30))
+    loop = HunterLoop(hunter)
+    task = asyncio.create_task(loop.run())
+    await asyncio.sleep(0.15)
+    assert hunter.scanned_at and not hunter.shots, "до спреда входа нет"
+
+    tick("aster", "101.20", "101.21")
+    await asyncio.sleep(0.2)
+    loop.stop()
+    await task
+
+    assert hunter.shots, f"спред между сканами должен дать вход: {hunter.log}"
+    assert all(not s._listeners for s in streams.values()), "слушатели сняты при остановке"
+
+
+async def test_leverage_is_set_once_per_pair():
+    from app.executor import ensure_leverage
+
+    a, b = make_pair()
+    await ensure_leverage("BTCUSDT", ("binance", "aster"), 3)
+    await ensure_leverage("BTCUSDT", ("binance", "aster"), 3)
+    assert a.leverage_calls == [("BTCUSDT", 3)] and b.leverage_calls == [("BTCUSDT", 3)]
+
+    await ensure_leverage("BTCUSDT", ("binance", "aster"), 5)
+    assert a.leverage_calls[-1] == ("BTCUSDT", 5), "другое плечо выставляется заново"
+
+
+async def test_fresh_position_snapshot_spares_the_rest_check(monkeypatch):
+    from app import hunter as hunter_mod
+
+    make_pair()
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("при свежем снимке без позиции REST не нужен")
+
+    monkeypatch.setattr(hunter_mod, "spread_position", boom)
+    loop = HunterLoop(Hunter(id="x", config=config()))
+    loop._exposure, loop._exposure_at = {"binance": {}, "aster": {}}, time.time()
+    assert await loop._pair_is_clear("BTCUSDT")
+
+    # Снимок показывает позицию — перепроверяем по бирже, а не верим снимку
+    loop._exposure = {"binance": {"BTCUSDT": D("1")}, "aster": {}}
+    called = []
+
+    async def spy(*args, **kwargs):
+        called.append(args)
+        raise hunter_mod.ExchangeError("binance", "нет связи")
+
+    monkeypatch.setattr(hunter_mod, "spread_position", spy)
+    assert not await loop._pair_is_clear("BTCUSDT")
+    assert called
