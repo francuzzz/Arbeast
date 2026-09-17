@@ -588,6 +588,7 @@ export interface Hunter {
   exchanges: [string, string];
   maxPositions: number;
   orderStyle: OrderStyle;
+  firstLeg: string | null;
   // Следопыт: считает и пишет в журнал, ордеров не ставит
   dryRun: boolean;
   universeFilter: UniverseFilter;
@@ -619,6 +620,8 @@ export interface HunterRequest {
   symbols?: string[] | null;
   maxPositions?: number;
   orderStyle?: OrderStyle;
+  // null — ноги разом; имя биржи — сначала на ней, потом рыночный хедж
+  firstLeg?: string | null;
   maxSlippagePct?: string;
   // Какие пары обходить: фильтр выборки и её размер
   universeFilter?: UniverseFilter;

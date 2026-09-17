@@ -39,6 +39,8 @@ class HunterRequest(BaseModel):
     usdtOnly: bool = True
     maxPositions: int = Field(default=3, ge=1, le=20)
     orderStyle: str = "IOC"
+    # null — ноги разом; имя биржи — сначала IOC на ней, потом рыночный хедж
+    firstLeg: str | None = None
     maxSlippagePct: Decimal = Decimal("0.05")
     dryRun: bool = False
     maxExitCostPct: Decimal | None = Field(default=None, gt=0)
@@ -74,6 +76,7 @@ def _json(s: Hunter) -> dict:
         "exchanges": [cfg.exchange_a, cfg.exchange_b],
         "maxPositions": cfg.max_positions,
         "orderStyle": cfg.order_style,
+        "firstLeg": cfg.first_leg,
         "dryRun": cfg.dry_run,
         "universeFilter": cfg.universe_filter,
         "universeLimit": cfg.universe_limit,
@@ -130,6 +133,7 @@ async def start(req: HunterRequest) -> dict:
         usdt_only=req.usdtOnly,
         max_positions=req.maxPositions,
         order_style=req.orderStyle,  # type: ignore[arg-type]
+        first_leg=req.firstLeg or None,
         max_slippage_pct=req.maxSlippagePct,
         dry_run=req.dryRun,
         max_exit_cost_pct=req.maxExitCostPct,

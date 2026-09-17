@@ -179,6 +179,14 @@ class SpreadJobConfig:
     # от него прошло до плеча, замера и ордеров: спред живёт доли секунды, и
     # без этих отметок не видно, где теряется время.
     signal_ts: float | None = None
+    # Очерёдность ног. None — обе разом. Имя биржи — сначала IOC на ней, а
+    # вторая нога идёт рыночным ордером только на исполненный объём. Выгодная
+    # цена обычно стоит на отстающей бирже, и её первыми снимают боты быстрее
+    # нас: при одновременной постановке опережающая биржа исполнялась, а
+    # отстающая нет, и исполненную ногу приходилось срезать с убытком
+    # (17.09.2026, BULLAUSDT). По очереди промах ничего не стоит, но на время
+    # хеджа — сотня-другая миллисекунд — позиция открыта с одной стороны.
+    first_leg: str | None = None
 
 
 @dataclass
@@ -351,6 +359,8 @@ class SpreadExecutor:
             index += 1
             if cfg.order_style == "MAKER":
                 fill = await self._fill_part_maker(side, part, index)
+            elif cfg.first_leg:
+                fill = await self._fill_part_sequential(side, part, index, step)
             else:
                 fill = await self._fill_part(side, part, index, step)
             job.fills.append(fill)
@@ -734,6 +744,75 @@ class SpreadExecutor:
                     f"{order.order_id} — в отчёте расчётная цена"
                 )
 
+        residual, buy_adj, sell_adj = await self._rebalance(long_ad, short_ad, buy, sell, step)
+
+        return PartFill(
+            index=index,
+            ts=time.time(),
+            direction=side.direction,
+            long_exchange=side.long_exchange,
+            short_exchange=side.short_exchange,
+            buy_price=buy.avg_price or side.buy_price,
+            buy_qty=buy.filled_qty + buy_adj,
+            sell_price=sell.avg_price or side.sell_price,
+            sell_qty=sell.filled_qty + sell_adj,
+            spread_pct=side.spread_pct,
+            residual_delta=residual,
+            fee_pct=side.fee_pct,
+        )
+
+    async def _fill_part_sequential(
+        self, side: SpreadSide, qty: Decimal, index: int, step: Decimal
+    ) -> PartFill:
+        """Порция по очереди: IOC на первой бирже, затем рыночный хедж на исполненное."""
+        long_ad = get_adapter(side.long_exchange)
+        short_ad = get_adapter(side.short_exchange)
+        first_is_long = side.long_exchange == self.cfg.first_leg
+        first_ad, second_ad = (long_ad, short_ad) if first_is_long else (short_ad, long_ad)
+        first_side, second_side = ("BUY", "SELL") if first_is_long else ("SELL", "BUY")
+        first_ref = side.buy_price if first_is_long else side.sell_price
+        first_role, second_role = ("l", "s") if first_is_long else ("s", "l")
+
+        self._mark("ордера")
+        try:
+            first = await self._place(first_ad, first_side, qty, first_ref, first_role)
+        except OutcomeUnknown:
+            # Могла встать — решает сверка по позициям
+            self._trouble = True
+            raise
+        self._mark(f"{first_ad.name}")
+
+        hedge_qty = self._quantize(first.filled_qty, step)
+        second: Order | None = None
+        if hedge_qty > 0:
+            try:
+                second = await self._submit(
+                    second_ad, second_side, hedge_qty, role=second_role, type="MARKET",
+                    reduce_only=self.cfg.reduce_only,
+                )
+            except OutcomeUnknown:
+                self._trouble = True
+                raise
+            except ExchangeError as exc:
+                self._trouble = True
+                if not self.cfg.reduce_only:
+                    self.job.note(f"хедж на {second_ad.name} не встал ({exc}) — закрываем {first_ad.name}")
+                    await self._unwind(first_ad, first)
+                raise ExchangeError("spread", f"порция {index}: хедж не встал: {exc}") from exc
+            self._mark(f"хедж {second_ad.name}")
+        if self._marks:
+            self.job.note(f"порция {index}: сначала {first_ad.name}, затем {second_ad.name}{self._flush_marks()}")
+        await self._explain_misses((first_ad, first, first_ref), qty=qty)
+
+        if second is None:
+            # Первая нога не исполнилась (или меньше шага лота) — хеджировать нечего
+            empty = Order(
+                exchange=second_ad.name, symbol=self.cfg.symbol, order_id="", client_order_id="",
+                side=second_side, type="MARKET", status="NOT_SENT", price=ZERO, qty=ZERO,
+                filled_qty=ZERO, avg_price=ZERO,
+            )
+            second = empty
+        buy, sell = (first, second) if first_is_long else (second, first)
         residual, buy_adj, sell_adj = await self._rebalance(long_ad, short_ad, buy, sell, step)
 
         return PartFill(

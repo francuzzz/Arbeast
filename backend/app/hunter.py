@@ -138,6 +138,8 @@ class HunterConfig:
     # Политика: сколько пар держать открытыми одновременно
     max_positions: int = 3
     order_style: OrderStyle = "IOC"
+    # Очерёдность ног: None — разом, имя биржи — сначала на ней (см. SpreadJobConfig)
+    first_leg: str | None = None
     max_slippage_pct: Decimal = Decimal("0.05")
     # Следопыт: всё как на охоте, но вместо ордеров — запись в журнал. Нужен,
     # чтобы проверять пороги и характеры, не платя за проверку. Метрика входа
@@ -247,6 +249,11 @@ class HunterConfig:
                 "торговля на боевой сети закрыта (ALLOW_MAINNET=false) — "
                 "включите «считать, но не торговать»"
             )
+        if self.first_leg is not None:
+            if self.first_leg not in (self.exchange_a, self.exchange_b):
+                raise ValueError(f"первая нога должна быть на {self.exchange_a} или {self.exchange_b}")
+            if self.order_style == "MAKER":
+                raise ValueError("очерёдность ног — для IOC и рыночных входов, у мейкера она своя")
         if self.leverage < 1:
             raise ValueError("плечо не может быть меньше 1")
         if self.leverage > self.max_leverage:
@@ -342,6 +349,7 @@ class HunterLoop:
                 + f"за круг ≥ {cfg.min_round_pct}%, нога {cfg.leg_notional} USDT "
                 f"при {cfg.leverage}x (маржа {cfg.margin_per_leg} USDT на ногу), "
                 f"не больше {cfg.max_positions} позиций"
+                + (f", сначала {cfg.first_leg}, потом хедж по рынку" if cfg.first_leg else ", ноги разом")
                 + (f", выход не дороже {cfg.max_exit_cost_pct}%" if cfg.max_exit_cost_pct else "")
             )
             # Следопыту маржа не нужна: он ничего не занимает.
@@ -828,6 +836,7 @@ class HunterLoop:
                 trigger_spread_pct=cfg.min_round_pct + row.fee_pct + row.exit_cost_pct,
                 direction=row.direction,  # type: ignore[arg-type]
                 order_style=cfg.order_style,
+                first_leg=cfg.first_leg,
                 max_slippage_pct=cfg.max_slippage_pct,
                 leverage=cfg.leverage,
                 interval_sec=cfg.interval_sec,

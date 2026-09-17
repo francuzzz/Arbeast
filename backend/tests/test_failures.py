@@ -372,3 +372,50 @@ async def test_missed_ioc_is_explained_with_the_real_price():
     assert missed, job.log
     assert "исполнен на 0.000 из 1.000" in missed[0] and "на бирже сейчас ask 100.05" in missed[0]
     assert not any("aster: SELL IOC" in line for line in job.log), "исполненную ногу не разбираем"
+
+
+# --- ноги по очереди ---
+
+
+async def test_sequential_miss_on_the_first_leg_costs_nothing():
+    """IOC на отстающей бирже не исполнился — вторая нога не ставится вовсе.
+
+    Разом в этом случае исполнялась опережающая биржа, и её ногу приходилось
+    срезать с убытком (17.09.2026, BULLAUSDT).
+    """
+    a, b = pair(b={"fill_script": [D("0")]})
+    job = await run(entry(first_leg="aster", max_empty_parts=1, timeout_sec=1.0))
+
+    assert a.orders == [], "хеджировать было нечего"
+    assert len(b.orders) == 1 and b.orders[0]["tif"] == "IOC"
+    assert (a.open_position_qty, b.open_position_qty) == (D("0"), D("0"))
+    assert any("aster: SELL IOC" in line for line in job.log)
+
+
+async def test_sequential_hedges_by_market_what_the_first_leg_filled():
+    a, b = pair(b={"fill_script": [D("0.5")]})
+    job = await run(entry(first_leg="aster", max_empty_parts=1, timeout_sec=1.0))
+
+    first_hedge = a.orders[0]
+    assert first_hedge["type"] == "MARKET" and first_hedge["side"] == "BUY"
+    assert first_hedge["qty"] == D("0.5")
+    assert a.open_position_qty + b.open_position_qty == 0, "ноги сходятся"
+    assert job.filled_qty >= D("0.5")
+
+
+async def test_sequential_failed_hedge_closes_the_first_leg():
+    a, b = pair(a={"fail_on_side": "BUY"})
+    job = await run(entry(first_leg="aster"))
+
+    assert job.status is JobStatus.FAILED
+    assert (a.open_position_qty, b.open_position_qty) == (D("0"), D("0")), "голой ноги не осталось"
+
+
+def test_first_leg_must_be_one_of_the_pair():
+    from app.hunter import HunterConfig
+
+    with pytest.raises(ValueError, match="первая нога"):
+        HunterConfig(take_profit_pct=D("0.2"), first_leg="okx").validate()
+    with pytest.raises(ValueError, match="мейкер"):
+        HunterConfig(take_profit_pct=D("0.2"), first_leg="aster", order_style="MAKER").validate()
+    HunterConfig(take_profit_pct=D("0.2"), first_leg="aster").validate()

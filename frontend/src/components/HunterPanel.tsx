@@ -398,6 +398,7 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
   const [maxLeverage, setMaxLeverage] = useState("10");
   const [maxPositions, setMaxPositions] = useState("3");
   const [orderStyle, setOrderStyle] = useState<OrderStyle>("IOC");
+  const [firstLeg, setFirstLeg] = useState<string | null>(null);
   const [maxSlippagePct, setMaxSlippagePct] = useState("0.05");
   const [dryRunChoice, setDryRun] = useState(false);
   // На боевой сети, пока торговля там не открыта (ALLOW_MAINNET), охотник —
@@ -459,6 +460,7 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
         exchangeB,
         maxPositions: positions,
         orderStyle,
+        firstLeg: orderStyle === "MAKER" ? null : firstLeg,
         maxSlippagePct,
         universeFilter,
         universeLimit: parseInt(universeLimit) || DEFAULT_UNIVERSE_LIMIT,
@@ -592,6 +594,34 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
             ))}
           </div>
         </div>
+
+        {orderStyle !== "MAKER" && (
+          <div className="mt-2">
+            <div className="text-[11px] text-text-faint mb-1">очерёдность ног</div>
+            <div className="grid grid-cols-3 gap-1 text-xs">
+              {[null, exchangeA, exchangeB].map((leg) => (
+                <button
+                  key={leg ?? "both"}
+                  onClick={() => setFirstLeg(leg)}
+                  className={`rounded border px-2 py-1.5 ${
+                    firstLeg === leg
+                      ? "border-accent text-accent bg-accent/10"
+                      : "border-bg-border text-text-dim hover:border-text-faint"
+                  }`}
+                >
+                  {leg ? `сначала ${exLabel(leg)}` : "разом"}
+                </button>
+              ))}
+            </div>
+            {firstLeg && (
+              <div className="text-[11px] text-text-faint mt-1 leading-relaxed">
+                {orderStyle === "IOC" ? "IOC" : "Рыночный"} на {exLabel(firstLeg)}, вторая нога — по
+                рынку на исполненный объём. Промах ничего не стоит, но до хеджа позиция открыта с
+                одной стороны.
+              </div>
+            )}
+          </div>
+        )}
 
         {orderStyle === "IOC" && (
           <Field label="допуск к цене, %">
