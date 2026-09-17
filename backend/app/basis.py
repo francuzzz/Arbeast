@@ -271,6 +271,7 @@ class BasisCollector:
             except ExchangeError as exc:
                 self.status.exchanges[f"{ex_a}-{ex_b}"] = str(exc)
                 continue
+            self.status.exchanges[f"{ex_a}-{ex_b}"] = None
             eligible[(ex_a, ex_b)] = {
                 c.symbol for c in cands if c.volume_usd >= MIN_VOLUME_USD and not c.mismatch
             }
@@ -303,8 +304,9 @@ class BasisCollector:
         network = current()
         if network != self._network:
             # Другая сеть — другой рынок: недописанные корзины старой сети
-            # в новую базу не кладём
+            # в новую базу не кладём, ошибки старых хостов не показываем
             self._buckets, self._bucket_ts, self.latest = {}, None, {}
+            self.status.exchanges = {}
             self._eligible_at = 0.0
             self._network = network
         self.status.network = network
