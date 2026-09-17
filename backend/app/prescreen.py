@@ -39,7 +39,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-BOOK_TICKER_PATH = "/fapi/v1/ticker/bookTicker"
 POLL_SEC = 1.0
 # Цены старше этого в оценку не идут: пропущенный опрос не должен выдавать
 # старый спред за нынешний
@@ -120,7 +119,7 @@ class TopPoller:
 
     async def poll(self) -> None:
         try:
-            data = await get_adapter(self.exchange).get_public(BOOK_TICKER_PATH)
+            data = await get_adapter(self.exchange).book_tickers()
         except RateLimited as exc:
             # Пауза за частоту — ждём её конца, а не долбим
             self.last_error = str(exc)

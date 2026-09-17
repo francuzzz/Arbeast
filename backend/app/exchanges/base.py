@@ -167,6 +167,10 @@ class Fees:
 
 DEFAULT_FEES = (Decimal("0.0002"), Decimal("0.0004"))
 
+BINANCE_BULK_PATHS = ("/fapi/v1/ticker/24hr", "/fapi/v1/ticker/bookTicker", "/fapi/v1/premiumIndex")
+# Пауза между страницами истории фандинга: лимиты на неё отдельные и жёсткие
+FUNDING_PAGE_PAUSE_SEC = 0.7
+
 
 def parse_balances(data: Any) -> dict[str, Decimal]:
     """Доступная маржа по активам из ответа `GET /fapi/v3/balance`.
@@ -254,6 +258,78 @@ class ExchangeAdapter(ABC):
         предохранитель от бана.
         """
         return await self._request("GET", path, params)  # type: ignore[attr-defined]
+
+    # --- массовые данные ---
+    #
+    # Отбор пар, широкий пред-отбор и сборщик фандинга берут данные сразу по
+    # всем инструментам. Формат ответа у Binance и Aster общий, поэтому здесь
+    # он и реализован; биржи с другим API (Bybit, Gate) переопределяют эти
+    # методы и приводят ответ к тем же полям.
+
+    async def bulk_tickers(self) -> dict[str, dict[str, Any]]:
+        """Объём, суточное движение, лучшие цены и фандинг по всем инструментам.
+
+        Ключ — символ в виде BASEQUOTE (BTCUSDT). Поля — как у Binance:
+        quoteVolume, priceChangePercent, bidPrice, askPrice, lastFundingRate,
+        nextFundingTime, markPrice, indexPrice.
+        """
+        import asyncio
+
+        tickers, books, premiums = await asyncio.gather(
+            *(self.get_public(path) for path in BINANCE_BULK_PATHS)
+        )
+        merged: dict[str, dict[str, Any]] = {}
+        for source in (tickers, books, premiums):
+            for item in source if isinstance(source, list) else []:
+                symbol = item.get("symbol")
+                if symbol:
+                    merged.setdefault(symbol, {}).update(item)
+        return merged
+
+    async def book_tickers(self) -> list[dict[str, Any]]:
+        """Лучшие цены по всем инструментам: [{symbol, bidPrice, askPrice}]."""
+        data = await self.get_public("/fapi/v1/ticker/bookTicker")
+        return data if isinstance(data, list) else []
+
+    async def funding_history(self, symbol: str, since_ms: int) -> list[tuple[int, float]]:
+        """Выплаты фандинга с `since_ms`: [(время, мс; ставка за выплату, доля)]."""
+        import asyncio
+
+        rows: list[tuple[int, float]] = []
+        start = since_ms
+        while True:
+            data = await self.get_public(
+                "/fapi/v1/fundingRate", {"symbol": symbol, "startTime": start, "limit": 1000}
+            )
+            batch: list[tuple[int, float]] = []
+            # Aster на неверные параметры отвечает 200 со словарём ошибки, не списком
+            for item in data if isinstance(data, list) else []:
+                try:
+                    batch.append((int(item["fundingTime"]), float(item["fundingRate"])))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            rows.extend(batch)
+            if len(batch) < 1000:
+                return rows
+            start = batch[-1][0] + 1
+            await asyncio.sleep(FUNDING_PAGE_PAUSE_SEC)
+
+    async def funding_intervals(self) -> dict[str, int]:
+        """Интервалы выплат в часах. Пар без особых настроек в ответе нет — у них 8."""
+        data = await self.get_public("/fapi/v1/fundingInfo")
+        parsed: dict[str, int] = {}
+        for item in data if isinstance(data, list) else []:
+            try:
+                parsed[item["symbol"]] = int(item["fundingIntervalHours"])
+            except (KeyError, TypeError, ValueError):
+                continue
+        return parsed
+
+    async def funding_interval(self, symbol: str) -> int:
+        getter = getattr(self, "_funding_interval", None)
+        if getter is not None:
+            return await getter(symbol)
+        return 8
 
     @property
     def rate_limit(self):

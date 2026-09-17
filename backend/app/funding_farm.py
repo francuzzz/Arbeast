@@ -43,7 +43,6 @@ INFO_PATH = "/fapi/v1/fundingInfo"
 
 # Сколько истории держим и максимальное окно анализа
 HISTORY_DAYS = 90
-PAGE_LIMIT = 1000
 # Пауза между запросами: около 85 в минуту, заметно ниже 500 за 5 минут Binance
 REQUEST_PAUSE_SEC = 0.7
 CYCLE_SEC = 600.0
@@ -167,26 +166,8 @@ def store_for(network: str) -> FundingStore:
 
 
 async def fetch_history(exchange: str, symbol: str, since_ms: int) -> list[Row]:
-    """Выплаты с `since_ms` до сейчас, страницами по тысяче."""
-    adapter = get_adapter(exchange)
-    rows: list[Row] = []
-    start = since_ms
-    while True:
-        data = await adapter.get_public(
-            FUNDING_PATH, {"symbol": symbol, "startTime": start, "limit": PAGE_LIMIT}
-        )
-        batch: list[Row] = []
-        # Aster на неверные параметры отвечает 200 со словарём ошибки, не списком
-        for item in data if isinstance(data, list) else []:
-            try:
-                batch.append((int(item["fundingTime"]), float(item["fundingRate"])))
-            except (KeyError, TypeError, ValueError):
-                continue
-        rows.extend(batch)
-        if len(batch) < PAGE_LIMIT:
-            return rows
-        start = batch[-1][0] + 1
-        await asyncio.sleep(REQUEST_PAUSE_SEC)
+    """Выплаты с `since_ms` до сейчас — у каждой биржи свой формат и постраничность."""
+    return await get_adapter(exchange).funding_history(symbol, since_ms)
 
 
 _intervals: dict[tuple[str, str], tuple[float, dict[str, int]]] = {}
@@ -200,13 +181,7 @@ async def intervals(exchange: str) -> dict[str, int]:
     hit = _intervals.get(key)
     if hit and time.time() - hit[0] < INTERVALS_TTL_SEC:
         return hit[1]
-    data = await get_adapter(exchange).get_public(INFO_PATH)
-    parsed: dict[str, int] = {}
-    for item in data if isinstance(data, list) else []:
-        try:
-            parsed[item["symbol"]] = int(item["fundingIntervalHours"])
-        except (KeyError, TypeError, ValueError):
-            continue
+    parsed = await get_adapter(exchange).funding_intervals()
     _intervals[key] = (time.time(), parsed)
     return parsed
 

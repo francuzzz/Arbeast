@@ -206,8 +206,7 @@ async def _bulk_funding(adapter: ExchangeAdapter, symbol: str) -> Funding | None
         return None
     if not item or item.get("lastFundingRate") in (None, ""):
         return None
-    interval_getter = getattr(adapter, "_funding_interval", None)
-    interval = await interval_getter(symbol) if interval_getter else 8
+    interval = await adapter.funding_interval(symbol)
     return Funding(
         symbol=symbol,
         rate=Decimal(str(item.get("lastFundingRate") or "0")),

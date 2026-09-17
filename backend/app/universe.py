@@ -79,7 +79,6 @@ def normalize_symbol(raw: str) -> str:
 
 BULK_TTL_SEC = 60.0
 
-BULK_PATHS = ("/fapi/v1/ticker/24hr", "/fapi/v1/ticker/bookTicker", "/fapi/v1/premiumIndex")
 
 
 @dataclass(frozen=True)
@@ -152,16 +151,7 @@ async def _bulk(exchange: str) -> dict[str, dict[str, Any]]:
         if hit and time.time() - hit[0] < BULK_TTL_SEC:
             return hit[1]
 
-        adapter = get_adapter(exchange)
-        tickers, books, premiums = await asyncio.gather(
-            *(adapter.get_public(path) for path in BULK_PATHS)
-        )
-        merged: dict[str, dict[str, Any]] = {}
-        for source in (tickers, books, premiums):
-            for item in source or []:
-                symbol = item.get("symbol")
-                if symbol:
-                    merged.setdefault(symbol, {}).update(item)
+        merged = await get_adapter(exchange).bulk_tickers()
         _bulk_cache[key] = (time.time(), merged)
         return merged
 

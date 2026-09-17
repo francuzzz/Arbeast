@@ -56,6 +56,8 @@ export function dur(seconds: number | null | undefined): string {
 const EXCHANGE_LABELS: Record<string, string> = {
   binance: "Binance",
   aster: "Aster",
+  bybit: "Bybit",
+  gate: "Gate",
 };
 
 export function exLabel(ex: string): string {
