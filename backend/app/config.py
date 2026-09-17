@@ -40,6 +40,17 @@ class Settings(BaseSettings):
     aster_api_key: str = ""
     aster_api_secret: str = ""
 
+    # Bybit (V5) и Gate (v4): ключ и секрет, отдельно тестнет и бой — по той же
+    # причине, что у Binance
+    bybit_api_key: str = ""
+    bybit_api_secret: str = ""
+    bybit_mainnet_api_key: str = ""
+    bybit_mainnet_api_secret: str = ""
+    gate_api_key: str = ""
+    gate_api_secret: str = ""
+    gate_mainnet_api_key: str = ""
+    gate_mainnet_api_secret: str = ""
+
     # Общий секрет для доступа к API. Пусто — API отвечает только запросам с
     # этой же машины (127.0.0.1): торговые ручки не должны оказаться открытыми
     # из-за пропущенной строки в .env.

@@ -161,9 +161,157 @@ async def test_gate_history_always_sends_an_upper_bound():
     assert rows == [(1789632001000, 0.0001)]
 
 
-async def test_data_only_venues_refuse_to_trade():
-    bybit = BybitFutures(testnet=False)
-    assert bybit.read_only
-    with pytest.raises(ExchangeError, match="только данные"):
-        await bybit.place_order("BTCUSDT", "BUY", D("1"))
+async def test_private_requests_need_keys():
+    bybit = BybitFutures(testnet=True)
+    assert not bybit.read_only and not bybit.has_credentials
+    with pytest.raises(ExchangeError, match="нет API-ключей"):
+        await bybit.balance()
     await bybit.close()
+
+
+# --- торговля ---
+
+
+def recording(adapter, handler):
+    """Как mock, но запоминает запросы целиком: метод, путь, query, заголовки, тело."""
+    seen = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        body = json.loads(request.content) if request.content else None
+        status, payload = handler(request.method, request.url.path, dict(request.url.params), body)
+        return httpx.Response(status, content=json.dumps(payload).encode())
+
+    base = str(adapter._client.base_url)
+    adapter._client = httpx.AsyncClient(base_url=base, transport=httpx.MockTransport(transport))
+    return seen
+
+
+def test_bybit_signature_is_hmac_of_timestamp_key_window_payload():
+    import hashlib
+    import hmac as _hmac
+
+    bybit = BybitFutures(testnet=True, api_key="KEY", api_secret="SECRET")
+    expected = _hmac.new(b"SECRET", b"1700000000000KEY5000category=linear&symbol=BTCUSDT", hashlib.sha256).hexdigest()
+    assert bybit._signature("1700000000000", "category=linear&symbol=BTCUSDT") == expected
+
+
+async def test_bybit_order_is_placed_signed_and_fill_is_fetched(monkeypatch):
+    """Ответ на постановку — только номер. Исполнение Bybit отдаёт в самом ордере."""
+    polls = []
+
+    def handler(method, path, params, body):
+        if path.endswith("/order/create"):
+            assert body == {"category": "linear", "symbol": "BTCUSDT", "side": "Sell", "orderType": "Limit",
+                            "qty": "0.002", "positionIdx": 0, "orderLinkId": "as-1234abcd-1s",
+                            "price": "76000.5", "timeInForce": "IOC", "reduceOnly": True}
+            return 200, {"retCode": 0, "result": {"orderId": "o1", "orderLinkId": "as-1234abcd-1s"}}
+        if path.endswith("/order/realtime"):
+            polls.append(params)
+            status = "New" if len(polls) == 1 else "PartiallyFilledCanceled"
+            return 200, {"retCode": 0, "result": {"list": [{
+                "orderId": "o1", "orderLinkId": "as-1234abcd-1s", "symbol": "BTCUSDT", "side": "Sell",
+                "orderType": "Limit", "orderStatus": status, "price": "76000.5", "qty": "0.002",
+                "cumExecQty": "0.001", "avgPrice": "76010"}]}}
+        raise AssertionError(path)
+
+    bybit = BybitFutures(testnet=True, api_key="KEY", api_secret="SECRET")
+    seen = recording(bybit, handler)
+    import app.exchanges.bybit as mod
+    monkeypatch.setattr(mod, "FILL_POLL_PAUSE_SEC", 0)
+    order = await bybit.place_order("BTCUSDT", "SELL", D("0.002"), type="LIMIT", price=D("76000.5"),
+                                    time_in_force="IOC", reduce_only=True, client_order_id="as-1234abcd-1s")
+
+    assert order.status == "CANCELED" and order.filled_qty == D("0.001") and order.avg_price == D("76010")
+    assert order.side == "SELL" and order.client_order_id == "as-1234abcd-1s"
+    create = seen[0]
+    assert create.headers["X-BAPI-API-KEY"] == "KEY"
+    assert create.headers["X-BAPI-SIGN"] == bybit._signature(create.headers["X-BAPI-TIMESTAMP"], create.content.decode())
+
+
+async def test_bybit_positions_and_income_are_signed_to_the_common_format():
+    def handler(method, path, params, body):
+        if path.endswith("/position/list"):
+            return 200, {"retCode": 0, "result": {"list": [
+                {"symbol": "LSKUSDT", "side": "Sell", "size": "60", "avgPrice": "0.49", "markPrice": "0.48",
+                 "unrealisedPnl": "0.6", "leverage": "3"},
+                {"symbol": "BTCUSDT", "side": "", "size": "0"},
+            ], "nextPageCursor": ""}}
+        if path.endswith("/transaction-log"):
+            rows = {
+                "TRADE": [{"symbol": "LSKUSDT", "type": "TRADE", "cashFlow": "0.35", "fee": "0.012",
+                           "transactionTime": "1789632000000"}],
+                "SETTLEMENT": [{"symbol": "LSKUSDT", "type": "SETTLEMENT", "funding": "-0.004",
+                                "transactionTime": "1789632001000"}],
+            }[params["type"]]
+            return 200, {"retCode": 0, "result": {"list": rows, "nextPageCursor": ""}}
+        raise AssertionError(path)
+
+    bybit = BybitFutures(testnet=True, api_key="KEY", api_secret="SECRET")
+    recording(bybit, handler)
+    [pos] = await bybit.positions()
+    assert pos.qty == D("-60") and pos.entry_price == D("0.49")
+
+    rows = await bybit.income("LSKUSDT", start_time=int(time.time() * 1000) - 3600_000)
+    kinds = {(r.income_type, r.amount) for r in rows}
+    assert kinds == {("REALIZED_PNL", D("0.35")), ("COMMISSION", D("-0.012")), ("FUNDING_FEE", D("0.004"))}
+
+
+def test_gate_signature_follows_the_documented_message():
+    import hashlib
+    import hmac as _hmac
+
+    gate = GateFutures(testnet=True, api_key="KEY", api_secret="SECRET")
+    body = '{"contract":"BTC_USDT","size":-10}'
+    message = "\n".join(["POST", "/api/v4/futures/usdt/orders", "", hashlib.sha512(body.encode()).hexdigest(), "1700000000"])
+    expected = _hmac.new(b"SECRET", message.encode(), hashlib.sha512).hexdigest()
+    assert gate._signature("POST", "/futures/usdt/orders", "", body, "1700000000") == expected
+
+
+async def test_gate_order_goes_out_in_contracts_and_comes_back_in_coins():
+    def handler(method, path, params, body):
+        if path.endswith("/contracts"):
+            return 200, [GATE_CONTRACT]
+        if method == "POST" and path.endswith("/futures/usdt/orders"):
+            assert body == {"contract": "BTC_USDT", "size": -25, "price": "0", "tif": "ioc",
+                            "reduce_only": True, "text": "t-as-1234abcd-2s"}
+            return 201, {"id": 77, "contract": "BTC_USDT", "size": -25, "left": -5, "price": "0", "tif": "ioc",
+                         "status": "finished", "finish_as": "ioc", "fill_price": "76400.1",
+                         "text": "t-as-1234abcd-2s"}
+        raise AssertionError((method, path))
+
+    gate = GateFutures(testnet=True, api_key="KEY", api_secret="SECRET")
+    seen = recording(gate, handler)
+    order = await gate.place_order("BTCUSDT", "SELL", D("0.0025"), type="MARKET", reduce_only=True,
+                                   client_order_id="as-1234abcd-2s")
+
+    assert order.side == "SELL" and order.type == "MARKET"
+    assert order.qty == D("0.0025") and order.filled_qty == D("0.0020")
+    assert order.status == "EXPIRED" and order.avg_price == D("76400.1")
+    assert order.client_order_id == "as-1234abcd-2s"
+    post = seen[-1]
+    assert post.url.path == "/api/v4/futures/usdt/orders"
+    assert post.headers["SIGN"] == gate._signature("POST", "/futures/usdt/orders", "", post.content.decode(), post.headers["Timestamp"])
+
+
+async def test_gate_refuses_a_size_that_is_not_whole_contracts():
+    gate = GateFutures(testnet=True, api_key="KEY", api_secret="SECRET")
+    recording(gate, lambda m, p, q, b: (200, [GATE_CONTRACT]))
+    with pytest.raises(ExchangeError, match="не кратен"):
+        await gate.place_order("BTCUSDT", "BUY", D("0.00015"), type="MARKET")
+
+
+async def test_gate_lost_order_is_found_by_its_text_or_known_absent():
+    def handler(method, path, params, body):
+        if path.endswith("/contracts"):
+            return 200, [GATE_CONTRACT]
+        if path.endswith("/orders/t-as-found-1l"):
+            return 200, {"id": 5, "contract": "BTC_USDT", "size": 10, "left": 0, "price": "76000", "tif": "ioc",
+                         "status": "finished", "finish_as": "filled", "fill_price": "75999", "text": "t-as-found-1l"}
+        return 404, {"label": "ORDER_NOT_FOUND", "message": "order not found"}
+
+    gate = GateFutures(testnet=True, api_key="KEY", api_secret="SECRET")
+    recording(gate, handler)
+    found = await gate.find_order("BTCUSDT", "as-found-1l")
+    assert found.status == "FILLED" and found.filled_qty == D("0.0010") and found.side == "BUY"
+    assert await gate.find_order("BTCUSDT", "as-missing-1l") is None

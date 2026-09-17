@@ -40,11 +40,21 @@ def _build(name: str) -> ExchangeAdapter:
     if name == "bybit":
         from .bybit import BybitFutures
 
-        return BybitFutures(testnet=not mainnet, timeout=s.http_timeout)
+        return BybitFutures(
+            testnet=not mainnet,
+            timeout=s.http_timeout,
+            api_key=s.bybit_mainnet_api_key if mainnet else s.bybit_api_key,
+            api_secret=s.bybit_mainnet_api_secret if mainnet else s.bybit_api_secret,
+        )
     if name == "gate":
         from .gate import GateFutures
 
-        return GateFutures(testnet=not mainnet, timeout=s.http_timeout)
+        return GateFutures(
+            testnet=not mainnet,
+            timeout=s.http_timeout,
+            api_key=s.gate_mainnet_api_key if mainnet else s.gate_api_key,
+            api_secret=s.gate_mainnet_api_secret if mainnet else s.gate_api_secret,
+        )
     raise ExchangeError(name, "неизвестная биржа")
 
 
@@ -76,14 +86,8 @@ def get_stream(name: str) -> MarketStream | None:
     return _streams[name]
 
 
-# Торговые площадки — те, через которые можно ставить ордера
-TRADING = ["binance", "aster"]
-# Площадки только для данных: котировки, стаканы, фандинг
-DATA_ONLY = ["bybit", "gate"]
-
-
 def list_adapters() -> list[str]:
-    return TRADING + DATA_ONLY
+    return ["binance", "aster", "bybit", "gate"]
 
 
 async def close_all() -> None:

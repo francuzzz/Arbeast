@@ -1,4 +1,4 @@
-"""Gate, бессрочные контракты к USDT (API v4, /futures/usdt). Пока только данные.
+"""Gate, бессрочные контракты к USDT (API v4, /futures/usdt).
 
 Что отличается от диалекта Binance (проверено 17.09.2026 на боевой сети):
 
@@ -13,20 +13,57 @@
 * История фандинга: от новых к старым, до 1000 строк, время в секундах,
   листается по `to`. Без `to` при заданном `from` отдаёт только 30 дней после
   `from`, поэтому верхняя граница передаётся всегда.
+
+Торговля (по документации v4, проверяется на тестнете api-testnet.gateapi.io —
+старый хост fx-api-testnet.gateio.ws 17.09.2026 отвечал 502):
+
+* Подпись — HMAC-SHA512 от `метод\nпуть\nquery\nsha512(тело)\nвремя`, путь —
+  вместе с `/api/v4`. Заголовки KEY, Timestamp (секунды), SIGN.
+* Ордер ставится в контрактах, сторона — знак объёма: +10 — купить, −10 —
+  продать. Объём в монетах переводится делением на множитель, и не целое число
+  контрактов — ошибка, а не округление: округлять должен тот, кто считает.
+* Рыночный ордер — цена "0" и `tif: ioc`. Post-only — `tif: poc`.
+* Свой id ордера — поле `text`, обязательно с префиксом `t-`. По нему же
+  ордер находится после потерянного ответа: `GET /orders/t-...`.
+* Статусы приводятся к словарю Binance: finished/filled → FILLED,
+  finished/ioc → EXPIRED, прочие finished → CANCELED.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
 import time
+import urllib.parse
 from decimal import Decimal
 from typing import Any
 
-from .base import ExchangeError, Funding, Market, OrderBook, Ticker, http_error
-from .dataonly import DataOnlyAdapter, decimals
+from .base import (
+    DEFAULT_FEES,
+    MUTATING_METHODS,
+    ExchangeError,
+    Fees,
+    Funding,
+    Income,
+    Market,
+    Order,
+    OrderBook,
+    OrderType,
+    OutcomeUnknown,
+    Position,
+    Side,
+    Ticker,
+    TimeInForce,
+)
+from .rest import RestAdapter, dec, decimals
 
 MAINNET = "https://api.gateio.ws/api/v4"
-TESTNET = "https://fx-api-testnet.gateio.ws/api/v4"
+TESTNET = "https://api-testnet.gateapi.io/api/v4"
+TEXT_PREFIX = "t-"
+TIF = {"GTC": "gtc", "IOC": "ioc", "FOK": "fok", "GTX": "poc"}
+INCOME_TYPES = {"fund": "FUNDING_FEE", "fee": "COMMISSION", "pnl": "REALIZED_PNL"}
 
 HISTORY_PAGE = 1000
 HISTORY_PAUSE_SEC = 0.2
@@ -43,27 +80,51 @@ def from_gate(contract: str) -> str:
     return contract.replace("_", "")
 
 
-class GateFutures(DataOnlyAdapter):
+class GateFutures(RestAdapter):
     name = "gate"
 
-    def __init__(self, testnet: bool = True, timeout: float = 15.0) -> None:
-        super().__init__(testnet, timeout, TESTNET if testnet else MAINNET)
+    def __init__(self, testnet: bool = True, timeout: float = 15.0, api_key: str = "", api_secret: str = "") -> None:
+        base = TESTNET if testnet else MAINNET
+        super().__init__(testnet, timeout, base, api_key, api_secret)
+        self._prefix = urllib.parse.urlparse(base).path
         self._contracts: dict[str, dict[str, Any]] = {}
         self._contracts_at = 0.0
+        self._fees: Fees | None = None
+
+    def _signature(self, method: str, path: str, query: str, body: str, timestamp: str) -> str:
+        hashed = hashlib.sha512(body.encode()).hexdigest()
+        message = f"{method}\n{self._prefix}{path}\n{query}\n{hashed}\n{timestamp}"
+        return hmac.new(self._secret.encode(), message.encode(), hashlib.sha512).hexdigest()
 
     async def _request(self, method: str, path: str, params: dict[str, Any] | None = None,
-                       signed: bool = False) -> Any:
-        if method != "GET" or signed:
-            raise self._no_trading()
-        resp = await self._get(path, params)
+                       signed: bool = False, body: dict[str, Any] | None = None) -> Any:
+        params = {k: v for k, v in (params or {}).items() if v is not None}
+        query = urllib.parse.urlencode(params)
+        url = f"{path}?{query}" if query else path
+        payload = json.dumps(body, separators=(",", ":")) if body is not None else ""
+        headers = {"Accept": "application/json", "Content-Type": "application/json"}
+        if signed:
+            self._need_keys()
+            timestamp = str(int(time.time()))
+            headers.update({
+                "KEY": self._key,
+                "Timestamp": timestamp,
+                "SIGN": self._signature(method, path, query, payload, timestamp),
+            })
+        resp = await self._send(method, url, None, content=payload.encode() if payload else None, headers=headers)
         try:
-            body = resp.json()
+            data = resp.json() if resp.content else None
         except ValueError:
-            body = None
+            data = None
         if resp.status_code >= 400:
-            message = body.get("message") if isinstance(body, dict) else None
-            raise http_error(self.name, method, resp.status_code, message or resp.text, None)
-        return body
+            label = data.get("label") if isinstance(data, dict) else None
+            message = (data.get("message") if isinstance(data, dict) else None) or resp.text[:200]
+            if method in MUTATING_METHODS and resp.status_code >= 500:
+                raise OutcomeUnknown(self.name, f"{message} — запрос мог исполниться")
+            error = ExchangeError(self.name, f"{label}: {message}" if label else message, resp.status_code)
+            error.label = label  # type: ignore[attr-defined]
+            raise error
+        return data
 
     # --- инструменты ---
 
@@ -229,6 +290,162 @@ class GateFutures(DataOnlyAdapter):
             to = oldest - 1
             await asyncio.sleep(HISTORY_PAUSE_SEC)
         return sorted(set(rows))
+
+
+    # --- счёт ---
+
+    async def balance(self) -> dict[str, Decimal]:
+        data = await self._request("GET", "/futures/usdt/accounts", signed=True)
+        return {"USDT": dec(data.get("available"))}
+
+    async def fees(self, symbol: str) -> Fees:
+        if self._fees is None:
+            try:
+                data = await self._request("GET", "/wallet/fee", {"settle": "usdt"}, signed=True)
+                self._fees = Fees(
+                    symbol="*", maker=dec(data["futures_maker_fee"]), taker=dec(data["futures_taker_fee"])
+                )
+            except (ExchangeError, KeyError):
+                maker, taker = DEFAULT_FEES
+                return Fees(symbol=symbol, maker=maker, taker=taker, estimated=True)
+        return Fees(symbol=symbol, maker=self._fees.maker, taker=self._fees.taker)
+
+    async def positions(self, symbol: str | None = None) -> list[Position]:
+        if symbol:
+            try:
+                items = [await self._request("GET", f"/futures/usdt/positions/{to_gate(symbol)}", signed=True)]
+            except ExchangeError as exc:
+                if getattr(exc, "label", None) == "POSITION_NOT_FOUND":
+                    return []
+                raise
+        else:
+            items = await self._request("GET", "/futures/usdt/positions", {"holding": "true"}, signed=True)
+        out = []
+        for p in items or []:
+            size = int(p.get("size") or 0)
+            if size == 0:
+                continue
+            symbol_name = from_gate(p.get("contract", ""))
+            mult = await self._multiplier(symbol_name)
+            out.append(Position(
+                exchange=self.name,
+                symbol=symbol_name,
+                qty=Decimal(size) * mult,
+                entry_price=dec(p.get("entry_price")),
+                mark_price=dec(p.get("mark_price")),
+                unrealized_pnl=dec(p.get("unrealised_pnl")),
+                leverage=dec(p.get("leverage")),
+                raw=p,
+            ))
+        return out
+
+    async def set_leverage(self, symbol: str, leverage: int) -> None:
+        await self._request(
+            "POST", f"/futures/usdt/positions/{to_gate(symbol)}/leverage", {"leverage": str(leverage)}, signed=True
+        )
+
+    async def income(self, symbol: str | None = None, income_type: str | None = None,
+                     start_time: int | None = None, limit: int = 100) -> list[Income]:
+        kinds = [k for k, v in INCOME_TYPES.items() if income_type is None or v == income_type]
+        out: list[Income] = []
+        for kind in kinds:
+            data = await self._request(
+                "GET", "/futures/usdt/account_book",
+                {"contract": to_gate(symbol) if symbol else None, "type": kind,
+                 "from": start_time // 1000 if start_time else None, "limit": min(limit, 1000)},
+                signed=True,
+            )
+            for row in data or []:
+                out.append(Income(
+                    exchange=self.name,
+                    symbol=from_gate(row.get("contract", "")),
+                    income_type=INCOME_TYPES[kind],
+                    amount=dec(row.get("change")),
+                    asset="USDT",
+                    time=int(float(row.get("time") or 0) * 1000),
+                ))
+        return sorted(out, key=lambda i: i.time)[:limit]
+
+    # --- ордера ---
+
+    async def place_order(self, symbol: str, side: Side, qty: Decimal, type: OrderType = "LIMIT",
+                          price: Decimal | None = None, time_in_force: TimeInForce = "GTC",
+                          reduce_only: bool = False, client_order_id: str | None = None,
+                          stop_price: Decimal | None = None) -> Order:
+        if type not in ("LIMIT", "MARKET"):
+            raise ExchangeError(self.name, f"тип ордера {type} не поддерживается")
+        mult = await self._multiplier(symbol)
+        contracts = qty / mult
+        if contracts != contracts.to_integral_value() or contracts <= 0:
+            raise ExchangeError(self.name, f"объём {qty} не кратен контракту {mult}")
+        body: dict[str, Any] = {
+            "contract": to_gate(symbol),
+            "size": int(contracts) if side == "BUY" else -int(contracts),
+            "price": "0" if type == "MARKET" else format(price, "f"),
+            "tif": "ioc" if type == "MARKET" else TIF.get(time_in_force, "gtc"),
+        }
+        if reduce_only:
+            body["reduce_only"] = True
+        if client_order_id:
+            body["text"] = TEXT_PREFIX + client_order_id
+        data = await self._request("POST", "/futures/usdt/orders", signed=True, body=body)
+        return await self._to_order(data)
+
+    async def get_order(self, symbol: str, order_id: str) -> Order:
+        return await self._to_order(await self._request("GET", f"/futures/usdt/orders/{order_id}", signed=True))
+
+    async def find_order(self, symbol: str, client_order_id: str) -> Order | None:
+        try:
+            data = await self._request(
+                "GET", f"/futures/usdt/orders/{TEXT_PREFIX}{client_order_id}", signed=True
+            )
+        except ExchangeError as exc:
+            if getattr(exc, "label", None) == "ORDER_NOT_FOUND" or exc.code == 404:
+                return None
+            raise
+        return await self._to_order(data)
+
+    async def open_orders(self, symbol: str | None = None) -> list[Order]:
+        data = await self._request(
+            "GET", "/futures/usdt/orders",
+            {"contract": to_gate(symbol) if symbol else None, "status": "open"},
+            signed=True,
+        )
+        return [await self._to_order(o) for o in data or []]
+
+    async def cancel_order(self, symbol: str, order_id: str) -> None:
+        await self._request("DELETE", f"/futures/usdt/orders/{order_id}", signed=True)
+
+    async def cancel_all(self, symbol: str) -> None:
+        await self._request("DELETE", "/futures/usdt/orders", {"contract": to_gate(symbol)}, signed=True)
+
+    async def _to_order(self, o: dict[str, Any]) -> Order:
+        symbol = from_gate(o.get("contract", ""))
+        mult = await self._multiplier(symbol)
+        size = int(o.get("size") or 0)
+        left = int(o.get("left") or 0)
+        filled = abs(size) - abs(left)
+        if o.get("status") == "open":
+            status = "PARTIALLY_FILLED" if filled else "NEW"
+        else:
+            finish = o.get("finish_as")
+            status = "FILLED" if finish == "filled" else "EXPIRED" if finish == "ioc" else "CANCELED"
+        price = dec(o.get("price"))
+        text = o.get("text") or ""
+        return Order(
+            exchange=self.name,
+            symbol=symbol,
+            order_id=str(o.get("id", "")),
+            client_order_id=text[len(TEXT_PREFIX):] if text.startswith(TEXT_PREFIX) else "",
+            side="BUY" if size > 0 else "SELL",
+            type="MARKET" if price == 0 and o.get("tif") == "ioc" else "LIMIT",
+            status=status,
+            price=price,
+            qty=Decimal(abs(size)) * mult,
+            filled_qty=Decimal(filled) * mult,
+            avg_price=dec(o.get("fill_price")),
+            raw=o,
+        )
 
 
 def _market(symbol: str, item: dict[str, Any]) -> Market | None:

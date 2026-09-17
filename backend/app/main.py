@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import storage, tradelog
 from .auth import require_token
 from .config import get_settings
-from .exchanges import close_all, get_adapter
+from .exchanges import close_all, get_adapter, list_adapters
 from .network import current as current_network, guards_path, is_mainnet, journal_path
 from .journal import configure as configure_journal
 from .executor import stop_all
@@ -134,6 +134,8 @@ async def health() -> dict:
             else None
         ),
         "network": current_network(),
-        "binance": {"testnet": testnet, "keys": get_adapter("binance").has_credentials},
-        "aster": {"testnet": testnet, "keys": get_adapter("aster").has_credentials},
+        **{
+            name: {"testnet": testnet, "keys": get_adapter(name).has_credentials}
+            for name in list_adapters()
+        },
     }
