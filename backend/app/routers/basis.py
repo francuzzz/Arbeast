@@ -7,7 +7,8 @@ import time
 from fastapi import APIRouter, Query
 
 from ..basis import BUCKET_SEC, RETENTION_DAYS, collector, store_for
-from ..basis_analysis import MIN_Z, BasisRow, analyze
+from ..basis_analysis import ENTRY_Z, BasisRow, analyze
+from ..basis_history import collector as history_collector
 from ..exchanges.registry import list_adapters
 from ..network import current
 
@@ -32,20 +33,35 @@ def _status_json() -> dict:
         "exchanges": list(collector.exchanges),
         "bucketSec": BUCKET_SEC,
         "retentionDays": RETENTION_DAYS,
+        "history": {
+            "running": history_collector.status.running,
+            "busy": history_collector.status.busy,
+            "seriesTotal": history_collector.status.series_total,
+            "seriesReady": history_collector.status.series_ready,
+            "requests": history_collector.status.requests,
+            "lastCycleAt": history_collector.status.last_cycle_at,
+            "errors": history_collector.status.errors,
+        },
     }
 
 
 def _row_json(r: BasisRow) -> dict:
+    share = lambda v: _f(v * 100 if v is not None else None, 0)
     return {
         "symbol": r.symbol,
         "exchangeA": r.ex_a,
         "exchangeB": r.ex_b,
-        "buckets": r.buckets,
-        "coveragePct": _f(r.coverage * 100, 0),
+        "score": r.score,
+        "verdict": r.verdict,
+        "parts": {k: round(v, 2) for k, v in r.parts.items()},
+        "reasons": list(r.reasons),
+        "historyPoints": r.history_points,
+        "historySource": r.history_source,
         "baselinePct": _f(r.baseline_pct),
         "sigmaPct": _f(r.sigma_pct),
-        "p10Pct": _f(r.p10_pct),
-        "p90Pct": _f(r.p90_pct),
+        "nearZeroSharePct": share(r.near_zero_share),
+        "minPct": _f(r.min_pct),
+        "maxPct": _f(r.max_pct),
         "nowPct": _f(r.now_pct),
         "deviationPct": _f(r.deviation_pct),
         "z": _f(r.z, 2),
@@ -54,12 +70,21 @@ def _row_json(r: BasisRow) -> dict:
         "entryPct": _f(r.entry_pct),
         "exitCostPct": _f(r.exit_cost_pct),
         "edgePct": _f(r.edge_pct),
-        "spikesLikeNow": r.spikes_like_now,
-        "maxDeviationPct": _f(r.max_deviation_pct),
+        "episodes": r.episodes,
+        "revertedSharePct": share(r.reverted_share),
+        "medianHoldH": _f(r.median_hold_h, 1),
+        "worstHoldH": _f(r.worst_hold_h, 1),
+        "worstAdversePct": _f(r.worst_adverse_pct),
+        "likeNow": r.like_now,
+        "trades": r.trades,
+        "winSharePct": share(r.win_share),
+        "avgNetPct": _f(r.avg_net_pct),
+        "worstNetPct": _f(r.worst_net_pct),
         "carry7dPct": _f(r.carry_7d_pct),
         "carry30dPct": _f(r.carry_30d_pct),
-        "positiveShare30dPct": _f(r.positive_share_30d * 100 if r.positive_share_30d is not None else None, 0),
+        "positiveShare30dPct": share(r.positive_share_30d),
         "carryNowPct": _f(r.carry_now_pct),
+        "volumeUsd": _f(r.volume_usd, 0),
         "fundingOk": r.funding_ok,
         "spikeOk": r.spike_ok,
         "signal": r.signal,
@@ -71,32 +96,35 @@ async def status() -> dict:
     return _status_json()
 
 
+VERDICT_RANK = {"go": 3, "maybe": 2, "wait": 1, "no": 0}
+
+
 @router.get("/analyze")
 async def analyze_endpoint(
-    window: int = Query(default=7, ge=1, le=30),
     exchanges: str | None = Query(default=None, description="через запятую; пары бирж только из них"),
+    minScore: int = Query(default=0, ge=0, le=100),
     minZ: float = Query(default=0, ge=0),
-    signalsOnly: bool = False,
     fundingOnly: bool = False,
-    limit: int = Query(default=200, ge=1, le=1000),
+    minVolumeUsd: float = Query(default=0, ge=0),
+    limit: int = Query(default=200, ge=1, le=2000),
 ) -> dict:
-    rows = await analyze(window)
+    rows = await analyze()
     wanted = {e.strip() for e in exchanges.split(",")} if exchanges else set(list_adapters())
     picked = [
         r
         for r in rows
         if r.ex_a in wanted
         and r.ex_b in wanted
+        and r.score >= minScore
         and abs(r.z) >= minZ
-        and (not signalsOnly or r.signal)
         and (not fundingOnly or r.funding_ok)
+        and (r.volume_usd or 0) >= minVolumeUsd
     ]
     return {
         "status": _status_json(),
-        "window": window,
-        "minZ": MIN_Z,
+        "minZ": ENTRY_Z,
         "analyzed": len(rows),
-        "signals": sum(1 for r in rows if r.signal),
+        "verdicts": {v: sum(1 for r in rows if r.verdict == v) for v in VERDICT_RANK},
         "rows": [_row_json(r) for r in picked[:limit]],
     }
 
@@ -106,17 +134,28 @@ async def pair(
     symbol: str,
     a: str,
     b: str,
-    window: int = Query(default=7, ge=1, le=RETENTION_DAYS),
+    window: int = Query(default=30, ge=1, le=RETENTION_DAYS),
 ) -> dict:
-    """Корзины расхождения по паре — для графика."""
-    since = int(time.time()) - window * 86400
+    """Расхождение по паре для графика: по свечам за окно и по своим корзинам."""
     import asyncio
 
-    rows = await asyncio.to_thread(store_for(current()).pair, symbol.upper(), a, b, since)
+    from ..basis_analysis import divergence_series
+    from ..basis_history import store_for as history_store_for
+
+    symbol = symbol.upper()
+    since = int(time.time()) - window * 86400
+    network = current()
+    rows, closes = await asyncio.gather(
+        asyncio.to_thread(store_for(network).pair, symbol, a, b, since),
+        asyncio.to_thread(lambda: dict(history_store_for(network).all())),
+    )
+    ca, cb = closes.get((a, symbol)), closes.get((b, symbol))
+    candles = divergence_series(ca, cb) if ca is not None and cb is not None else []
     return {
-        "symbol": symbol.upper(),
+        "symbol": symbol,
         "exchangeA": a,
         "exchangeB": b,
+        "candles": [{"ts": ts, "pct": _f(v)} for ts, v in candles if ts >= since],
         "buckets": [
             {
                 "ts": r.ts,

@@ -170,6 +170,7 @@ DEFAULT_FEES = (Decimal("0.0002"), Decimal("0.0004"))
 BINANCE_BULK_PATHS = ("/fapi/v1/ticker/24hr", "/fapi/v1/ticker/bookTicker", "/fapi/v1/premiumIndex")
 # Пауза между страницами истории фандинга: лимиты на неё отдельные и жёсткие
 FUNDING_PAGE_PAUSE_SEC = 0.7
+KLINE_PAGE_PAUSE_SEC = 0.3
 
 
 def parse_balances(data: Any) -> dict[str, Decimal]:
@@ -324,6 +325,28 @@ class ExchangeAdapter(ABC):
             except (KeyError, TypeError, ValueError):
                 continue
         return parsed
+
+    async def closes_15m(self, symbol: str, since_ts: int) -> list[tuple[int, float]]:
+        """Цены закрытия 15-минутных свечей с `since_ts` (секунды): [(начало свечи, цена)]."""
+        import asyncio
+
+        out: dict[int, float] = {}
+        start = since_ts * 1000
+        while True:
+            data = await self.get_public(
+                "/fapi/v1/klines", {"symbol": symbol, "interval": "15m", "startTime": start, "limit": 1000}
+            )
+            batch = data if isinstance(data, list) else []
+            for k in batch:
+                try:
+                    out[int(k[0]) // 1000] = float(k[4])
+                except (IndexError, TypeError, ValueError):
+                    continue
+            if len(batch) < 1000:
+                break
+            start = int(batch[-1][0]) + 1
+            await asyncio.sleep(KLINE_PAGE_PAUSE_SEC)
+        return sorted(out.items())
 
     async def funding_interval(self, symbol: str) -> int:
         getter = getattr(self, "_funding_interval", None)

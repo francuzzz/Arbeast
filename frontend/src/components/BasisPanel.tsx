@@ -1,6 +1,5 @@
 import { memo, useMemo, useState } from "react";
 import {
-  Area,
   CartesianGrid,
   ComposedChart,
   Line,
@@ -11,27 +10,71 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { api, type BasisAnalysis, type BasisPairSeries, type BasisRow } from "../lib/api";
+import { api, type BasisAnalysis, type BasisPairSeries, type BasisRow, type BasisVerdict } from "../lib/api";
 import { usePolling } from "../hooks/usePolling";
 import { decimalInput, exLabel, fmtTime, signColor } from "../lib/format";
+import { DEFAULT_MIN_VOLUME_K, volumeFloorUsd } from "../lib/universe";
 
-/** Анализатор спредов: всплески расхождения сверх обычного уровня.
+/** Анализатор спредов: стоит ли входить в пару прямо сейчас.
  *
- * У пары на двух биржах расхождение цен бывает устойчивым — висит неделями.
- * Входить в него «на схождение» бессмысленно. Сделка здесь — на возврат
- * всплеска к обычному для пары уровню, и держать её стоит, только если
- * фандинг в сторону сделки всё это время платит нам.
+ * Оценка 0–100 складывается из всплеска над обычным для пары уровнем, того,
+ * как прошлые всплески возвращались (доля, скорость, насколько уходили
+ * дальше), бэктеста правила входа, фандинга в сторону сделки и ликвидности.
+ * Цвет — от красного «нет» до зелёного «входить».
  */
 
-const WINDOWS = [1, 3, 7, 14, 30];
 const EXCHANGES = ["binance", "aster", "bybit", "gate"];
-const C = { up: "#26a69a", down: "#ef5350", grid: "#22262e", axis: "#5c6470", zero: "#8b93a1", line: "#f0b90b", band: "#8b93a1" };
+const C = { grid: "#22262e", axis: "#5c6470", zero: "#8b93a1", line: "#f0b90b", band: "#8b93a1" };
+
+const VERDICT: Record<BasisVerdict, { label: string; hint: string }> = {
+  go: { label: "входить", hint: "всплеск большой, прошлые возвращались быстро и без глубоких уходов, бэктест в плюсе" },
+  maybe: { label: "можно", hint: "часть признаков хорошие, но есть оговорки — смотрите причины" },
+  wait: { label: "ждать", hint: "всплеск мал, не покрывает издержки, или история пары рискованная" },
+  no: { label: "нет", hint: "заходить незачем или опасно" },
+};
+
+const PART_LABELS: Record<string, string> = {
+  spike: "всплеск",
+  reverts: "возвраты",
+  speed: "скорость возврата",
+  tail: "уход после входа",
+  backtest: "бэктест",
+  funding: "фандинг",
+  liquidity: "ликвидность",
+};
+
+// Красный → жёлтый → зелёный: те же цвета, что у роста и падения в терминале
+const STOPS: [number, [number, number, number]][] = [
+  [0, [0xef, 0x53, 0x50]],
+  [50, [0xf0, 0xb9, 0x0b]],
+  [100, [0x26, 0xa6, 0x9a]],
+];
+
+export function scoreColor(score: number): string {
+  const s = Math.max(0, Math.min(100, score));
+  const i = s <= 50 ? 0 : 1;
+  const [x0, c0] = STOPS[i];
+  const [x1, c1] = STOPS[i + 1];
+  const t = (s - x0) / (x1 - x0);
+  const mix = c0.map((v, k) => Math.round(v + (c1[k] - v) * t));
+  return `rgb(${mix.join(",")})`;
+}
 
 const signed = (v: string | number | null | undefined, digits = 3) => {
   if (v === null || v === undefined) return "—";
   const x = typeof v === "number" ? v : parseFloat(v);
   if (!Number.isFinite(x)) return "—";
   return `${x > 0 ? "+" : ""}${x.toFixed(digits)}%`;
+};
+const hours = (v: string | null) => {
+  if (v === null) return "—";
+  const h = parseFloat(v);
+  return h < 1 ? `${Math.round(h * 60)} мин` : h < 48 ? `${h.toFixed(1)} ч` : `${(h / 24).toFixed(1)} дн`;
+};
+const usd = (v: string | null) => {
+  if (v === null) return "—";
+  const x = parseFloat(v);
+  return x >= 1e6 ? `$${(x / 1e6).toFixed(1)}M` : `$${Math.round(x / 1e3)}k`;
 };
 
 const tooltipStyle = {
@@ -45,50 +88,34 @@ const tooltipStyle = {
 const rowKey = (r: BasisRow) => `${r.symbol}:${r.exchangeA}:${r.exchangeB}`;
 
 export function BasisPanel() {
-  const [windowDays, setWindowDays] = useState(7);
   const [exchanges, setExchanges] = useState<string[]>(EXCHANGES);
-  const [minZ, setMinZ] = useState("2");
-  const [signalsOnly, setSignalsOnly] = useState(false);
+  const [minScore, setMinScore] = useState("40");
+  const [minVolumeK, setMinVolumeK] = useState(DEFAULT_MIN_VOLUME_K);
   const [fundingOnly, setFundingOnly] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
 
   const analysis = usePolling<BasisAnalysis>(
     () =>
       api.basisAnalyze({
-        window: windowDays,
         exchanges,
-        minZ: parseFloat(minZ) || 0,
-        signalsOnly,
+        minScore: parseInt(minScore) || 0,
+        minZ: 0,
         fundingOnly,
+        minVolumeUsd: volumeFloorUsd(minVolumeK),
       }),
     30000,
-    [windowDays, exchanges.join(","), minZ, signalsOnly, fundingOnly]
+    [exchanges.join(","), minScore, fundingOnly, minVolumeK]
   );
   const data = analysis.data;
   const rows = data?.rows ?? [];
   const st = data?.status;
   const selectedRow = rows.find((r) => rowKey(r) === selected) ?? null;
-
   const toggle = (ex: string) =>
     setExchanges((cur) => (cur.includes(ex) ? cur.filter((e) => e !== ex) : [...cur, ex]));
 
   return (
     <div className="flex flex-col">
       <div className="flex items-center gap-3 px-3 py-2 border-b border-bg-border text-xs flex-wrap">
-        <span className="flex items-center gap-1.5">
-          <span className="text-[11px] text-text-faint uppercase">окно</span>
-          {WINDOWS.map((w) => (
-            <button
-              key={w}
-              onClick={() => setWindowDays(w)}
-              className={`px-2 py-0.5 rounded border num ${
-                windowDays === w ? "border-accent text-accent" : "border-bg-border text-text-dim hover:text-text"
-              }`}
-            >
-              {w} дн
-            </button>
-          ))}
-        </span>
         <span className="flex items-center gap-1.5" title="пары бирж только из отмеченных">
           {EXCHANGES.map((ex) => (
             <label key={ex} className="flex items-center gap-1 text-text-dim">
@@ -97,32 +124,44 @@ export function BasisPanel() {
             </label>
           ))}
         </span>
-        <span className="flex items-center gap-1.5" title="насколько всплеск больше обычного разброса">
-          <span className="text-text-faint">всплеск от</span>
+        <span className="flex items-center gap-1.5">
+          <span className="text-text-faint">оценка от</span>
           <input
-            value={minZ}
-            onChange={(e) => setMinZ(decimalInput(e.target.value))}
+            value={minScore}
+            onChange={(e) => setMinScore(decimalInput(e.target.value))}
             className="w-10 bg-bg-raised border border-bg-border rounded px-2 py-0.5 num"
+            inputMode="numeric"
+          />
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="text-text-faint">объём от $</span>
+          <input
+            value={minVolumeK}
+            onChange={(e) => setMinVolumeK(decimalInput(e.target.value))}
+            title="суточный объём на более тонкой бирже, тысяч долларов"
+            className="w-14 bg-bg-raised border border-bg-border rounded px-2 py-0.5 num"
             inputMode="decimal"
           />
-          <span className="text-text-faint">σ</span>
+          <span className="text-text-faint">тыс</span>
         </span>
         <label className="flex items-center gap-1 text-text-dim" title="фандинг в сторону сделки платит нам за 7 и 30 дней">
           <input type="checkbox" checked={fundingOnly} onChange={(e) => setFundingOnly(e.target.checked)} />
           фандинг за нас
         </label>
-        <label
-          className="flex items-center gap-1 text-text-dim"
-          title={`всплеск от ${data?.minZ ?? 3}σ с запасом после комиссий и фандинг за нас`}
-        >
-          <input type="checkbox" checked={signalsOnly} onChange={(e) => setSignalsOnly(e.target.checked)} />
-          только сигналы
-        </label>
+        {data && (
+          <span className="flex items-center gap-1.5">
+            {(["go", "maybe", "wait", "no"] as BasisVerdict[]).map((v) => (
+              <span key={v} className="num" style={{ color: scoreColor(v === "go" ? 85 : v === "maybe" ? 62 : v === "wait" ? 47 : 15) }}>
+                {VERDICT[v].label} {data.verdicts[v] ?? 0}
+              </span>
+            ))}
+          </span>
+        )}
         <span className="ml-auto text-[11px] text-text-faint">
           {st
-            ? `замер ${st.lastSampleAt ? fmtTime(st.lastSampleAt * 1000) : "—"} · пар бирж ${st.pairs} · корзин записано ${
-                st.bucketsWritten
-              } · сигналов ${data?.signals ?? 0} из ${data?.analyzed ?? 0}`
+            ? `замер ${st.lastSampleAt ? fmtTime(st.lastSampleAt * 1000) : "—"} · пар бирж ${st.pairs} · свечи ${
+                st.history.seriesReady
+              }/${st.history.seriesTotal}${st.history.busy ? " догружаю…" : ""}`
             : analysis.loading
               ? "загружаю…"
               : ""}
@@ -133,52 +172,40 @@ export function BasisPanel() {
         </span>
       </div>
 
-      {selectedRow && (
-        <BasisPairChart row={selectedRow} window={windowDays} onClose={() => setSelected(null)} />
-      )}
+      {selectedRow && <BasisPairDetails row={selectedRow} onClose={() => setSelected(null)} />}
 
       <div className="overflow-x-auto">
         <table className="w-full text-xs">
           <thead>
             <tr className="text-text-faint text-left border-b border-bg-border">
-              <th className="font-normal px-3 py-1.5">Пара</th>
-              <th className="font-normal py-1.5">Биржи A · B</th>
-              <th className="font-normal py-1.5 text-right" title="обычное расхождение A − B: медиана за окно">
-                Обычно
-              </th>
-              <th className="font-normal py-1.5 text-right" title="расхождение A − B сейчас">
-                Сейчас
+              <th className="font-normal px-3 py-1.5">Оценка</th>
+              <th className="font-normal py-1.5">Пара</th>
+              <th className="font-normal py-1.5">Лонг → шорт</th>
+              <th className="font-normal py-1.5 text-right" title="обычное расхождение A − B за 30 дней → сейчас">
+                Обычно → сейчас
               </th>
               <th className="font-normal py-1.5 text-right" title="сейчас минус обычно; в скобках — в сигмах разброса">
                 Всплеск
               </th>
-              <th className="font-normal py-1.5" title="сделка на возврат к обычному уровню">
-                Лонг → шорт
-              </th>
-              <th className="font-normal py-1.5 text-right" title="спред входа в эту сторону сейчас по лучшим ценам">
-                Вход
-              </th>
-              <th
-                className="font-normal py-1.5 text-right"
-                title="всплеск минус комиссии круга и два перехода через спред — что остаётся при возврате к обычному"
-              >
+              <th className="font-normal py-1.5 text-right" title="всплеск минус комиссии круга и два перехода через спред">
                 Запас
               </th>
-              <th className="font-normal py-1.5 text-right" title="сколько 15-минутных корзин за окно было с таким же или большим всплеском">
-                Так бывало
+              <th className="font-normal py-1.5 text-right" title="всплесков от 3σ в эту сторону за 30 дней и сколько из них вернулись к обычному уровню за двое суток">
+                Возвраты
               </th>
-              <th className="font-normal py-1.5 text-right" title="фандинг позиции в сутки за 7 дней">
-                Фанд. 7д
+              <th className="font-normal py-1.5 text-right" title="медианное время возврата к обычному уровню">
+                За сколько
+              </th>
+              <th className="font-normal py-1.5 text-right" title="насколько расхождение уходило дальше после входа — худший случай">
+                Уходило ещё
+              </th>
+              <th className="font-normal py-1.5 text-right" title="правило «вошли на 3σ — вышли при возврате или через 2 суток» с комиссиями и фандингом: доля сделок в плюс и средний итог">
+                Бэктест
               </th>
               <th className="font-normal py-1.5 text-right" title="фандинг позиции в сутки за 30 дней; в скобках — доля дней в плюс">
-                Фанд. 30д
+                Фандинг 30д
               </th>
-              <th className="font-normal py-1.5 text-right" title="по текущим ставкам, в сутки">
-                Сейчас
-              </th>
-              <th className="font-normal py-1.5 text-right px-3" title="доля окна, покрытая историей">
-                История
-              </th>
+              <th className="font-normal py-1.5 text-right px-3">Объём</th>
             </tr>
           </thead>
           <tbody>
@@ -187,16 +214,16 @@ export function BasisPanel() {
                 key={rowKey(r)}
                 row={r}
                 selected={rowKey(r) === selected}
-                onSelect={() => setSelected(rowKey(r))}
+                onSelect={() => setSelected(rowKey(r) === selected ? null : rowKey(r))}
               />
             ))}
             {rows.length === 0 && (
               <tr>
-                <td colSpan={13} className="px-3 py-6 text-center text-text-faint">
+                <td colSpan={12} className="px-3 py-6 text-center text-text-faint">
                   {analysis.error
                     ? analysis.error
-                    : st && st.bucketsWritten === 0 && data?.analyzed === 0
-                      ? "история спредов копится: первая корзина пишется через 15 минут, обычный уровень становится надёжным через сутки-другие"
+                    : st && st.history.seriesReady === 0
+                      ? "качаю свечи за 30 дней по всем биржам — первый проход минут десять-пятнадцать"
                       : analysis.loading
                         ? "считаю…"
                         : "под фильтры ничего не подходит"}
@@ -210,6 +237,29 @@ export function BasisPanel() {
   );
 }
 
+function ScoreBadge({ row }: { row: BasisRow }) {
+  const color = scoreColor(row.score);
+  const breakdown = Object.entries(row.parts)
+    .map(([k, v]) => `${PART_LABELS[k] ?? k}: ${Math.round(v * 100)}`)
+    .join("\n");
+  return (
+    <div
+      className="flex items-center gap-2"
+      title={`${VERDICT[row.verdict].hint}\n\n${breakdown}${row.reasons.length ? `\n\n${row.reasons.join("\n")}` : ""}`}
+    >
+      <div className="w-14 h-1.5 rounded-full bg-bg-border overflow-hidden">
+        <div className="h-full rounded-full" style={{ width: `${row.score}%`, background: color }} />
+      </div>
+      <span className="num font-medium w-6 text-right" style={{ color }}>
+        {row.score}
+      </span>
+      <span className="text-[10px]" style={{ color }}>
+        {VERDICT[row.verdict].label}
+      </span>
+    </div>
+  );
+}
+
 function BasisRowView({ row: r, selected, onSelect }: { row: BasisRow; selected: boolean; onSelect: () => void }) {
   const z = parseFloat(r.z);
   return (
@@ -217,135 +267,158 @@ function BasisRowView({ row: r, selected, onSelect }: { row: BasisRow; selected:
       onClick={onSelect}
       className={`border-b border-bg-border/50 cursor-pointer hover:bg-bg-raised/50 ${selected ? "bg-bg-raised/70" : ""}`}
     >
-      <td className="px-3 py-1.5 font-medium">
-        {r.symbol}
-        {r.signal && <span className="text-up text-[10px] ml-1.5 font-normal">сигнал</span>}
+      <td className="px-3 py-1.5">
+        <ScoreBadge row={r} />
       </td>
-      <td className="py-1.5 text-text-dim">
-        {exLabel(r.exchangeA)} · {exLabel(r.exchangeB)}
-      </td>
-      <td className="py-1.5 text-right num text-text-dim">{signed(r.baselinePct)}</td>
-      <td className="py-1.5 text-right num">{signed(r.nowPct)}</td>
-      <td className={`py-1.5 text-right num ${Math.abs(z) >= 3 ? "text-accent font-medium" : "text-text-dim"}`}>
-        {signed(r.deviationPct)} <span className="text-text-faint">({z.toFixed(1)}σ)</span>
+      <td className="py-1.5">
+        <span className="font-medium">{r.symbol}</span>
+        <span className="text-text-faint ml-1.5">
+          {exLabel(r.exchangeA)}·{exLabel(r.exchangeB)}
+        </span>
       </td>
       <td className="py-1.5 text-text-dim">
         {exLabel(r.longExchange)} → {exLabel(r.shortExchange)}
       </td>
-      <td className={`py-1.5 text-right num ${signColor(r.entryPct)}`}>{signed(r.entryPct)}</td>
-      <td className={`py-1.5 text-right num font-medium ${signColor(r.edgePct)}`}>{signed(r.edgePct)}</td>
-      <td className="py-1.5 text-right num text-text-faint">{r.spikesLikeNow}</td>
-      <td className={`py-1.5 text-right num ${signColor(r.carry7dPct ?? "0")}`}>{signed(r.carry7dPct, 4)}</td>
+      <td className="py-1.5 text-right num text-text-dim">
+        {signed(r.baselinePct, 2)} → <span className="text-text">{signed(r.nowPct, 2)}</span>
+      </td>
+      <td className={`py-1.5 text-right num ${Math.abs(z) >= 3 ? "text-accent font-medium" : "text-text-dim"}`}>
+        {signed(r.deviationPct, 2)} <span className="text-text-faint">({z.toFixed(1)}σ)</span>
+      </td>
+      <td className={`py-1.5 text-right num font-medium ${signColor(r.edgePct)}`}>{signed(r.edgePct, 2)}</td>
+      <td className="py-1.5 text-right num text-text-dim">
+        {r.episodes === 0 ? "—" : `${r.revertedSharePct}% из ${r.episodes}`}
+      </td>
+      <td className="py-1.5 text-right num text-text-dim">{hours(r.medianHoldH)}</td>
+      <td className="py-1.5 text-right num text-text-dim">{r.worstAdversePct === null ? "—" : `${parseFloat(r.worstAdversePct).toFixed(2)}%`}</td>
+      <td className="py-1.5 text-right num">
+        {r.trades < 3 ? (
+          <span className="text-text-faint">мало</span>
+        ) : (
+          <>
+            <span className="text-text-dim">{r.winSharePct}%</span>{" "}
+            <span className={signColor(r.avgNetPct ?? "0")}>{signed(r.avgNetPct, 2)}</span>
+          </>
+        )}
+      </td>
       <td className={`py-1.5 text-right num ${signColor(r.carry30dPct ?? "0")}`}>
         {signed(r.carry30dPct, 4)}
         {r.positiveShare30dPct !== null && <span className="text-text-faint"> ({r.positiveShare30dPct}%)</span>}
       </td>
-      <td className={`py-1.5 text-right num ${signColor(r.carryNowPct ?? "0")}`}>{signed(r.carryNowPct, 4)}</td>
-      <td className="py-1.5 text-right num text-text-faint px-3">{r.coveragePct}%</td>
+      <td className="py-1.5 text-right num text-text-faint px-3">{usd(r.volumeUsd)}</td>
     </tr>
   );
 }
 
 interface Point {
   ts: number;
-  mid: number;
-  band: [number, number];
+  pct: number;
 }
 
-const BasisPairChart = memo(function BasisPairChart({
-  row,
-  window,
-  onClose,
-}: {
-  row: BasisRow;
-  window: number;
-  onClose: () => void;
-}) {
+const BasisPairDetails = memo(function BasisPairDetails({ row, onClose }: { row: BasisRow; onClose: () => void }) {
   const series = usePolling<BasisPairSeries>(
-    () => api.basisPair({ symbol: row.symbol, a: row.exchangeA, b: row.exchangeB, window }),
-    60000,
-    [row.symbol, row.exchangeA, row.exchangeB, window]
+    () => api.basisPair({ symbol: row.symbol, a: row.exchangeA, b: row.exchangeB, window: 30 }),
+    300000,
+    [row.symbol, row.exchangeA, row.exchangeB]
   );
   const points = useMemo<Point[]>(
-    () =>
-      (series.data?.buckets ?? []).map((b) => ({
-        ts: b.ts * 1000,
-        mid: parseFloat(b.midPct),
-        band: [parseFloat(b.minPct), parseFloat(b.maxPct)],
-      })),
+    () => (series.data?.candles ?? []).map((c) => ({ ts: c.ts * 1000, pct: parseFloat(c.pct) })),
     [series.data]
   );
   const baseline = parseFloat(row.baselinePct);
   const sigma = parseFloat(row.sigmaPct);
+  const color = scoreColor(row.score);
 
   return (
     <div className="border-b border-bg-border px-3 py-2 bg-bg-raised/20">
-      <div className="flex items-center gap-3 text-xs flex-wrap mb-1">
+      <div className="flex items-center gap-3 text-xs flex-wrap mb-2">
         <span className="font-medium text-sm">{row.symbol}</span>
         <span className="text-text-dim">
           {exLabel(row.exchangeA)} − {exLabel(row.exchangeB)}
         </span>
-        <span className="text-text-faint num">
-          обычно <span className="text-text">{signed(row.baselinePct)}</span> · сейчас{" "}
-          <span className="text-text">{signed(row.nowPct)}</span> · всплеск{" "}
-          <span className="text-accent">
-            {signed(row.deviationPct)} ({parseFloat(row.z).toFixed(1)}σ)
-          </span>{" "}
-          · сделка лонг {exLabel(row.longExchange)} / шорт {exLabel(row.shortExchange)} · запас{" "}
-          <span className={signColor(row.edgePct)}>{signed(row.edgePct)}</span>
+        <span className="num font-medium" style={{ color }}>
+          {row.score} · {VERDICT[row.verdict].label}
+        </span>
+        <span className="text-text-faint">
+          сделка: лонг {exLabel(row.longExchange)}, шорт {exLabel(row.shortExchange)} · вход сейчас{" "}
+          <span className={signColor(row.entryPct)}>{signed(row.entryPct, 2)}</span> · запас{" "}
+          <span className={signColor(row.edgePct)}>{signed(row.edgePct, 2)}</span>
         </span>
         <button onClick={onClose} className="ml-auto text-text-faint hover:text-text" aria-label="закрыть">
           ✕
         </button>
       </div>
-      {points.length === 0 ? (
-        <div className="py-6 text-center text-xs text-text-faint">
-          {series.loading ? "загружаю…" : "истории по паре пока нет"}
+
+      <div className="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-4">
+        <div className="text-xs space-y-1.5">
+          {Object.entries(row.parts).map(([k, v]) => (
+            <div key={k} className="flex items-center gap-2">
+              <span className="w-32 text-text-dim">{PART_LABELS[k] ?? k}</span>
+              <div className="flex-1 h-1.5 rounded-full bg-bg-border overflow-hidden">
+                <div className="h-full rounded-full" style={{ width: `${v * 100}%`, background: scoreColor(v * 100) }} />
+              </div>
+              <span className="num w-7 text-right text-text-faint">{Math.round(v * 100)}</span>
+            </div>
+          ))}
+          {row.reasons.length > 0 && (
+            <ul className="pt-1 text-[11px] text-down space-y-0.5">
+              {row.reasons.map((r) => (
+                <li key={r}>· {r}</li>
+              ))}
+            </ul>
+          )}
+          <div className="pt-1 text-[11px] text-text-faint leading-relaxed num">
+            за 30 дней: от {signed(row.minPct, 2)} до {signed(row.maxPct, 2)}, у нуля {row.nearZeroSharePct}% времени ·
+            всплесков как сейчас и больше: {row.likeNow} · дольше всего держали {hours(row.worstHoldH)} · худшая сделка{" "}
+            {signed(row.worstNetPct, 2)} · фандинг сейчас {signed(row.carryNowPct, 4)} в сутки
+            {row.historySource !== "candles" && " · свечей ещё нет, статистика по своим корзинам"}
+          </div>
         </div>
-      ) : (
-        <div className="h-56">
-          <ResponsiveContainer width="100%" height="100%">
-            <ComposedChart data={points} margin={{ top: 4, right: 8, bottom: 0, left: 0 }}>
-              <CartesianGrid stroke={C.grid} vertical={false} />
-              <XAxis
-                dataKey="ts"
-                type="number"
-                domain={["dataMin", "dataMax"]}
-                tickFormatter={(ms) =>
-                  new Date(ms).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })
-                }
-                stroke={C.axis}
-                fontSize={10}
-              />
-              <YAxis stroke={C.axis} fontSize={10} width={52} tickFormatter={(v) => `${v.toFixed(2)}%`} domain={["auto", "auto"]} />
-              <ReferenceArea y1={baseline - 3 * sigma} y2={baseline + 3 * sigma} fill={C.band} fillOpacity={0.08} />
-              <ReferenceLine y={baseline} stroke={C.zero} strokeDasharray="4 3" />
-              <ReferenceLine y={0} stroke={C.grid} />
-              <Area dataKey="band" stroke="none" fill={C.line} fillOpacity={0.18} isAnimationActive={false} />
-              <Line dataKey="mid" stroke={C.line} dot={false} strokeWidth={1.2} isAnimationActive={false} />
-              <Tooltip
-                content={({ payload }) => {
-                  const p = payload?.[0]?.payload as Point | undefined;
-                  if (!p) return null;
-                  return (
-                    <div style={tooltipStyle} className="px-2 py-1.5 num">
-                      <div className="text-text-dim mb-0.5">{new Date(p.ts).toLocaleString("ru-RU")}</div>
-                      <div>среднее {signed(p.mid)}</div>
-                      <div className="text-text-dim">
-                        от {signed(p.band[0])} до {signed(p.band[1])}
+
+        {points.length === 0 ? (
+          <div className="py-6 text-center text-xs text-text-faint">
+            {series.loading ? "загружаю…" : "свечей по паре пока нет"}
+          </div>
+        ) : (
+          <div className="h-56">
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={points} margin={{ top: 4, right: 8, bottom: 0, left: 0 }}>
+                <CartesianGrid stroke={C.grid} vertical={false} />
+                <XAxis
+                  dataKey="ts"
+                  type="number"
+                  domain={["dataMin", "dataMax"]}
+                  tickFormatter={(ms) => new Date(ms).toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" })}
+                  stroke={C.axis}
+                  fontSize={10}
+                />
+                <YAxis stroke={C.axis} fontSize={10} width={52} tickFormatter={(v) => `${v.toFixed(1)}%`} domain={["auto", "auto"]} />
+                <ReferenceArea y1={baseline - 3 * sigma} y2={baseline + 3 * sigma} fill={C.band} fillOpacity={0.1} />
+                <ReferenceLine y={baseline} stroke={C.zero} strokeDasharray="4 3" />
+                <ReferenceLine y={parseFloat(row.nowPct)} stroke={color} strokeDasharray="2 2" />
+                <Line dataKey="pct" stroke={C.line} dot={false} strokeWidth={1} isAnimationActive={false} />
+                <Tooltip
+                  content={({ payload }) => {
+                    const p = payload?.[0]?.payload as Point | undefined;
+                    if (!p) return null;
+                    return (
+                      <div style={tooltipStyle} className="px-2 py-1.5 num">
+                        <div className="text-text-dim mb-0.5">{new Date(p.ts).toLocaleString("ru-RU")}</div>
+                        <div>расхождение {signed(p.pct, 3)}</div>
+                        <div className="text-text-dim">от обычного {signed(p.pct - baseline, 3)}</div>
                       </div>
-                      <div className="text-text-dim">от обычного {signed(p.mid - baseline)}</div>
-                    </div>
-                  );
-                }}
-              />
-            </ComposedChart>
-          </ResponsiveContainer>
-        </div>
-      )}
+                    );
+                  }}
+                />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+        )}
+      </div>
       <div className="text-[11px] text-text-faint mt-1">
-        Линия — среднее расхождение за 15 минут, заливка — его размах внутри корзины. Пунктир — обычный уровень, серая
-        полоса — ±3σ разброса. Сделка — на возврат к пунктиру; держать её стоит, пока фандинг в сторону сделки платит.
+        Линия — расхождение цен закрытия 15-минутных свечей за 30 дней. Пунктир — обычный уровень, серая полоса — ±3σ,
+        цветной пунктир — сейчас. Сделка — на возврат к обычному уровню. Цена свечи — последняя сделка, а не стакан: вход
+        считается по живым лучшим ценам.
       </div>
     </div>
   );

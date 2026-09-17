@@ -513,19 +513,35 @@ export interface BasisStatus {
   exchanges: string[];
   bucketSec: number;
   retentionDays: number;
+  history: {
+    running: boolean;
+    busy: boolean;
+    seriesTotal: number;
+    seriesReady: number;
+    requests: number;
+    lastCycleAt: number | null;
+    errors: Record<string, string>;
+  };
 }
 
-// Всплеск расхождения сверх обычного уровня по паре на паре бирж
+export type BasisVerdict = "go" | "maybe" | "wait" | "no";
+
+// Оценка пары на паре бирж: стоит ли входить в спред сейчас
 export interface BasisRow {
   symbol: string;
   exchangeA: string;
   exchangeB: string;
-  buckets: number;
-  coveragePct: string;
+  score: number;
+  verdict: BasisVerdict;
+  parts: Record<string, number>;
+  reasons: string[];
+  historyPoints: number;
+  historySource: "candles" | "buckets";
   baselinePct: string;
   sigmaPct: string;
-  p10Pct: string;
-  p90Pct: string;
+  nearZeroSharePct: string;
+  minPct: string;
+  maxPct: string;
   nowPct: string;
   deviationPct: string;
   z: string;
@@ -534,12 +550,21 @@ export interface BasisRow {
   entryPct: string;
   exitCostPct: string;
   edgePct: string;
-  spikesLikeNow: number;
-  maxDeviationPct: string;
+  episodes: number;
+  revertedSharePct: string | null;
+  medianHoldH: string | null;
+  worstHoldH: string | null;
+  worstAdversePct: string | null;
+  likeNow: number;
+  trades: number;
+  winSharePct: string | null;
+  avgNetPct: string | null;
+  worstNetPct: string | null;
   carry7dPct: string | null;
   carry30dPct: string | null;
   positiveShare30dPct: string | null;
   carryNowPct: string | null;
+  volumeUsd: string | null;
   fundingOk: boolean;
   spikeOk: boolean;
   signal: boolean;
@@ -547,28 +572,18 @@ export interface BasisRow {
 
 export interface BasisAnalysis {
   status: BasisStatus;
-  window: number;
   minZ: number;
   analyzed: number;
-  signals: number;
+  verdicts: Record<BasisVerdict, number>;
   rows: BasisRow[];
-}
-
-export interface BasisBucket {
-  ts: number;
-  midPct: string;
-  minPct: string;
-  maxPct: string;
-  longAMaxPct: string;
-  longBMaxPct: string;
-  exitPct: string;
 }
 
 export interface BasisPairSeries {
   symbol: string;
   exchangeA: string;
   exchangeB: string;
-  buckets: BasisBucket[];
+  candles: { ts: number; pct: string }[];
+  buckets: { ts: number; midPct: string; minPct: string; maxPct: string }[];
 }
 
 export interface FundingFarm {
@@ -913,19 +928,13 @@ export const api = {
     });
     return request<FundingFarm>(`/funding/farm?${q.toString()}`);
   },
-  basisAnalyze: (p: {
-    window: number;
-    exchanges: string[];
-    minZ: number;
-    signalsOnly: boolean;
-    fundingOnly: boolean;
-  }) => {
+  basisAnalyze: (p: { exchanges: string[]; minScore: number; minZ: number; fundingOnly: boolean; minVolumeUsd: string }) => {
     const q = new URLSearchParams({
-      window: String(p.window),
       exchanges: p.exchanges.join(","),
+      minScore: String(p.minScore),
       minZ: String(p.minZ),
-      signalsOnly: String(p.signalsOnly),
       fundingOnly: String(p.fundingOnly),
+      minVolumeUsd: p.minVolumeUsd,
     });
     return request<BasisAnalysis>(`/basis/analyze?${q.toString()}`);
   },

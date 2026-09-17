@@ -159,6 +159,32 @@ class BybitFutures(DataOnlyAdapter):
             for s, i in (await self.bulk_tickers()).items()
         ]
 
+    async def closes_15m(self, symbol: str, since_ts: int) -> list[tuple[int, float]]:
+        # Свечи отдаются от новых к старым, до 1000 за запрос — листаем назад по
+        # end. С заданным start Bybit отдаёт первые 1000 свечей окна, а не
+        # последние, поэтому начало окна отсекаем сами
+        out: dict[int, float] = {}
+        end: int | None = None
+        while True:
+            result = await self._request(
+                "GET", "/v5/market/kline",
+                {"category": "linear", "symbol": symbol, "interval": "15", "limit": 1000, "end": end},
+            )
+            batch = result.get("list", [])
+            for k in batch:
+                try:
+                    out[int(k[0]) // 1000] = float(k[4])
+                except (IndexError, TypeError, ValueError):
+                    continue
+            if len(batch) < 1000:
+                break
+            oldest = min(int(k[0]) for k in batch)
+            if oldest // 1000 <= since_ts:
+                break
+            end = oldest - 1
+            await asyncio.sleep(HISTORY_PAUSE_SEC)
+        return sorted((t, c) for t, c in out.items() if t >= since_ts)
+
     async def funding_history(self, symbol: str, since_ms: int) -> list[tuple[int, float]]:
         rows: list[tuple[int, float]] = []
         end: int | None = None

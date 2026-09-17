@@ -16,6 +16,7 @@ from .alerts import stop_all as stop_alerts
 from .hunter import reconcile_rounds, stop_all as stop_hunters
 from .protection import configure_store as configure_guard_store, restore_guards, stop_all as stop_guards
 from .basis import collector as basis_collector
+from .basis_history import collector as history_collector
 from .funding_farm import collector as funding_collector
 from .routers import (
     basis,
@@ -57,7 +58,10 @@ async def lifespan(app: FastAPI):
     funding_collector.start()
     # История спредов между всеми биржами — для анализатора всплесков
     basis_collector.start()
+    # Свечи за 30 дней — чтобы статистика пар была сразу, а не через месяц
+    history_collector.start()
     yield
+    await history_collector.stop()
     await basis_collector.stop()
     await funding_collector.stop()
     from .prescreen import stop_all as stop_prescreens

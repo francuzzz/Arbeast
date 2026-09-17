@@ -1,88 +1,165 @@
-"""Анализатор спредов: всплеск сверх обычного уровня и фандинг в сторону сделки.
+"""Анализатор спредов: стоит ли входить в пару прямо сейчас.
 
-Для каждой пары на каждой паре бирж по истории корзин (см. basis):
+По каждой паре на каждой паре бирж считается оценка от 0 до 100 — индикатор
+«входить / можно / ждать / нет». Оценка складывается из признаков, каждый
+из которых отвечает на свой вопрос:
 
-* **обычный уровень** — медиана среднего расхождения за окно. У пары, где
-  перекос висит неделями, это не ноль: LSKUSDT держался на Bybit на 3.5% выше;
-* **разброс** — медианное отклонение от уровня, пересчитанное в сигму
-  (×1.4826). Медиана, а не среднее: сами всплески не должны раздувать норму,
-  иначе они перестают быть всплесками;
-* **всплеск** — насколько текущее расхождение ушло от уровня, в процентах и в
-  сигмах. Сделка — на возврат к уровню: дорогую сейчас биржу шортим, дешёвую
-  покупаем;
-* **запас** — всплеск минус комиссии круга и два перехода через спред (вход и
-  выход). Это то, что остаётся, если расхождение вернётся к обычному уровню;
-* **фандинг в сторону сделки** — сколько в сутки получает такая позиция: шорт
-  получает ставку своей биржи, лонг платит ставку своей. За 7 и 30 дней и доля
-  дней в плюс. Позиция может ждать возврата долго, и держать её стоит, только
-  если всё это время за неё платят.
+* **всплеск** — насколько расхождение сейчас ушло от обычного для пары уровня,
+  в сигмах разброса. Обычный уровень — медиана за 30 дней, а не ноль: у пары,
+  где перекос держится неделями, вход «на схождение к нулю» не случится;
+* **возвраты** — какая доля прошлых всплесков от 3σ в ту же сторону вернулась
+  к обычному уровню за двое суток;
+* **скорость** — медианное время возврата: чем дольше держать, тем больше
+  риск и фандинг;
+* **хвост** — насколько расхождение уходило дальше после входа, против
+  нынешнего всплеска. LSKUSDT за месяц уходил на 12% после входа на 3σ.
+  Уходило втрое дальше всплеска — оценка не выше «ждать», как и у пары,
+  возвращавшейся реже чем в половине случаев;
+* **бэктест** — правило «вошли на 3σ, вышли при возврате или через двое
+  суток» на истории пары, с комиссиями, двумя переходами через спред и
+  фандингом за время удержания: доля сделок в плюс и средний итог;
+* **фандинг** — сколько в сутки платят позиции в сторону сделки за 30 дней;
+* **ликвидность** — объём на более тонкой бирже.
 
-Сигнал — когда сходится всё: всплеск не меньше `MIN_Z` сигм, запас
-положительный, фандинг в сторону сделки положительный за оба окна и в плюс
-большую часть дней.
+Запас — всплеск минус комиссии и два перехода через спред. Если его нет,
+оценка не поднимается выше «ждать»: заходить нечем, как бы хороша ни была
+пара.
+
+История — 15-минутные свечи за 30 дней (см. basis_history), сейчас — живые
+лучшие цены (см. basis). Пока свечей по паре нет, уровень и разброс берутся из
+своих корзин, а статистика возвратов пустая, и оценка осторожная.
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from statistics import median
 
-from .basis import BUCKET_SEC, BucketRow, Key, Sample, collector, store_for
+from .basis import BucketRow, Key, Sample, collector, store_for
+from .basis_history import Closes, aligned
+from .basis_history import store_for as history_store_for
 from .exchanges.base import DEFAULT_FEES
 from .funding_farm import DAY_MS, Row, _daily, intervals
 from .funding_farm import store_for as funding_store_for
 
-# Комиссии круга по типовой ставке тейкера: четыре сделки
 ROUND_FEE_PCT = float(DEFAULT_FEES[1] * 4 * 100)
 MAD_TO_SIGMA = 1.4826
-# Разброс не ниже этого: у пары, где расхождение стоит как вкопанное, сигма
-# почти ноль, и любое движение на тик выглядело бы всплеском в десятки сигм
 MIN_SIGMA_PCT = 0.02
-MIN_Z = 3.0
+ENTRY_Z = 3.0
+REVERT_Z = 0.5
+MAX_HOLD_H = 48.0
+NEAR_ZERO_PCT = 0.2
+# Истории меньше этого — уровень и разброс по свечам ненадёжны
+MIN_HISTORY_POINTS = 96 * 2
 MIN_POSITIVE_SHARE = 0.6
-# Корзин должно быть хотя бы столько от окна, иначе уровень ненадёжен
-MIN_COVERAGE = 0.5
 CACHE_SEC = 60.0
+
+# Вес признаков в оценке
+WEIGHTS = {
+    "spike": 0.20,
+    "reverts": 0.20,
+    "speed": 0.10,
+    "tail": 0.15,
+    "backtest": 0.15,
+    "funding": 0.10,
+    "liquidity": 0.10,
+}
+# Признак, по которому данных нет, — не нейтральный, а осторожный
+UNKNOWN = 0.3
+
+
+def clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return max(lo, min(hi, x))
 
 
 @dataclass(frozen=True)
-class BasisRow:
-    symbol: str
-    ex_a: str
-    ex_b: str
-    buckets: int
-    coverage: float
-    baseline_pct: float          # обычное расхождение A − B
-    sigma_pct: float
-    p10_pct: float
-    p90_pct: float
-    now_pct: float               # расхождение сейчас
-    deviation_pct: float         # сейчас минус обычное
-    z: float
-    long_exchange: str           # сделка на возврат к обычному уровню
-    short_exchange: str
-    entry_pct: float             # спред входа в эту сторону сейчас, по лучшим ценам
-    exit_cost_pct: float
-    edge_pct: float              # |всплеск| − комиссии − два перехода
-    spikes_like_now: int         # корзин за окно с всплеском не меньше нынешнего
-    max_deviation_pct: float     # самый большой всплеск в эту сторону за окно
-    carry_7d_pct: float | None   # фандинг в сторону сделки, в сутки
-    carry_30d_pct: float | None
-    positive_share_30d: float | None
-    carry_now_pct: float | None  # по текущим ставкам, в сутки
-    funding_ok: bool
-    spike_ok: bool
+class Episode:
+    sign: int                  # +1 — A дороже обычного, −1 — дешевле
+    start_ts: int
+    entry_dev: float           # отклонение от уровня на входе, по модулю
+    peak_dev: float            # самое дальнее за эпизод, по модулю
+    exit_dev: float            # на выходе, со знаком эпизода (меньше — лучше)
+    hold_h: float
+    reverted: bool             # вернулся к уровню, а не вышел по времени
 
     @property
-    def signal(self) -> bool:
-        return self.funding_ok and self.spike_ok
+    def adverse(self) -> float:
+        return self.peak_dev - self.entry_dev
+
+    @property
+    def gross(self) -> float:
+        """Сколько расхождения забрала сделка, до издержек."""
+        return self.entry_dev - self.exit_dev
 
 
-def _quantile(values: list[float], q: float) -> float:
-    ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, max(0, int(q * (len(ordered) - 1))))]
+@dataclass(frozen=True)
+class PairStats:
+    points: int
+    baseline: float
+    sigma: float
+    near_zero_share: float
+    minimum: float
+    maximum: float
+    episodes: tuple[Episode, ...]
+
+
+def episodes(series: list[tuple[int, float]], baseline: float, sigma: float,
+             entry_z: float = ENTRY_Z, revert_z: float = REVERT_Z, max_hold_h: float = MAX_HOLD_H) -> list[Episode]:
+    """Эпизоды «вошли на entry_z σ — вышли при возврате к уровню или по времени»."""
+    out: list[Episode] = []
+    i, n = 0, len(series)
+    max_steps = int(max_hold_h * 3600 / 900)
+    while i < n:
+        ts, value = series[i]
+        dev = value - baseline
+        if abs(dev) < entry_z * sigma:
+            i += 1
+            continue
+        sign = 1 if dev > 0 else -1
+        entry = abs(dev)
+        peak = entry
+        reverted = False
+        j = i + max_steps
+        for step in range(i + 1, min(n, i + max_steps + 1)):
+            d = (series[step][1] - baseline) * sign
+            peak = max(peak, d)
+            if d <= revert_z * sigma:
+                reverted, j = True, step
+                break
+        if j >= n:
+            break   # эпизод не закончился к концу истории — итога у него нет
+        exit_dev = (series[j][1] - baseline) * sign
+        out.append(Episode(sign, ts, entry, peak, exit_dev, (series[j][0] - ts) / 3600, reverted))
+        # Не входим снова в тот же уход: ждём, пока расхождение опустится ниже порога
+        k = j
+        while k < n and abs(series[k][1] - baseline) >= entry_z * sigma:
+            k += 1
+        i = max(k, j + 1)
+    return out
+
+
+def pair_stats(series: list[tuple[int, float]]) -> PairStats | None:
+    if not series:
+        return None
+    values = [v for _, v in series]
+    baseline = median(values)
+    sigma = max(median(abs(v - baseline) for v in values) * MAD_TO_SIGMA, MIN_SIGMA_PCT)
+    return PairStats(
+        points=len(values),
+        baseline=baseline,
+        sigma=sigma,
+        near_zero_share=sum(1 for v in values if abs(v) < NEAR_ZERO_PCT) / len(values),
+        minimum=min(values),
+        maximum=max(values),
+        episodes=tuple(episodes(series, baseline, sigma)),
+    )
+
+
+def divergence_series(a: Closes, b: Closes) -> list[tuple[int, float]]:
+    return [(ts, (pa - pb) / ((pa + pb) / 2) * 100) for ts, pa, pb in aligned(a, b)]
 
 
 def carry(long_rows: list[Row], short_rows: list[Row], days: int, now_ms: int) -> tuple[float, float] | None:
@@ -97,128 +174,270 @@ def carry(long_rows: list[Row], short_rows: list[Row], days: int, now_ms: int) -
     return sum(gaps) / len(gaps), sum(1 for g in gaps if g > 0) / len(gaps)
 
 
-def analyze_pair(
+@dataclass(frozen=True)
+class BasisRow:
+    symbol: str
+    ex_a: str
+    ex_b: str
+    history_points: int
+    history_source: str          # candles — свечи за 30 дней, buckets — свои корзины
+    baseline_pct: float
+    sigma_pct: float
+    near_zero_share: float
+    min_pct: float
+    max_pct: float
+    now_pct: float
+    deviation_pct: float
+    z: float
+    long_exchange: str
+    short_exchange: str
+    entry_pct: float
+    exit_cost_pct: float
+    edge_pct: float
+    episodes: int                # всплесков от 3σ в эту сторону за историю
+    reverted_share: float | None
+    median_hold_h: float | None
+    worst_hold_h: float | None
+    worst_adverse_pct: float | None
+    like_now: int                # всплесков, доходивших до нынешнего
+    trades: int
+    win_share: float | None
+    avg_net_pct: float | None
+    worst_net_pct: float | None
+    carry_7d_pct: float | None
+    carry_30d_pct: float | None
+    positive_share_30d: float | None
+    carry_now_pct: float | None
+    volume_usd: float | None
+    score: int
+    verdict: str                 # go / maybe / wait / no
+    parts: dict[str, float] = field(default_factory=dict)
+    reasons: tuple[str, ...] = ()
+
+    @property
+    def funding_ok(self) -> bool:
+        return bool(
+            self.carry_7d_pct and self.carry_30d_pct and self.carry_7d_pct > 0 and self.carry_30d_pct > 0
+            and (self.positive_share_30d or 0) >= MIN_POSITIVE_SHARE
+        )
+
+    @property
+    def spike_ok(self) -> bool:
+        return abs(self.z) >= ENTRY_Z and self.edge_pct > 0
+
+    @property
+    def signal(self) -> bool:
+        return self.verdict == "go"
+
+
+def verdict_for(score: int) -> str:
+    if score >= 70:
+        return "go"
+    if score >= 55:
+        return "maybe"
+    if score >= 40:
+        return "wait"
+    return "no"
+
+
+def score_pair(
     key: Key,
-    rows: list[BucketRow],
+    stats: PairStats,
+    source: str,
     now: Sample,
-    window_days: int,
     funding: dict[str, list[Row]],
     now_rates: dict[str, tuple[float, int] | None],
+    volume_usd: float | None,
     now_ms: int,
     fee_pct: float = ROUND_FEE_PCT,
-) -> BasisRow | None:
+) -> BasisRow:
     symbol, ex_a, ex_b = key
-    if not rows:
-        return None
-    expected = window_days * 86400 / BUCKET_SEC
-    coverage = len(rows) / expected
-    means = [r.mid_mean for r in rows]
-    baseline = median(means)
-    sigma = max(median(abs(m - baseline) for m in means) * MAD_TO_SIGMA, MIN_SIGMA_PCT)
-    deviation = now.mid - baseline
-    z = deviation / sigma
-
-    # A сейчас дороже обычного — шортим A, покупаем B
-    if deviation >= 0:
-        long_ex, short_ex, entry = ex_b, ex_a, now.long_b
-        spikes = sum(1 for r in rows if r.mid_max - baseline >= deviation)
-        max_dev = max(r.mid_max - baseline for r in rows)
-    else:
-        long_ex, short_ex, entry = ex_a, ex_b, now.long_a
-        spikes = sum(1 for r in rows if r.mid_min - baseline <= deviation)
-        max_dev = min(r.mid_min - baseline for r in rows)
+    deviation = now.mid - stats.baseline
+    z = deviation / stats.sigma
+    sign = 1 if deviation >= 0 else -1
+    # A дороже обычного — шортим A, покупаем B
+    long_ex, short_ex, entry = (ex_b, ex_a, now.long_b) if sign > 0 else (ex_a, ex_b, now.long_a)
     edge = abs(deviation) - fee_pct - 2 * now.exit
 
     carry_7 = carry(funding.get(long_ex, []), funding.get(short_ex, []), 7, now_ms)
     carry_30 = carry(funding.get(long_ex, []), funding.get(short_ex, []), 30, now_ms)
+    daily_carry = carry_30[0] if carry_30 else (carry_7[0] if carry_7 else 0.0)
     rate_long, rate_short = now_rates.get(long_ex), now_rates.get(short_ex)
     carry_now = None
     if rate_long and rate_short:
         carry_now = (rate_short[0] * 24 / rate_short[1] - rate_long[0] * 24 / rate_long[1]) * 100
 
-    funding_ok = bool(
-        carry_7 and carry_30 and carry_7[0] > 0 and carry_30[0] > 0 and carry_30[1] >= MIN_POSITIVE_SHARE
-    )
-    spike_ok = abs(z) >= MIN_Z and edge > 0 and coverage >= MIN_COVERAGE
+    same_side = [e for e in stats.episodes if e.sign == sign]
+    reverted = [e for e in same_side if e.reverted]
+    holds = [e.hold_h for e in reverted]
+    like_now = sum(1 for e in same_side if e.peak_dev >= abs(deviation))
+    nets = [e.gross - fee_pct - 2 * now.exit + daily_carry * e.hold_h / 24 for e in same_side]
+
+    parts: dict[str, float] = {}
+    reasons: list[str] = []
+    parts["spike"] = clamp((abs(z) - 2) / 3)
+    confidence = min(len(same_side) / 5, 1.0)
+    if same_side:
+        parts["reverts"] = UNKNOWN * (1 - confidence) + len(reverted) / len(same_side) * confidence
+    else:
+        parts["reverts"] = UNKNOWN
+        reasons.append("всплесков в эту сторону в истории нет")
+    if holds:
+        h = median(holds)
+        parts["speed"] = clamp(1 - math.log2(max(h, 0.5) / 0.5) / math.log2(MAX_HOLD_H / 0.5))
+    else:
+        parts["speed"] = UNKNOWN
+    worst_adverse = max((e.adverse for e in same_side), default=None)
+    if worst_adverse is not None and abs(deviation) > 0:
+        ratio = worst_adverse / abs(deviation)
+        parts["tail"] = clamp(1 - (ratio - 0.5) / 2.5)
+        if ratio > 2:
+            reasons.append(f"после входа уходило ещё на {worst_adverse:.2f}%")
+    else:
+        parts["tail"] = UNKNOWN
+    if len(nets) >= 3:
+        win = sum(1 for x in nets if x > 0) / len(nets)
+        avg = sum(nets) / len(nets)
+        parts["backtest"] = 0.5 * win + 0.5 * clamp((avg + 0.5) / 1.0)
+    else:
+        parts["backtest"] = UNKNOWN
+    if carry_30 is not None:
+        parts["funding"] = clamp(0.5 + carry_30[0] / 0.1)
+        if carry_30[0] < 0:
+            reasons.append("фандинг против сделки")
+    else:
+        parts["funding"] = 0.5
+    if volume_usd:
+        parts["liquidity"] = clamp(math.log10(max(volume_usd, 1) / 50_000) / math.log10(40))
+    else:
+        parts["liquidity"] = UNKNOWN
+    if now.exit > 0.3:
+        parts["liquidity"] *= 0.5
+        reasons.append("широкий стакан")
+
+    score = round(100 * sum(WEIGHTS[k] * v for k, v in parts.items()))
+    if edge <= 0:
+        score = min(score, 39)
+        reasons.insert(0, "всплеск не покрывает комиссии и спред")
+    elif abs(z) < ENTRY_Z:
+        score = min(score, 54)
+        reasons.insert(0, f"всплеск меньше {ENTRY_Z:.0f}σ")
+    # Уходило после входа втрое дальше нынешнего всплеска или возвращалось
+    # реже чем в половине случаев — такой риск не перекрыть хорошими признаками
+    if worst_adverse is not None and abs(deviation) > 0 and worst_adverse / abs(deviation) > 3:
+        score = min(score, 54)
+    if same_side and len(reverted) / len(same_side) < 0.5:
+        score = min(score, 54)
+        reasons.append("возвращалось реже чем в половине случаев")
+    if source != "candles":
+        score = min(score, 54)
+        reasons.append("истории свечей ещё нет — статистика по своим корзинам")
 
     return BasisRow(
-        symbol=symbol,
-        ex_a=ex_a,
-        ex_b=ex_b,
-        buckets=len(rows),
-        coverage=min(coverage, 1.0),
-        baseline_pct=baseline,
-        sigma_pct=sigma,
-        p10_pct=_quantile(means, 0.1),
-        p90_pct=_quantile(means, 0.9),
-        now_pct=now.mid,
-        deviation_pct=deviation,
-        z=z,
-        long_exchange=long_ex,
-        short_exchange=short_ex,
-        entry_pct=entry,
-        exit_cost_pct=now.exit,
-        edge_pct=edge,
-        spikes_like_now=spikes,
-        max_deviation_pct=max_dev,
+        symbol=symbol, ex_a=ex_a, ex_b=ex_b,
+        history_points=stats.points, history_source=source,
+        baseline_pct=stats.baseline, sigma_pct=stats.sigma, near_zero_share=stats.near_zero_share,
+        min_pct=stats.minimum, max_pct=stats.maximum,
+        now_pct=now.mid, deviation_pct=deviation, z=z,
+        long_exchange=long_ex, short_exchange=short_ex, entry_pct=entry,
+        exit_cost_pct=now.exit, edge_pct=edge,
+        episodes=len(same_side),
+        reverted_share=len(reverted) / len(same_side) if same_side else None,
+        median_hold_h=median(holds) if holds else None,
+        worst_hold_h=max((e.hold_h for e in same_side), default=None),
+        worst_adverse_pct=worst_adverse,
+        like_now=like_now,
+        trades=len(nets),
+        win_share=sum(1 for x in nets if x > 0) / len(nets) if nets else None,
+        avg_net_pct=sum(nets) / len(nets) if nets else None,
+        worst_net_pct=min(nets) if nets else None,
         carry_7d_pct=carry_7[0] if carry_7 else None,
         carry_30d_pct=carry_30[0] if carry_30 else None,
         positive_share_30d=carry_30[1] if carry_30 else None,
         carry_now_pct=carry_now,
-        funding_ok=funding_ok,
-        spike_ok=spike_ok,
+        volume_usd=volume_usd,
+        score=score, verdict=verdict_for(score),
+        parts=parts, reasons=tuple(reasons),
     )
 
 
-_cache: dict[tuple[str, int], tuple[float, list[BasisRow]]] = {}
+def bucket_series(rows: list[BucketRow]) -> list[tuple[int, float]]:
+    return [(r.ts, r.mid_mean) for r in rows]
 
 
-async def analyze(window_days: int = 7) -> list[BasisRow]:
-    """Все пары, по которым есть история и замер сейчас. Сигналы сверху, дальше по запасу."""
+_stats_cache: dict[tuple, PairStats | None] = {}
+_cache: dict[str, tuple[float, list[BasisRow]]] = {}
+
+
+def stats_for(key: Key, closes: dict[tuple[str, str], Closes], buckets: list[BucketRow] | None) -> tuple[PairStats | None, str]:
+    symbol, ex_a, ex_b = key
+    a, b = closes.get((ex_a, symbol)), closes.get((ex_b, symbol))
+    if a is not None and b is not None:
+        version = (key, a.start, len(a.values), b.start, len(b.values), a.last_ts(), b.last_ts())
+        if version not in _stats_cache:
+            series = divergence_series(a, b)
+            _stats_cache[version] = pair_stats(series) if len(series) >= MIN_HISTORY_POINTS else None
+        stats = _stats_cache[version]
+        if stats is not None:
+            return stats, "candles"
+    if buckets:
+        return pair_stats(bucket_series(buckets)), "buckets"
+    return None, "none"
+
+
+async def analyze() -> list[BasisRow]:
+    """Все пары, по которым есть замер сейчас. Лучшие по оценке сверху."""
     from .network import current
     from .universe import market_data
 
     network = current()
-    key = (network, window_days)
-    hit = _cache.get(key)
+    hit = _cache.get(network)
     if hit and time.time() - hit[0] < CACHE_SEC:
         return hit[1]
 
     now_ms = int(time.time() * 1000)
-    since = int(time.time()) - window_days * 86400
-    series = await asyncio.to_thread(store_for(network).series, since)
+    since = int(time.time()) - 30 * 86400
     latest = dict(collector.latest)
+    buckets, closes = await asyncio.gather(
+        asyncio.to_thread(store_for(network).series, since),
+        asyncio.to_thread(lambda: dict(history_store_for(network).all())),
+    )
     fstore = funding_store_for(network)
 
-    exchanges = {ex for (_, a, b) in series for ex in (a, b)}
+    exchanges = {ex for (_, a, b) in latest for ex in (a, b)}
     rates: dict[str, dict[str, tuple[float, int]]] = {}
+    volumes: dict[str, dict[str, float]] = {}
     for ex in exchanges:
         try:
             bulk, iv = await asyncio.gather(market_data(ex), intervals(ex))
         except Exception:
             continue
-        rates[ex] = {}
+        rates[ex], volumes[ex] = {}, {}
         for symbol, item in bulk.items():
             try:
                 rates[ex][symbol] = (float(item["lastFundingRate"]), iv.get(symbol, 8))
             except (KeyError, TypeError, ValueError):
-                continue
+                pass
+            try:
+                volumes[ex][symbol] = float(item["quoteVolume"])
+            except (KeyError, TypeError, ValueError):
+                pass
 
     def compute() -> list[BasisRow]:
         out = []
-        for pair_key, rows in series.items():
-            now = latest.get(pair_key)
-            if now is None:
+        for key, now in latest.items():
+            symbol, ex_a, ex_b = key
+            stats, source = stats_for(key, closes, buckets.get(key))
+            if stats is None:
                 continue
-            symbol, ex_a, ex_b = pair_key
             funding = {ex: fstore.load(ex, symbol) for ex in (ex_a, ex_b)}
             now_rates = {ex: rates.get(ex, {}).get(symbol) for ex in (ex_a, ex_b)}
-            row = analyze_pair(pair_key, rows, now, window_days, funding, now_rates, now_ms)
-            if row is not None:
-                out.append(row)
-        out.sort(key=lambda r: (r.signal, r.spike_ok, r.edge_pct), reverse=True)
+            vols = [volumes.get(ex, {}).get(symbol) for ex in (ex_a, ex_b)]
+            volume = min(v for v in vols if v is not None) if all(v is not None for v in vols) else None
+            out.append(score_pair(key, stats, source, now, funding, now_rates, volume, now_ms))
+        out.sort(key=lambda r: r.score, reverse=True)
         return out
 
     result = await asyncio.to_thread(compute)
-    _cache[key] = (time.time(), result)
+    _cache[network] = (time.time(), result)
     return result

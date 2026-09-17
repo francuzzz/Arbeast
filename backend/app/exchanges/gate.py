@@ -183,6 +183,27 @@ class GateFutures(DataOnlyAdapter):
             for s, i in (await self.bulk_tickers()).items()
         ]
 
+    async def closes_15m(self, symbol: str, since_ts: int) -> list[tuple[int, float]]:
+        # До 2000 свечей за запрос; окно задаётся парой from/to
+        out: dict[int, float] = {}
+        now = int(time.time())
+        start = since_ts
+        while start < now:
+            to = min(start + 1999 * 900, now)
+            data = await self._request(
+                "GET", "/futures/usdt/candlesticks",
+                {"contract": to_gate(symbol), "interval": "15m", "from": start, "to": to},
+            )
+            for k in data if isinstance(data, list) else []:
+                try:
+                    out[int(k["t"])] = float(k["c"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+            start = to + 900
+            if start < now:
+                await asyncio.sleep(HISTORY_PAUSE_SEC)
+        return sorted(out.items())
+
     async def funding_history(self, symbol: str, since_ms: int) -> list[tuple[int, float]]:
         rows: list[tuple[int, float]] = []
         since = since_ms // 1000

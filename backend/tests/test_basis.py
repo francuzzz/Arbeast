@@ -9,7 +9,7 @@ import pytest
 
 from app import basis
 from app.basis import Bucket, BasisCollector, BasisStore, BucketRow, Sample, measure
-from app.basis_analysis import MIN_Z, analyze_pair, carry
+from app.basis_analysis import carry, pair_stats, score_pair
 
 DAY_MS = 86_400_000
 
@@ -87,12 +87,16 @@ async def test_collector_buckets_samples_and_flushes_on_rollover(tmp_path, monke
     basis.configure_root(None)
 
 
-def rows_around(baseline: float, noise: float, count: int = 96 * 7) -> list[BucketRow]:
-    out = []
+def wave(baseline: float, noise: float, spikes: list[tuple[int, float, int]], count: int = 96 * 30) -> list[tuple[int, float]]:
+    """Ряд расхождения: шум вокруг уровня и всплески (начало, высота, длительность в свечах)."""
+    series = []
     for i in range(count):
-        mid = baseline + (noise if i % 2 else -noise)
-        out.append(BucketRow(i * 900, 60, mid, mid - 0.01, mid + 0.01, 0.0, 0.0, 0.05))
-    return out
+        value = baseline + (noise if i % 2 else -noise)
+        for start, height, length in spikes:
+            if start <= i < start + length:
+                value = baseline + height
+        series.append((i * 900, value))
+    return series
 
 
 def funding_rows(rate: float, days: int, now_ms: int, interval_h: int = 8) -> list[tuple[int, float]]:
@@ -101,56 +105,101 @@ def funding_rows(rate: float, days: int, now_ms: int, interval_h: int = 8) -> li
     return [(t, rate) for t in range(start, now_ms // DAY_MS * DAY_MS, step)]
 
 
-def test_spike_over_a_standing_basis_with_paying_funding_is_a_signal():
-    """LSK стоит на Bybit на 3.5% выше Gate неделями — это не сигнал. 4.5% — сигнал,
-    если шорт Bybit и лонг Gate за это получают фандинг."""
-    now_ms = 1_789_632_000_000
-    rows = rows_around(3.5, 0.05)
-    now = Sample(time.time(), 4.5, long_a=-4.6, long_b=4.4, exit=0.05)
-    funding = {
-        "bybit": funding_rows(0.0003, 40, now_ms),   # шорт на Bybit получает
-        "gate": funding_rows(0.0001, 40, now_ms),    # лонг на Gate платит меньше
-    }
-    row = analyze_pair(("LSKUSDT", "bybit", "gate"), rows, now, 7, funding, {}, now_ms)
+NOW_MS = 1_789_632_000_000
 
-    assert row.baseline_pct == pytest.approx(3.5, abs=0.06)
-    assert row.deviation_pct == pytest.approx(1.0, abs=0.06)
-    assert row.z >= MIN_Z
+
+def test_episodes_measure_revert_time_and_widening():
+    series = wave(0.0, 0.05, [(100, 1.0, 4), (104, 2.5, 2), (500, -1.0, 2)])
+    stats = pair_stats(series)
+    eps = stats.episodes
+
+    assert [e.sign for e in eps] == [1, -1]
+    first = eps[0]
+    assert first.reverted and first.hold_h == pytest.approx(1.5)
+    assert first.adverse == pytest.approx(1.5), "после входа на 1% расхождение дошло до 2.5%"
+    assert first.gross == pytest.approx(1.05, abs=0.01)
+
+
+def test_episode_without_return_exits_by_time():
+    series = wave(0.0, 0.05, [(100, 1.0, 96 * 3)])
+    eps = pair_stats(series).episodes
+    assert len(eps) == 1 and not eps[0].reverted and eps[0].hold_h == pytest.approx(48.0)
+
+
+def paying_funding():
+    return {"bybit": funding_rows(0.0003, 40, NOW_MS), "gate": funding_rows(0.0001, 40, NOW_MS)}
+
+
+def test_pair_that_always_snaps_back_scores_green():
+    """AVA: всплески от 3σ каждый раз возвращаются за полчаса — входить."""
+    spikes = [(200 + 150 * k, 1.2, 2) for k in range(15)]
+    stats = pair_stats(wave(0.0, 0.05, spikes))
+    now = Sample(time.time(), 1.2, long_a=-1.3, long_b=1.1, exit=0.03)
+    row = score_pair(("AVAUSDT", "bybit", "gate"), stats, "candles", now, paying_funding(), {}, 5_000_000, NOW_MS)
+
+    assert row.episodes == 15 and row.reverted_share == 1.0
+    assert row.median_hold_h == pytest.approx(0.5)
     assert (row.short_exchange, row.long_exchange) == ("bybit", "gate")
-    assert row.entry_pct == 4.4
-    assert row.edge_pct == pytest.approx(1.0 - 0.16 - 0.1, abs=0.06)
-    assert row.carry_30d_pct == pytest.approx((0.0003 - 0.0001) * 3 * 100)
-    assert row.funding_ok and row.spike_ok and row.signal
+    assert row.win_share == 1.0 and row.avg_net_pct > 0
+    assert row.verdict == "go", (row.score, row.parts, row.reasons)
 
 
-def test_standing_basis_alone_is_not_a_signal():
-    now_ms = 1_789_632_000_000
-    rows = rows_around(3.5, 0.05)
+def test_pair_that_runs_away_after_entry_scores_red():
+    """LSK: после входа на 3σ уходило на 12% и возвращалось сутками — не входить."""
+    spikes = [(200 + 400 * k, 1.2, 1) for k in range(5)]
+    runaways = [(201 + 400 * k, 12.0, 150) for k in range(5)]
+    stats = pair_stats(wave(0.0, 0.05, spikes + runaways))
+    now = Sample(time.time(), 1.2, long_a=-1.3, long_b=1.1, exit=0.03)
+    against = {"bybit": funding_rows(-0.0003, 40, NOW_MS), "gate": funding_rows(0.0001, 40, NOW_MS)}
+    row = score_pair(("LSKUSDT", "bybit", "gate"), stats, "candles", now, against, {}, 5_000_000, NOW_MS)
+
+    assert row.worst_adverse_pct == pytest.approx(10.8, abs=0.1)
+    assert row.verdict in ("wait", "no"), (row.score, row.parts)
+    assert any("уходило" in r for r in row.reasons)
+
+
+def test_spike_that_does_not_cover_costs_is_capped():
+    spikes = [(200 + 150 * k, 1.2, 2) for k in range(15)]
+    stats = pair_stats(wave(0.0, 0.05, spikes))
+    now = Sample(time.time(), 0.25, long_a=-0.3, long_b=0.2, exit=0.03)
+    row = score_pair(("AVAUSDT", "bybit", "gate"), stats, "candles", now, paying_funding(), {}, 5_000_000, NOW_MS)
+    assert row.edge_pct < 0 and row.score < 40 and row.verdict == "no"
+
+
+def test_without_candle_history_the_score_stays_cautious():
+    spikes = [(200 + 150 * k, 1.2, 2) for k in range(15)]
+    stats = pair_stats(wave(0.0, 0.05, spikes))
+    now = Sample(time.time(), 1.2, long_a=-1.3, long_b=1.1, exit=0.03)
+    row = score_pair(("AVAUSDT", "bybit", "gate"), stats, "buckets", now, paying_funding(), {}, 5_000_000, NOW_MS)
+    assert row.score <= 54
+
+
+def test_standing_basis_is_the_level_not_a_spike():
+    stats = pair_stats(wave(3.5, 0.05, []))
     now = Sample(time.time(), 3.52, long_a=-3.6, long_b=3.4, exit=0.05)
-    row = analyze_pair(("LSKUSDT", "bybit", "gate"), rows, now, 7, {}, {}, now_ms)
-    assert not row.spike_ok and not row.signal
-
-
-def test_spike_against_the_funding_is_not_a_signal():
-    now_ms = 1_789_632_000_000
-    rows = rows_around(0.0, 0.05)
-    now = Sample(time.time(), 1.0, long_a=-1.1, long_b=0.9, exit=0.05)
-    funding = {"bybit": funding_rows(-0.0005, 40, now_ms), "gate": funding_rows(0.0001, 40, now_ms)}
-    row = analyze_pair(("XUSDT", "bybit", "gate"), rows, now, 7, funding, {}, now_ms)
-    assert row.spike_ok and not row.funding_ok and not row.signal, "шорт Bybit платит фандинг"
-
-
-def test_flat_pair_does_not_turn_a_tick_into_a_huge_spike():
-    rows = rows_around(0.10, 0.0)
-    now = Sample(time.time(), 0.13, long_a=0.0, long_b=0.0, exit=0.01)
-    row = analyze_pair(("XUSDT", "bybit", "gate"), rows, now, 7, {}, {}, 1_789_632_000_000)
-    assert row.z == pytest.approx(1.5), "сигма не ниже нижней границы"
+    row = score_pair(("LSKUSDT", "bybit", "gate"), stats, "candles", now, {}, {}, 5_000_000, NOW_MS)
+    assert row.baseline_pct == pytest.approx(3.5, abs=0.06)
+    assert abs(row.z) < 3 and row.verdict == "no"
 
 
 def test_carry_counts_only_full_common_days():
     now_ms = 10 * DAY_MS + 5 * 3_600_000
-    long_rows = funding_rows(0.0001, 5, now_ms)
-    short_rows = funding_rows(0.0002, 3, now_ms)
-    avg, share = carry(long_rows, short_rows, 7, now_ms)
+    avg, share = carry(funding_rows(0.0001, 5, now_ms), funding_rows(0.0002, 3, now_ms), 7, now_ms)
     assert avg == pytest.approx(0.0001 * 3 * 100)
     assert share == 1.0
+
+
+def test_closes_grid_and_alignment(tmp_path):
+    from app.basis_history import Closes, HistoryStore, aligned
+
+    a = Closes.from_points([(900, 1.0), (2700, 1.2)])
+    assert len(a.values) == 3 and a.last_ts() == 2700
+    merged = a.merged([(3600, 1.3)], keep_from=1800)
+    assert merged.start == 2700 and list(merged.values) == [1.2, 1.3]
+
+    store = HistoryStore(tmp_path / "p.sqlite")
+    store.put("gate", "LSKUSDT", merged)
+    assert list(HistoryStore(tmp_path / "p.sqlite").get("gate", "LSKUSDT").values) == [1.2, 1.3]
+
+    b = Closes.from_points([(1800, 2.0), (2700, 2.2), (3600, 2.4)])
+    assert aligned(a, b) == [(2700, 1.2, 2.2)]
