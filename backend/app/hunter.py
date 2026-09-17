@@ -97,9 +97,11 @@ REACT_RECHECK_SEC = 0.25
 # каждым входом позиции спрашивались по REST — ещё сотня-другая миллисекунд.
 EXPOSURE_REFRESH_SEC = 3.0
 EXPOSURE_MAX_AGE_SEC = 6.0
-# Плечо заранее выставляется парам, чей круг дотягивает хотя бы до этой доли
-# порога: к моменту входа оно уже стоит
-LEVERAGE_PREWARM_SHARE = Decimal("0.5")
+# Плечо заранее выставляется всем парам выборки, по одной за раз с такой
+# паузой. Раньше — только парам, чей круг уже дотягивал до половины порога, но
+# спред появляется скачком: 17.09 на AKEUSDT и BULLAUSDT плечо выставлялось
+# после сигнала, 307 мс, и к первому замеру спреда уже не было.
+LEVERAGE_PREWARM_PAUSE_SEC = 0.2
 SKIP_NOTE_EVERY_SEC = 10.0
 
 
@@ -326,7 +328,6 @@ class HunterLoop:
         self._exposure_at = 0.0
         self._background: list[asyncio.Task] = []
         self._listening: list = []
-        self._prewarming: set[str] = set()
 
     def stop(self) -> None:
         self._stop.set()
@@ -387,7 +388,6 @@ class HunterLoop:
                 hunter.best_now = rows[0] if rows else None
                 await self._review_paper(rows)
 
-                self._prewarm_leverage(rows)
                 for row in rows:
                     if row.round_net_pct < cfg.min_round_pct:
                         break  # список отсортирован — дальше только хуже
@@ -431,6 +431,8 @@ class HunterLoop:
             self._background.append(asyncio.create_task(self._react()))
         if not cfg.dry_run:
             self._background.append(asyncio.create_task(self._refresh_exposure()))
+            if cfg.leverage:
+                self._background.append(asyncio.create_task(self._prewarm_leverage()))
 
     async def _stop_background(self) -> None:
         for stream in self._listening:
@@ -521,33 +523,31 @@ class HunterLoop:
                 logger.warning("охотник: снимок позиций не получен: %s", exc)
             await self._sleep(EXPOSURE_REFRESH_SEC)
 
-    def _prewarm_leverage(self, rows: list[ScanRow]) -> None:
-        """Выставляет плечо заранее парам, которые близки к порогу."""
+    async def _prewarm_leverage(self) -> None:
+        """Выставляет плечо парам выборки заранее, чтобы вход его не ждал."""
         cfg = self.cfg
-        if cfg.dry_run or not cfg.leverage:
-            return
-        floor = cfg.min_round_pct * LEVERAGE_PREWARM_SHARE
         names = (cfg.exchange_a, cfg.exchange_b)
-        for row in rows:
-            if row.round_net_pct < floor:
-                break
-            if row.symbol in self._prewarming or row.price_mismatch:
+        failed_at: dict[str, float] = {}
+        while not self._stop.is_set():
+            todo = [
+                s for s in sorted(self._targets_now)
+                if not all(leverage_is_set(n, s, cfg.leverage) for n in names)
+                # Не вышло — повторяем не сразу, иначе долбили бы биржу
+                and time.time() - failed_at.get(s, 0.0) > RATE_LIMIT_WAIT_STEP_SEC
+            ]
+            if not todo:
+                await self._sleep(1.0)
                 continue
-            if all(leverage_is_set(n, row.symbol, cfg.leverage) for n in names):
+            symbol = todo[0]
+            try:
+                errors = await ensure_leverage(symbol, names, cfg.leverage)
+            except RateLimited as exc:
+                await self._sleep(min(exc.retry_in, RATE_LIMIT_WAIT_STEP_SEC))
                 continue
-            self._prewarming.add(row.symbol)
-            self._background.append(asyncio.create_task(self._prewarm_one(row.symbol)))
-
-    async def _prewarm_one(self, symbol: str) -> None:
-        try:
-            errors = await ensure_leverage(
-                symbol, (self.cfg.exchange_a, self.cfg.exchange_b), self.cfg.leverage
-            )
-            for name, err in errors.items():
-                logger.warning("охотник: плечо %s на %s заранее не выставлено: %s", symbol, name, err)
-        finally:
-            self._prewarming.discard(symbol)
-            self._background = [t for t in self._background if not t.done()]
+            if errors:
+                failed_at[symbol] = time.time()
+                logger.warning("охотник: плечо %s заранее не выставлено: %s", symbol, errors)
+            await self._sleep(LEVERAGE_PREWARM_PAUSE_SEC)
 
     async def _targets(self) -> list[str]:
         """Пары на этот проход: выборка по фильтру и те, где уже идёт круг.

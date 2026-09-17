@@ -721,3 +721,12 @@ async def test_fresh_position_snapshot_spares_the_rest_check(monkeypatch):
     monkeypatch.setattr(hunter_mod, "spread_position", spy)
     assert not await loop._pair_is_clear("BTCUSDT")
     assert called
+
+
+async def test_leverage_is_prewarmed_for_the_whole_selection():
+    """Плечо стоит заранее у всех пар выборки, а не выставляется после сигнала."""
+    a, b = make_pair(spread="0")
+    hunter = await hunt(config(leverage=3), seconds=0.3)
+
+    assert not hunter.shots
+    assert ("BTCUSDT", 3) in a.leverage_calls and ("BTCUSDT", 3) in b.leverage_calls
