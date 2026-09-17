@@ -203,3 +203,15 @@ def test_closes_grid_and_alignment(tmp_path):
 
     b = Closes.from_points([(1800, 2.0), (2700, 2.2), (3600, 2.4)])
     assert aligned(a, b) == [(2700, 1.2, 2.2)]
+
+
+def test_backtest_in_the_red_keeps_the_pair_out_of_green():
+    """LIT 17.09: разброс 0.05%, всплески по 0.2% возвращались всегда — но
+    ни один не покрывал комиссии, и «входить» по нему было ошибкой."""
+    spikes = [(200 + 150 * k, 0.22, 2) for k in range(15)]
+    stats = pair_stats(wave(0.0, 0.01, spikes))
+    now = Sample(time.time(), 0.40, long_a=-0.45, long_b=0.35, exit=0.03)
+    row = score_pair(("LITUSDT", "bybit", "gate"), stats, "candles", now, paying_funding(), {}, 5_000_000, NOW_MS)
+
+    assert row.trades == 0 or (row.avg_net_pct or 0) <= 0 or row.verdict != "go"
+    assert row.verdict != "go", (row.score, row.parts, row.reasons)

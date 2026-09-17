@@ -15,9 +15,13 @@
   нынешнего всплеска. LSKUSDT за месяц уходил на 12% после входа на 3σ.
   Уходило втрое дальше всплеска — оценка не выше «ждать», как и у пары,
   возвращавшейся реже чем в половине случаев;
-* **бэктест** — правило «вошли на 3σ, вышли при возврате или через двое
-  суток» на истории пары, с комиссиями, двумя переходами через спред и
-  фандингом за время удержания: доля сделок в плюс и средний итог;
+* **бэктест** — правило «вошли при всплеске от 3σ, но не меньше издержек
+  плюс 0.1%, вышли при возврате или через двое суток» на истории пары, с
+  комиссиями, двумя переходами через спред и фандингом за время удержания:
+  доля сделок в плюс и средний итог. У пары с маленьким разбросом 3σ — это
+  0.15%, меньше комиссий: такой порог входа давал бы бэктест в минусе у пары,
+  которая на деле зарабатывает на крупных всплесках. Бэктест в минусе или
+  меньше половины сделок в плюс — оценка не выше «ждать»;
 * **фандинг** — сколько в сутки платят позиции в сторону сделки за 30 дней;
 * **ликвидность** — объём на более тонкой бирже.
 
@@ -55,6 +59,8 @@ NEAR_ZERO_PCT = 0.2
 # Истории меньше этого — уровень и разброс по свечам ненадёжны
 MIN_HISTORY_POINTS = 96 * 2
 MIN_POSITIVE_SHARE = 0.6
+# Меньше этого после издержек — не сделка, а лотерея на проскальзывании
+MIN_EDGE_PCT = 0.1
 CACHE_SEC = 60.0
 
 # Вес признаков в оценке
@@ -103,19 +109,32 @@ class PairStats:
     near_zero_share: float
     minimum: float
     maximum: float
-    episodes: tuple[Episode, ...]
+    series: tuple[tuple[int, float], ...] = field(repr=False, default=())
+    _episodes: dict = field(default_factory=dict, repr=False, compare=False)
+
+    def episodes_at(self, entry_dev: float) -> tuple[Episode, ...]:
+        """Эпизоды с входом от `entry_dev` % отклонения. Кэш по порогу с шагом 0.01%."""
+        key = round(entry_dev, 2)
+        if key not in self._episodes:
+            self._episodes[key] = tuple(episodes(list(self.series), self.baseline, self.sigma, entry_dev=key))
+        return self._episodes[key]
+
+    @property
+    def episodes(self) -> tuple[Episode, ...]:
+        return self.episodes_at(ENTRY_Z * self.sigma)
 
 
-def episodes(series: list[tuple[int, float]], baseline: float, sigma: float,
-             entry_z: float = ENTRY_Z, revert_z: float = REVERT_Z, max_hold_h: float = MAX_HOLD_H) -> list[Episode]:
-    """Эпизоды «вошли на entry_z σ — вышли при возврате к уровню или по времени»."""
+def episodes(series: list[tuple[int, float]], baseline: float, sigma: float, entry_dev: float | None = None,
+             revert_z: float = REVERT_Z, max_hold_h: float = MAX_HOLD_H) -> list[Episode]:
+    """Эпизоды «вошли при отклонении от entry_dev — вышли при возврате к уровню или по времени»."""
+    threshold = ENTRY_Z * sigma if entry_dev is None else entry_dev
     out: list[Episode] = []
     i, n = 0, len(series)
     max_steps = int(max_hold_h * 3600 / 900)
     while i < n:
         ts, value = series[i]
         dev = value - baseline
-        if abs(dev) < entry_z * sigma:
+        if abs(dev) < threshold:
             i += 1
             continue
         sign = 1 if dev > 0 else -1
@@ -135,7 +154,7 @@ def episodes(series: list[tuple[int, float]], baseline: float, sigma: float,
         out.append(Episode(sign, ts, entry, peak, exit_dev, (series[j][0] - ts) / 3600, reverted))
         # Не входим снова в тот же уход: ждём, пока расхождение опустится ниже порога
         k = j
-        while k < n and abs(series[k][1] - baseline) >= entry_z * sigma:
+        while k < n and abs(series[k][1] - baseline) >= threshold:
             k += 1
         i = max(k, j + 1)
     return out
@@ -154,7 +173,7 @@ def pair_stats(series: list[tuple[int, float]]) -> PairStats | None:
         near_zero_share=sum(1 for v in values if abs(v) < NEAR_ZERO_PCT) / len(values),
         minimum=min(values),
         maximum=max(values),
-        episodes=tuple(episodes(series, baseline, sigma)),
+        series=tuple(series),
     )
 
 
@@ -267,7 +286,11 @@ def score_pair(
     if rate_long and rate_short:
         carry_now = (rate_short[0] * 24 / rate_short[1] - rate_long[0] * 24 / rate_long[1]) * 100
 
-    same_side = [e for e in stats.episodes if e.sign == sign]
+    # Порог входа — как входили бы на самом деле: всплеск от 3σ, и не меньше,
+    # чем нужно, чтобы покрыть комиссии, два перехода через спред и запас
+    cost = fee_pct + 2 * now.exit
+    entry_threshold = max(ENTRY_Z * stats.sigma, cost + MIN_EDGE_PCT)
+    same_side = [e for e in stats.episodes_at(entry_threshold) if e.sign == sign]
     reverted = [e for e in same_side if e.reverted]
     holds = [e.hold_h for e in reverted]
     like_now = sum(1 for e in same_side if e.peak_dev >= abs(deviation))
@@ -329,6 +352,16 @@ def score_pair(
     if same_side and len(reverted) / len(same_side) < 0.5:
         score = min(score, 54)
         reasons.append("возвращалось реже чем в половине случаев")
+    if len(nets) >= 3:
+        if sum(nets) / len(nets) <= 0:
+            score = min(score, 54)
+            reasons.append("бэктест в минусе")
+        elif sum(1 for x in nets if x > 0) / len(nets) < 0.5:
+            score = min(score, 54)
+            reasons.append("в плюс меньше половины сделок бэктеста")
+    if 0 < edge < MIN_EDGE_PCT:
+        score = min(score, 54)
+        reasons.append(f"запас меньше {MIN_EDGE_PCT}%")
     if source != "candles":
         score = min(score, 54)
         reasons.append("истории свечей ещё нет — статистика по своим корзинам")
