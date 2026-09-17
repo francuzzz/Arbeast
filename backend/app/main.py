@@ -15,8 +15,10 @@ from .executor import stop_all
 from .alerts import stop_all as stop_alerts
 from .hunter import reconcile_rounds, stop_all as stop_hunters
 from .protection import configure_store as configure_guard_store, restore_guards, stop_all as stop_guards
+from .basis import collector as basis_collector
 from .funding_farm import collector as funding_collector
 from .routers import (
+    basis,
     account,
     funding,
     executor,
@@ -53,7 +55,10 @@ async def lifespan(app: FastAPI):
     # История фандинга догружается в фоне: первый проход — минуты, дальше
     # по запросу на пару раз в выплату.
     funding_collector.start()
+    # История спредов между всеми биржами — для анализатора всплесков
+    basis_collector.start()
     yield
+    await basis_collector.stop()
     await funding_collector.stop()
     from .prescreen import stop_all as stop_prescreens
 
@@ -107,6 +112,7 @@ app.include_router(hunter.router)
 app.include_router(network.router)
 app.include_router(universe.router)
 app.include_router(funding.router)
+app.include_router(basis.router)
 
 
 @app.get("/api/health")

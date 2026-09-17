@@ -222,9 +222,16 @@ class FundingCollector:
     запрашивается, только когда по ней должна была пройти новая выплата.
     """
 
-    def __init__(self, exchange_a: str = "binance", exchange_b: str = "aster") -> None:
-        self.exchange_a = exchange_a
-        self.exchange_b = exchange_b
+    def __init__(
+        self,
+        exchange_a: str = "binance",
+        exchange_b: str = "aster",
+        exchanges: tuple[str, ...] | None = None,
+    ) -> None:
+        # Биржи, между которыми ищем пары. История нужна по каждой паре бирж:
+        # анализатор спредов и фарм считают любую комбинацию, а не только
+        # Binance⇄Aster
+        self.exchanges = tuple(exchanges) if exchanges else (exchange_a, exchange_b)
         self.status = CollectorStatus()
         self._task: asyncio.Task | None = None
         self._wake: asyncio.Event | None = None
@@ -269,22 +276,41 @@ class FundingCollector:
                 pass
 
     async def cycle(self) -> None:
+        from itertools import combinations
+
         from .network import current
 
         network = current()
         st = self.status
         st.network, st.busy, st.last_error = network, True, None
         try:
-            targets = await collection_targets(self.exchange_a, self.exchange_b)
-            st.targets, st.pairs_total = targets, len(targets)
+            pairs: list[tuple[str, str, str]] = []
+            plan: dict[str, list[str]] = {ex: [] for ex in self.exchanges}
+            for ex_a, ex_b in combinations(self.exchanges, 2):
+                try:
+                    symbols = await collection_targets(ex_a, ex_b)
+                except ExchangeError as exc:
+                    st.last_error = str(exc)
+                    continue
+                for symbol in symbols:
+                    pairs.append((symbol, ex_a, ex_b))
+                    for ex in (ex_a, ex_b):
+                        if symbol not in plan[ex]:
+                            plan[ex].append(symbol)
+            st.targets = list(dict.fromkeys(p[0] for p in pairs))
+            st.pairs_total = len(pairs)
             store = store_for(network)
-            known = {ex: await intervals(ex) for ex in (self.exchange_a, self.exchange_b)}
 
-            for symbol in targets:
-                for exchange in (self.exchange_a, self.exchange_b):
+            async def one_exchange(exchange: str) -> None:
+                try:
+                    known = await intervals(exchange)
+                except ExchangeError as exc:
+                    st.last_error = str(exc)
+                    return
+                for symbol in plan[exchange]:
                     if current() != network:
                         return  # сеть сменилась — докачивать чужую историю незачем
-                    if not self._due(network, exchange, symbol, known[exchange].get(symbol, 8), store):
+                    if not self._due(network, exchange, symbol, known.get(symbol, 8), store):
                         continue
                     last = store.last_time(exchange, symbol)
                     since = last + 1 if last is not None else _now_ms() - HISTORY_DAYS * DAY_MS
@@ -300,19 +326,18 @@ class FundingCollector:
                         continue
                     self._checked[(network, exchange, symbol)] = time.time()
                     store.extend(exchange, symbol, rows)
+                    st.pairs_ready = self._ready(store, pairs)
                     await asyncio.sleep(REQUEST_PAUSE_SEC)
-                st.pairs_ready = self._ready(store, targets)
-            st.pairs_ready = self._ready(store, targets)
+
+            # У каждой биржи свои лимиты — качаем их одновременно
+            await asyncio.gather(*(one_exchange(ex) for ex in self.exchanges))
+            st.pairs_ready = self._ready(store, pairs)
             st.last_cycle_at = time.time()
         finally:
             st.busy = False
 
-    def _ready(self, store: FundingStore, targets: list[str]) -> int:
-        return sum(
-            1
-            for s in targets
-            if store.load(self.exchange_a, s) and store.load(self.exchange_b, s)
-        )
+    def _ready(self, store: FundingStore, pairs: list[tuple[str, str, str]]) -> int:
+        return sum(1 for s, a, b in pairs if store.load(a, s) and store.load(b, s))
 
     def _due(
         self, network: str, exchange: str, symbol: str, interval_h: int, store: FundingStore
@@ -326,7 +351,13 @@ class FundingCollector:
         return True
 
 
-collector = FundingCollector()
+def _all_exchanges() -> tuple[str, ...]:
+    from .exchanges.registry import list_adapters
+
+    return tuple(list_adapters())
+
+
+collector = FundingCollector(exchanges=_all_exchanges())
 
 
 # --- расчёт ---
