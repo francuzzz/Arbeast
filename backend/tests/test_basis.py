@@ -215,3 +215,11 @@ def test_backtest_in_the_red_keeps_the_pair_out_of_green():
 
     assert row.trades == 0 or (row.avg_net_pct or 0) <= 0 or row.verdict != "go"
     assert row.verdict != "go", (row.score, row.parts, row.reasons)
+
+
+def test_single_past_spike_is_not_enough_for_green():
+    stats = pair_stats(wave(0.0, 0.05, [(1000, 1.2, 2)]))
+    now = Sample(time.time(), 1.2, long_a=-1.3, long_b=1.1, exit=0.03)
+    row = score_pair(("BTWUSDT", "bybit", "gate"), stats, "candles", now, paying_funding(), {}, 5_000_000, NOW_MS)
+    assert row.episodes == 1 and row.verdict != "go"
+    assert any("мало истории" in r for r in row.reasons)

@@ -13,8 +13,9 @@
   риск и фандинг;
 * **хвост** — насколько расхождение уходило дальше после входа, против
   нынешнего всплеска. LSKUSDT за месяц уходил на 12% после входа на 3σ.
-  Уходило втрое дальше всплеска — оценка не выше «ждать», как и у пары,
-  возвращавшейся реже чем в половине случаев;
+  Уходило втрое дальше всплеска или больше чем на 5% — оценка не выше
+  «ждать», как и у пары, возвращавшейся реже чем в половине случаев; вдвое
+  дальше — не выше «можно»;
 * **бэктест** — правило «вошли при всплеске от 3σ, но не меньше издержек
   плюс 0.1%, вышли при возврате или через двое суток» на истории пары, с
   комиссиями, двумя переходами через спред и фандингом за время удержания:
@@ -24,6 +25,8 @@
   меньше половины сделок в плюс — оценка не выше «ждать»;
 * **фандинг** — сколько в сутки платят позиции в сторону сделки за 30 дней;
 * **ликвидность** — объём на более тонкой бирже.
+
+Меньше трёх всплесков в истории — не выше «можно»: не на чем судить.
 
 Запас — всплеск минус комиссии и два перехода через спред. Если его нет,
 оценка не поднимается выше «ждать»: заходить нечем, как бы хороша ни была
@@ -61,6 +64,10 @@ MIN_HISTORY_POINTS = 96 * 2
 MIN_POSITIVE_SHARE = 0.6
 # Меньше этого после издержек — не сделка, а лотерея на проскальзывании
 MIN_EDGE_PCT = 0.1
+# Всплесков меньше — «входить» не ставим: не на чем судить
+MIN_EPISODES = 3
+# После входа уходило дальше этого — не выше «ждать», каким бы ни был всплеск
+MAX_ADVERSE_PCT = 5.0
 CACHE_SEC = 60.0
 
 # Вес признаков в оценке
@@ -307,13 +314,14 @@ def score_pair(
         reasons.append("всплесков в эту сторону в истории нет")
     if holds:
         h = median(holds)
-        parts["speed"] = clamp(1 - math.log2(max(h, 0.5) / 0.5) / math.log2(MAX_HOLD_H / 0.5))
+        speed = clamp(1 - math.log2(max(h, 0.5) / 0.5) / math.log2(MAX_HOLD_H / 0.5))
+        parts["speed"] = UNKNOWN * (1 - confidence) + speed * confidence
     else:
         parts["speed"] = UNKNOWN
     worst_adverse = max((e.adverse for e in same_side), default=None)
     if worst_adverse is not None and abs(deviation) > 0:
         ratio = worst_adverse / abs(deviation)
-        parts["tail"] = clamp(1 - (ratio - 0.5) / 2.5)
+        parts["tail"] = UNKNOWN * (1 - confidence) + clamp(1 - (ratio - 0.5) / 2.5) * confidence
         if ratio > 2:
             reasons.append(f"после входа уходило ещё на {worst_adverse:.2f}%")
     else:
@@ -347,8 +355,15 @@ def score_pair(
         reasons.insert(0, f"всплеск меньше {ENTRY_Z:.0f}σ")
     # Уходило после входа втрое дальше нынешнего всплеска или возвращалось
     # реже чем в половине случаев — такой риск не перекрыть хорошими признаками
-    if worst_adverse is not None and abs(deviation) > 0 and worst_adverse / abs(deviation) > 3:
-        score = min(score, 54)
+    if worst_adverse is not None and abs(deviation) > 0:
+        if worst_adverse / abs(deviation) > 3 or worst_adverse >= MAX_ADVERSE_PCT:
+            score = min(score, 54)
+        elif worst_adverse / abs(deviation) > 2:
+            score = min(score, 69)
+    if len(same_side) < MIN_EPISODES:
+        # Один-два случая — не статистика: пара может быть хорошей, но это не доказано
+        score = min(score, 69)
+        reasons.append(f"мало истории: всплесков в эту сторону {len(same_side)}")
     if same_side and len(reverted) / len(same_side) < 0.5:
         score = min(score, 54)
         reasons.append("возвращалось реже чем в половине случаев")
