@@ -29,11 +29,12 @@ from decimal import Decimal
 from enum import Enum
 from typing import Literal
 
+from . import tradelog
 from .config import get_settings
 from .exchanges import ExchangeAdapter, ExchangeError, Order, get_adapter, get_stream
 from .exchanges.base import OutcomeUnknown
 from .positions import spread_position
-from .spread import Direction, SpreadSide, quote_spread
+from .spread import Direction, SpreadQuote, SpreadSide, quote_spread
 
 ZERO = Decimal(0)
 OrderStyle = Literal["MARKET", "IOC", "MAKER"]
@@ -192,6 +193,7 @@ class SpreadJob:
     def note(self, message: str) -> None:
         self.log.append(f"{time.strftime('%H:%M:%S')} {message}")
         del self.log[:-200]
+        tradelog.write("job", self.id, f"{self.config.symbol}: {message}")
 
     @property
     def avg_buy_price(self) -> Decimal:
@@ -247,6 +249,8 @@ class SpreadExecutor:
         self._orders_sent = False
         # Был сбой, после которого учёт мог разойтись с биржами
         self._trouble = False
+        # Последний замер спреда: по нему видно, какие стаканы стояли за решением
+        self._last_quote: SpreadQuote | None = None
 
     def stop(self) -> None:
         self._stop.set()
@@ -449,6 +453,7 @@ class SpreadExecutor:
             quote = await quote_spread(
                 cfg.symbol, cfg.exchange_a, cfg.exchange_b, part, cfg.depth
             )
+            self._last_quote = quote
             # Пока стакан приходит стримом, опрос почти бесплатен. Если стрим
             # отвалился и мы ходим по HTTP, замедляемся, чтобы не выесть лимиты.
             streaming = quote.a.source == "ws" and quote.b.source == "ws"
@@ -462,6 +467,10 @@ class SpreadExecutor:
                 job.metric_label = label
                 if metric >= cfg.trigger_spread_pct:
                     if side.fillable_qty >= part:
+                        job.note(
+                            f"триггер: {label} {metric:.4f}% ≥ {cfg.trigger_spread_pct:.4f}%; "
+                            f"{self._describe_books(quote)}"
+                        )
                         return side
                     job.note(
                         f"{label} {metric:.4f}% есть, но в стакане только "
@@ -648,6 +657,7 @@ class SpreadExecutor:
 
         buy: Order = buy_res  # type: ignore[assignment]
         sell: Order = sell_res  # type: ignore[assignment]
+        await self._explain_misses((long_ad, buy, side.buy_price), (short_ad, sell, side.sell_price), qty=qty)
 
         # Если биржа так и не отдала цену исполнения, в отчёт уйдёт расчётная —
         # это надо видеть, иначе «фактический» спред окажется копией расчётного.
@@ -674,6 +684,46 @@ class SpreadExecutor:
             residual_delta=residual,
             fee_pct=side.fee_pct,
         )
+
+    @staticmethod
+    def _describe_books(quote: SpreadQuote) -> str:
+        """Какие стаканы стояли за решением: откуда, какой давности и с каким опозданием."""
+        parts = []
+        for leg in (quote.a, quote.b):
+            parts.append(
+                f"{leg.exchange} bid {leg.book.best_bid} / ask {leg.book.best_ask} "
+                f"[{leg.source}, возраст {leg.book_age_ms} мс, опоздание {leg.book_lag_ms} мс]"
+            )
+        return "; ".join(parts)
+
+    async def _explain_misses(
+        self, *legs: tuple[ExchangeAdapter, Order, Decimal], qty: Decimal
+    ) -> None:
+        """Нога не исполнилась целиком — пишем, где на самом деле была цена.
+
+        IOC не исполняется, если цена ушла дальше допуска. Когда так случается,
+        важно знать, ушла ли она за те сотни миллисекунд, что шёл ордер, или
+        стакан, по которому считали спред, уже тогда не совпадал с биржей.
+        """
+        for adapter, order, reference in legs:
+            if order.filled_qty >= qty:
+                continue
+            try:
+                book = await adapter.order_book(self.cfg.symbol, 5)
+            except ExchangeError as exc:
+                self.job.note(f"{adapter.name}: {order.side} исполнен на {order.filled_qty} из {qty}, стакан не получили: {exc}")
+                continue
+            actual = book.best_ask if order.side == "BUY" else book.best_bid
+            gap = (
+                f"{(actual - reference) / reference * 100:+.3f}%"
+                if actual and reference
+                else "?"
+            )
+            self.job.note(
+                f"{adapter.name}: {order.side} IOC по {order.price} исполнен на {order.filled_qty} из {qty}; "
+                f"расчётная цена {reference}, на бирже сейчас "
+                f"{'ask' if order.side == 'BUY' else 'bid'} {actual} ({gap} от расчётной)"
+            )
 
     async def _retry_close_leg(
         self,

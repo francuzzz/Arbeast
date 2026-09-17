@@ -72,6 +72,7 @@ class ScanRow:
     fillable_qty: Decimal
     source: str
     book_age_ms: int
+    book_lag_ms: int = 0
     reference: ReferenceQuote | None = None
 
     @property
@@ -200,6 +201,7 @@ async def _scan_one(
         fillable_qty=side.fillable_qty,
         source=quote.a.source if quote.a.source == quote.b.source else "mixed",
         book_age_ms=max(quote.a.book_age_ms, quote.b.book_age_ms),
+        book_lag_ms=max(quote.a.book_lag_ms, quote.b.book_lag_ms),
         reference=ref,
     )
 

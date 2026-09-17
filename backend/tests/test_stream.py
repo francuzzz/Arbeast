@@ -187,3 +187,75 @@ def test_any_message_marks_the_connection_alive():
     s.last_message_at = 0.0
     s._handle('{"result": null, "id": 1}')     # служебный ответ на подписку
     assert time.time() - s.last_message_at < 1
+
+
+def _live(name: str = "binance") -> MarketStream:
+    s = MarketStream(name, "wss://example.invalid/ws")
+    s.connected, s.connected_since = True, time.time() - 120
+    s.last_message_at = time.time()
+    return s
+
+
+def _depth(symbol: str, event_ms: float, bids, asks) -> str:
+    import json
+
+    return json.dumps({"e": "depthUpdate", "E": int(event_ms), "s": symbol, "b": bids, "a": asks})
+
+
+def _ticker(symbol: str, event_ms: float, bid: str, ask: str) -> str:
+    import json
+
+    return json.dumps({"e": "bookTicker", "E": int(event_ms), "s": symbol,
+                       "b": bid, "B": "3", "a": ask, "A": "4"})
+
+
+def test_book_ticker_goes_on_top_of_depth():
+    """Верхушка из bookTicker поверх глубины: уровни по ту сторону отбрасываются."""
+    s = _live()
+    now_ms = time.time() * 1000
+    s._handle(_depth("ZECUSDT", now_ms, [["100", "1"], ["99", "2"]], [["101", "1"], ["102", "2"]]))
+    s._handle(_ticker("ZECUSDT", now_ms, "99.5", "101.5"))
+
+    book = s.book("ZECUSDT")
+    assert book is not None
+    assert book.bids == [(Decimal("99.5"), Decimal("3")), (Decimal("99"), Decimal("2"))]
+    assert book.asks == [(Decimal("101.5"), Decimal("4")), (Decimal("102"), Decimal("2"))]
+    assert book.best_bid == Decimal("99.5") and book.best_ask == Decimal("101.5")
+
+
+def test_late_message_is_not_a_fresh_book():
+    """Сообщение разобрано только что, но событие на бирже было две секунды назад.
+
+    Так выглядит поток, который процесс не успевает разбирать: по возрасту
+    стакан свежий, а цена в нём уже не та. 16–17.09.2026 охотник шесть раз
+    заходил на такой спред, которого на биржах уже не было.
+    """
+    s = _live()
+    s._handle(_ticker("ZECUSDT", time.time() * 1000 - 2000, "1308", "1308.7"))
+
+    assert s.book("ZECUSDT") is None
+    assert s.lag_sec >= 1.9
+    assert s.max_lag_sec_1m >= 1.9
+
+
+def test_backlogged_stream_distrusts_even_books_that_came_on_time():
+    """Пока поток разбирается с опозданием, не верим и стаканам, пришедшим вовремя."""
+    s = _live()
+    now_ms = time.time() * 1000
+    s._handle(_ticker("AKEUSDT", now_ms, "0.0203", "0.0204"))
+    assert s.book("AKEUSDT") is not None
+
+    s._handle(_ticker("ZECUSDT", now_ms - 3000, "1308", "1308.7"))
+    assert s.book("AKEUSDT") is None
+
+    s._handle(_ticker("ZECUSDT", time.time() * 1000, "1328", "1328.5"))
+    assert s.book("AKEUSDT") is not None, "догнали поток — стаканам снова верим"
+
+
+def test_message_without_event_time_is_trusted_by_age():
+    s = _live()
+    import json
+
+    s._handle(json.dumps({"e": "bookTicker", "s": "ARBUSDT", "b": "1", "B": "1", "a": "1.1", "A": "1"}))
+    book = s.book("ARBUSDT")
+    assert book is not None and book.lag_sec == 0.0

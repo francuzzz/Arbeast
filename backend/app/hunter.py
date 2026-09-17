@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 
-from . import journal
+from . import journal, tradelog
 from .config import get_settings
 from .network import is_mainnet
 from .exchanges import ExchangeError, get_adapter
@@ -272,6 +272,7 @@ class Hunter:
     def note(self, message: str) -> None:
         self.log.append(f"{time.strftime('%H:%M:%S')} {message}")
         del self.log[:-MAX_EVENTS]
+        tradelog.write("hunter", self.id, message)
 
 
 class HunterLoop:
@@ -659,7 +660,9 @@ class HunterLoop:
 
         hunter.note(
             f"{row.symbol}: вход {qty} ({row.long_exchange}→{row.short_exchange}), "
-            f"за круг {row.round_net_pct:.4f}%, задача {job.id[:8]}"
+            f"за круг {row.round_net_pct:.4f}% (спред {row.gross_pct:.4f}%, комиссии {row.fee_pct:.4f}%, "
+            f"выход {row.exit_cost_pct:.4f}%; стакан {row.source}, возраст {row.book_age_ms} мс, "
+            f"опоздание {row.book_lag_ms} мс), задача {job.id[:8]}"
         )
         journal.record_entry(
             round_id=job.id,

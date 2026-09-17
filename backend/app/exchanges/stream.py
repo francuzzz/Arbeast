@@ -15,7 +15,6 @@ import contextlib
 import json
 import logging
 import time
-from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
@@ -42,6 +41,16 @@ QUIET_BOOK_MAX_SEC = 60.0
 # парам сообщения идут постоянно, и молчание дольше пары секунд — это зависание,
 # а не тихий рынок.
 STREAM_STALL_SEC = 3.0
+# Насколько сообщение может опоздать к нам относительно времени события на
+# бирже (поле E). Возраст стакана считается от момента, когда сообщение
+# разобрано, и опоздание он не видит: если процесс не успевает разбирать поток
+# (по 54 парам это ~3200 сообщений в секунду), стакан секундной давности по
+# бирже выглядит только что пришедшим. В первую боевую ночь 16–17.09.2026
+# охотник шесть раз увидел спред 0.6–1.6%, которого на биржах уже не было:
+# IOC на ZECUSDT ушёл на Binance по 1309, а рынок стоял на 1328.
+MAX_BOOK_LAG_SEC = 1.0
+# Не чаще этого пишем в лог, что стрим отстаёт
+LAG_WARN_EVERY_SEC = 10.0
 # Пинг чаще: зависшее соединение закрывается и переподключается за 20 с, а не за 40
 PING_INTERVAL_SEC = 10.0
 PING_TIMEOUT_SEC = 10.0
@@ -79,23 +88,80 @@ def next_reconnect_delay(delay: float, lived_sec: float | None) -> float:
     return min(delay, MAX_RECONNECT_DELAY_SEC)
 
 
-@dataclass
+Levels = list[tuple[Decimal, Decimal]]
+RawLevels = list[list[str]]
+Top = tuple[str, str]
+
+
 class BookSnapshot:
-    symbol: str
-    bids: list[tuple[Decimal, Decimal]]
-    asks: list[tuple[Decimal, Decimal]]
-    updated_at: float = field(default_factory=time.time)
+    """Стакан пары из стрима.
+
+    Уровни разбираются в Decimal только когда их спросили. Стрим присылает
+    тысячи сообщений в секунду, а читается стакан раз в секунду-другую, и
+    разбор каждого сообщения целиком съедал процессор, из-за чего разбор
+    потока отставал от биржи.
+    """
+
+    __slots__ = ("symbol", "updated_at", "event_ts", "_raw_bids", "_raw_asks",
+                 "_top_bid", "_top_ask", "_bids", "_asks")
+
+    def __init__(
+        self,
+        symbol: str,
+        bids: Levels | None = None,
+        asks: Levels | None = None,
+        updated_at: float | None = None,
+        event_ts: float | None = None,
+        *,
+        raw_bids: RawLevels | None = None,
+        raw_asks: RawLevels | None = None,
+        top_bid: Top | None = None,
+        top_ask: Top | None = None,
+    ) -> None:
+        self.symbol = symbol
+        self.updated_at = time.time() if updated_at is None else updated_at
+        # Время события по часам биржи; None — если биржа его не прислала
+        self.event_ts = event_ts
+        self._raw_bids = raw_bids or []
+        self._raw_asks = raw_asks or []
+        self._top_bid = top_bid
+        self._top_ask = top_ask
+        self._bids = bids
+        self._asks = asks
 
     @property
     def age_sec(self) -> float:
         return time.time() - self.updated_at
 
     @property
+    def lag_sec(self) -> float:
+        """На сколько сообщение опоздало к нам относительно события на бирже."""
+        if self.event_ts is None:
+            return 0.0
+        return max(0.0, self.updated_at - self.event_ts)
+
+    @property
+    def bids(self) -> Levels:
+        if self._bids is None:
+            self._bids = _merge_top(_levels(self._raw_bids), self._top_bid, reverse=True)
+        return self._bids
+
+    @property
+    def asks(self) -> Levels:
+        if self._asks is None:
+            self._asks = _merge_top(_levels(self._raw_asks), self._top_ask, reverse=False)
+        return self._asks
+
+    @property
     def best_bid(self) -> Decimal | None:
+        if self._bids is None and self._top_bid is not None:
+            return Decimal(self._top_bid[0])
         return self.bids[0][0] if self.bids else None
 
     @property
     def best_ask(self) -> Decimal | None:
+        if self._asks is None and self._top_ask is not None:
+            return Decimal(self._top_ask[0])
         return self.asks[0][0] if self.asks else None
 
 
@@ -127,6 +193,29 @@ class MarketStream:
         # Когда соединение последний раз хоть что-то прислало
         self.last_message_at = 0.0
         self.last_error: str | None = None
+        # Опоздание последнего сообщения и максимумы по секундам за минуту
+        self.lag_sec = 0.0
+        self._lag_by_second: dict[int, float] = {}
+        self._lag_warned_at = 0.0
+
+    @property
+    def max_lag_sec_1m(self) -> float:
+        cutoff = int(time.time()) - 60
+        return max((v for k, v in self._lag_by_second.items() if k >= cutoff), default=0.0)
+
+    def _note_lag(self, now: float, lag: float) -> None:
+        self.lag_sec = lag
+        second = int(now)
+        if lag > self._lag_by_second.get(second, -1.0):
+            self._lag_by_second[second] = lag
+            if len(self._lag_by_second) > 120:
+                cutoff = second - 60
+                self._lag_by_second = {k: v for k, v in self._lag_by_second.items() if k >= cutoff}
+        if lag > MAX_BOOK_LAG_SEC and now - self._lag_warned_at > LAG_WARN_EVERY_SEC:
+            self._lag_warned_at = now
+            logger.warning(
+                "%s: стрим отстаёт от биржи на %.1f с — стаканам не верим", self.name, lag
+            )
 
     # --- управление подпиской ---
 
@@ -212,6 +301,10 @@ class MarketStream:
         """Свежий стакан или None, если его нет либо он протух."""
         snapshot = self._books.get(symbol.upper())
         if snapshot is None:
+            return None
+        # Сообщение пришло с опозданием, или весь поток сейчас разбирается с
+        # опозданием — цена в стакане уже не та, что на бирже.
+        if snapshot.lag_sec > MAX_BOOK_LAG_SEC or self.lag_sec > MAX_BOOK_LAG_SEC:
             return None
         age = snapshot.age_sec
         if age <= STREAM_STALL_SEC:
@@ -304,10 +397,13 @@ class MarketStream:
 
     def _handle(self, raw: str | bytes) -> None:
         # Любое сообщение — признак живого соединения, даже служебное
-        self.last_message_at = time.time()
+        now = time.time()
+        self.last_message_at = now
         try:
             msg = json.loads(raw)
         except ValueError:
+            return
+        if not isinstance(msg, dict):
             return
 
         data = msg.get("data", msg)
@@ -315,22 +411,29 @@ class MarketStream:
         symbol = data.get("s")
         if not symbol:
             return
+        event_ts = data.get("E")
+        event_ts = event_ts / 1000 if isinstance(event_ts, (int, float)) else None
+        if event_ts is not None:
+            self._note_lag(now, max(0.0, now - event_ts))
 
         if event == "depthUpdate":
-            # частичный стрим глубины — это снимок верхних уровней, а не дифф
+            # Частичный стрим глубины — это снимок верхних уровней, а не дифф.
+            # Верхушку из bookTicker он заменяет: снимок не старше её.
             self._books[symbol] = BookSnapshot(
-                symbol=symbol,
-                bids=_levels(data.get("b")),
-                asks=_levels(data.get("a")),
+                symbol, updated_at=now, event_ts=event_ts,
+                raw_bids=data.get("b"), raw_asks=data.get("a"),
             )
         elif event == "bookTicker":
-            # лучшие цены приходят чаще глубины — обновляем верхушку, не теряя остальной стакан
+            # Лучшие цены приходят чаще глубины — ставим новую верхушку поверх
+            # известной глубины, не разбирая её сейчас.
             previous = self._books.get(symbol)
-            bid, bid_qty = Decimal(data["b"]), Decimal(data["B"])
-            ask, ask_qty = Decimal(data["a"]), Decimal(data["A"])
-            bids = _merge_top(previous.bids if previous else [], bid, bid_qty, reverse=True)
-            asks = _merge_top(previous.asks if previous else [], ask, ask_qty, reverse=False)
-            self._books[symbol] = BookSnapshot(symbol=symbol, bids=bids, asks=asks)
+            self._books[symbol] = BookSnapshot(
+                symbol, updated_at=now, event_ts=event_ts,
+                raw_bids=previous._raw_bids if previous else None,
+                raw_asks=previous._raw_asks if previous else None,
+                top_bid=(data["b"], data["B"]),
+                top_ask=(data["a"], data["A"]),
+            )
 
 
 def _levels(raw: Any) -> list[tuple[Decimal, Decimal]]:
@@ -339,13 +442,14 @@ def _levels(raw: Any) -> list[tuple[Decimal, Decimal]]:
     return [(Decimal(p), Decimal(q)) for p, q in raw]
 
 
-def _merge_top(
-    levels: list[tuple[Decimal, Decimal]], price: Decimal, qty: Decimal, reverse: bool
-) -> list[tuple[Decimal, Decimal]]:
+def _merge_top(levels: Levels, top: Top | None, reverse: bool) -> Levels:
     """Ставит свежую лучшую цену поверх известной глубины.
 
     bookTicker обгоняет стрим глубины, поэтому уровни хуже новой верхушки
     остаются как есть, а всё, что оказалось по ту сторону, отбрасывается.
     """
+    if top is None:
+        return levels
+    price, qty = Decimal(top[0]), Decimal(top[1])
     keep = [(p, q) for p, q in levels if (p < price if reverse else p > price)]
     return [(price, qty), *keep]

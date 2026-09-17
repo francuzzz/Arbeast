@@ -353,3 +353,22 @@ async def test_job_refuses_to_trade_in_a_network_it_was_not_started_in(monkeypat
 
     assert job.status is JobStatus.FAILED
     assert "сеть переключилась" in (job.error or "")
+
+
+# --- разбор промахов ---
+
+
+async def test_missed_ioc_is_explained_with_the_real_price():
+    """IOC не исполнился — в логе задачи видно, где на бирже была цена.
+
+    16–17.09.2026 шесть боевых входов не состоялись, и по логу задачи нельзя
+    было понять, ушла цена за время ордера или стакан уже тогда был не тот.
+    """
+    a, b = pair(a={"fill_script": [D("0")]})
+    job = await run(entry(max_empty_parts=1, timeout_sec=1.0))
+
+    assert any(line.split(" ", 1)[1].startswith("триггер:") for line in job.log)
+    missed = [line for line in job.log if "binance: BUY IOC" in line]
+    assert missed, job.log
+    assert "исполнен на 0.000 из 1.000" in missed[0] and "на бирже сейчас ask 100.05" in missed[0]
+    assert not any("aster: SELL IOC" in line for line in job.log), "исполненную ногу не разбираем"

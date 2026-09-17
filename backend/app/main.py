@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import storage
+from . import storage, tradelog
 from .auth import require_token
 from .config import get_settings
 from .exchanges import close_all, get_adapter
@@ -77,6 +77,10 @@ if not data_dir.writable:
 elif data_dir.fresh:
     logger.warning("папка данных %s новая: истории нет. Если она была — том не подключился", data_dir.path)
 configure_journal(journal_path(current_network()))
+if data_dir.writable:
+    # Все записи охотника, задач и сторожей — в файл, общий для сетей: сеть
+    # стоит в каждой строке
+    tradelog.configure(Path(data_dir.path) / "trade.log")
 configure_guard_store(guards_path(current_network()))
 app.state.web_token = get_settings().web_token
 app.state.allow_no_auth = get_settings().allow_no_auth

@@ -32,6 +32,7 @@ from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 
+from . import tradelog
 from .exchanges import ExchangeAdapter, ExchangeError, Order, get_adapter
 from .executor import CLIENT_ID_PREFIX, OrderStyle, SpreadJob, SpreadJobConfig, start_job, stop_job
 from .positions import spread_position
@@ -148,6 +149,7 @@ class Guard:
     def note(self, message: str) -> None:
         self.log.append(f"{time.strftime('%H:%M:%S')} {message}")
         del self.log[:-100]
+        tradelog.write("guard", self.id, f"{self.config.symbol}: {message}")
 
 
 def check_thresholds(cfg: GuardConfig, net_pnl: Decimal, net_pct: Decimal) -> str | None:

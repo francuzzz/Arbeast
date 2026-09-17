@@ -62,9 +62,11 @@ async def streams() -> list[dict]:
                 "connected": stream.connected,
                 "url": stream.ws_url,
                 "symbols": sorted(stream._symbols),
+                "lagMs": int(stream.lag_sec * 1000),
+                "maxLagMs1m": int(stream.max_lag_sec_1m * 1000),
                 "books": {
-                    sym: {"ageMs": int(snap.age_sec * 1000), "bid": str(snap.best_bid or 0),
-                          "ask": str(snap.best_ask or 0)}
+                    sym: {"ageMs": int(snap.age_sec * 1000), "lagMs": int(snap.lag_sec * 1000),
+                          "bid": str(snap.best_bid or 0), "ask": str(snap.best_ask or 0)}
                     for sym, snap in stream._books.items()
                 },
                 "lastError": stream.last_error,

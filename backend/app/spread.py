@@ -62,6 +62,7 @@ class LegQuote:
     fees: Fees
     source: str = "rest"       # откуда стакан: ws или rest
     book_age_ms: int = 0       # возраст данных на момент расчёта
+    book_lag_ms: int = 0       # на сколько стакан опоздал к нам от события на бирже
 
     def buy_price(self, qty: Decimal) -> tuple[Decimal, Decimal]:
         """Во сколько обойдётся покупка qty (идём по аскам)."""
@@ -260,6 +261,7 @@ async def _leg(adapter: ExchangeAdapter, symbol: str, depth: int, allow_rest: bo
         # Стакан из стрима: сетевых запросов на этом пути нет вовсе.
         book = OrderBook(symbol=symbol, bids=snapshot.bids, asks=snapshot.asks)
         source, age_ms = "ws", int(snapshot.age_sec * 1000)
+        lag_ms = int(snapshot.lag_sec * 1000)
         best_bid, best_ask = book.best_bid, book.best_ask
         last = (best_bid + best_ask) / 2 if best_bid and best_ask else funding.mark_price
     else:
@@ -269,7 +271,7 @@ async def _leg(adapter: ExchangeAdapter, symbol: str, depth: int, allow_rest: bo
         ticker, book = await asyncio.gather(
             adapter.ticker(symbol), adapter.order_book(symbol, depth)
         )
-        source, age_ms, last = "rest", 0, ticker.price
+        source, age_ms, lag_ms, last = "rest", 0, 0, ticker.price
 
     return LegQuote(
         exchange=adapter.name,
@@ -280,6 +282,7 @@ async def _leg(adapter: ExchangeAdapter, symbol: str, depth: int, allow_rest: bo
         fees=fees,
         source=source,
         book_age_ms=age_ms,
+        book_lag_ms=lag_ms,
     )
 
 
