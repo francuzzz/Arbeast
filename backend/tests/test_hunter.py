@@ -498,7 +498,9 @@ async def test_tracker_needs_no_margin(tmp_path):
 
     a.balance = broke
 
-    hunter = await hunt(config(dry_run=True, margin_per_position=D("1000")))
+    # Тейк задаётся в процентах: в USDT он при ноге 1500 оказался бы ниже
+    # стоимости выхода, и охотник справедливо не стал бы заходить
+    hunter = await hunt(config(dry_run=True, margin_per_position=D("1000"), take_profit_pct=D("1")))
 
     assert hunter.status is not HunterStatus.FAILED, hunter.log
     assert hunter.shots
@@ -730,3 +732,61 @@ async def test_leverage_is_prewarmed_for_the_whole_selection():
 
     assert not hunter.shots
     assert ("BTCUSDT", 3) in a.leverage_calls and ("BTCUSDT", 3) in b.leverage_calls
+
+
+# --- чему не давать заходить ---
+
+
+def row_for(symbol: str = "BTCUSDT", exit_cost: str = "0.05", round_pct: str = "1.0"):
+    from app.scanner import ScanRow
+
+    return ScanRow(
+        symbol=symbol, direction="A_LONG_B_SHORT", long_exchange="binance", short_exchange="aster",
+        qty=D("1"), notional=D("100"), gross_pct=D(round_pct), fee_pct=D("0.16"), net_pct=D(round_pct),
+        exit_cost_pct=D(exit_cost), round_net_pct=D(round_pct), reverse_pct=D("-1"),
+        funding_24h_pct=ZERO_D, fillable_qty=D("1"), source="ws", book_age_ms=0,
+    )
+
+
+ZERO_D = D("0")
+
+
+def loop_with(**kw):
+    return HunterLoop(Hunter(id="h", config=config(**kw)))
+
+
+def test_take_below_the_cost_of_getting_out_is_refused():
+    """18.09 тейк 0.2% при комиссиях и выходе не покрывал даже издержки."""
+    loop = loop_with(take_profit_pct=D("0.2"), take_profit_usdt=None)
+    assert not loop._can_take(row_for(exit_cost="0.05"))
+    assert any("ниже стоимости выхода" in line for line in loop.hunter.log)
+
+    assert loop_with(take_profit_pct=D("0.6"), take_profit_usdt=None)._can_take(row_for(exit_cost="0.05"))
+
+
+def test_take_in_usdt_is_compared_in_percent_of_the_leg():
+    loop = loop_with(take_profit_pct=None, take_profit_usdt=D("0.1"), notional=D("100"))
+    assert not loop._can_take(row_for()), "0.1 USDT на ноге 100 — это 0.1%"
+    assert loop_with(take_profit_pct=None, take_profit_usdt=D("1"), notional=D("100"))._can_take(row_for())
+
+
+def test_jumpy_pair_is_skipped(monkeypatch):
+    loop = loop_with(take_profit_pct=D("1"), take_profit_usdt=None)
+    monkeypatch.setattr(loop, "_max_move_15m", lambda s: D("2.5"))
+    assert not loop._can_take(row_for(symbol="GUSDT"))
+    assert any("15-минутный ход" in line for line in loop.hunter.log)
+
+    monkeypatch.setattr(loop, "_max_move_15m", lambda s: D("0.9"))
+    assert loop._can_take(row_for(symbol="GUSDT"))
+
+
+def test_pair_is_closed_after_losing_rounds():
+    loop = loop_with(take_profit_pct=D("1"), take_profit_usdt=None)
+    loop._remember_outcome("GUSDT", D("-0.1"))
+    assert loop._can_take(row_for(symbol="GUSDT")), "один минус — ещё не приговор"
+    loop._remember_outcome("GUSDT", D("-0.2"))
+    assert not loop._can_take(row_for(symbol="GUSDT"))
+    assert any("убыточных круга подряд" in line for line in loop.hunter.log)
+
+    loop._remember_outcome("GUSDT", D("0.3"))
+    assert loop._losses.get("GUSDT") is None, "плюсовой круг обнуляет счётчик"

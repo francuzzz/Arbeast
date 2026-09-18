@@ -260,3 +260,33 @@ def test_zero_threshold_is_refused():
 
     # А пустой порог — это просто «порога нет», и он законен
     validate_thresholds(D("0.2"), None, None, None)
+
+
+async def test_guards_saved_by_an_older_version_restore_with_defaults(tmp_path):
+    """В сохранённом файле может не быть полей, появившихся позже."""
+    import json
+
+    from app import protection
+    from app.protection import GuardStatus, list_guards, restore_guards
+
+    store = tmp_path / "guards.json"
+    store.write_text(json.dumps([{
+        "id": "old1", "network": "mainnet", "status": "WATCHING", "armed": True, "reason": None,
+        "closeAttempts": 0,
+        "config": {"symbol": "GUSDT", "exchange_a": "binance", "exchange_b": "aster",
+                   "take_profit_pct": "0.2", "take_profit_usdt": None, "stop_loss_pct": None,
+                   "stop_loss_usdt": None, "order_style": "MARKET", "part_qty": None,
+                   "interval_sec": 0.0, "poll_interval_sec": 2.0, "arm_timeout_sec": 90.0},
+    }]), encoding="utf-8")
+    protection.configure_store(store)
+    try:
+        assert restore_guards() == 1
+        guard = next(g for g in list_guards() if g.id == "old1")
+        assert guard.config.close_slippage_pct == Decimal("0.05")
+        assert guard.status is GuardStatus.WATCHING
+        await asyncio.sleep(0)
+    finally:
+        for g in list_guards():
+            protection.stop_guard(g.id)
+        protection._guards.clear()
+        protection._watchers.clear()

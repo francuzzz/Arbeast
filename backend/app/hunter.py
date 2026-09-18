@@ -60,6 +60,7 @@ from .spread import NoLiveBook
 logger = logging.getLogger(__name__)
 
 ZERO = Decimal(0)
+HUNDRED = Decimal(100)
 MAX_CONSECUTIVE_FAILURES = 10
 MAX_EVENTS = 200
 # Паузу биржи пережидаем кусками: запись в журнал раз в пять минут показывает,
@@ -104,6 +105,25 @@ EXPOSURE_MAX_AGE_SEC = 6.0
 LEVERAGE_PREWARM_PAUSE_SEC = 0.2
 SKIP_NOTE_EVERY_SEC = 10.0
 
+# --- чему не давать заходить ---
+#
+# 18.09.2026 на проде из 137 кругов исполнилось 8, все на GUSDT, и все в минус:
+# −0.78 USDT. Вход исполнялся даже лучше расчёта (0.76% против 0.63%), а
+# закрытие уходило в среднем на 0.3% хуже стакана, по которому сработал порог.
+# Тейк 0.2% такого шума не покрывает. Отсюда три ограничителя:
+#
+# Тейк должен покрывать стоимость выхода: комиссии входа (они уже уплачены и в
+# тейк не входят), переход через спред на выходе и запас на исполнение.
+EXIT_SLIPPAGE_BUFFER_PCT = Decimal("0.2")
+# Пара, у которой за сутки был 15-минутный ход больше этого, — не наш рынок:
+# у GUSDT он 2.26%, у USELESSUSDT 5.05%, а у половины рынка ниже 1.5%.
+MAX_MOVE_15M_PCT = Decimal("2.0")
+# Сколько убыточных кругов подряд по паре терпим и насколько её потом закрываем
+MAX_LOSSES_BEFORE_COOLDOWN = 2
+LOSS_COOLDOWN_SEC = 6 * 3600.0
+# Как часто пересчитываем ход цены по паре
+MOVE_TTL_SEC = 900.0
+
 
 class HunterStatus(str, Enum):
     HUNTING = "HUNTING"
@@ -140,6 +160,10 @@ class HunterConfig:
     order_style: OrderStyle = "IOC"
     # Очерёдность ног: None — разом, имя биржи — сначала на ней (см. SpreadJobConfig)
     first_leg: str | None = None
+    # Запас на исполнение выхода поверх комиссий и перехода через спред
+    exit_slippage_buffer_pct: Decimal = EXIT_SLIPPAGE_BUFFER_PCT
+    # Порог суточной дёрганности пары; 0 — не фильтровать
+    max_move_15m_pct: Decimal = MAX_MOVE_15M_PCT
     max_slippage_pct: Decimal = Decimal("0.05")
     # Следопыт: всё как на охоте, но вместо ордеров — запись в журнал. Нужен,
     # чтобы проверять пороги и характеры, не платя за проверку. Метрика входа
@@ -168,7 +192,9 @@ class HunterConfig:
     take_profit_usdt: Decimal | None = None
     stop_loss_pct: Decimal | None = None
     stop_loss_usdt: Decimal | None = None
-    guard_order_style: OrderStyle = "MARKET"
+    # Сторож закрывает лимиткой с допуском, а не по рынку: рыночный выход
+    # 18.09.2026 исполнялся на 0.3–1.4% хуже стакана (см. protection)
+    guard_order_style: OrderStyle = "IOC"
 
     @property
     def has_exit_plan(self) -> bool:
@@ -322,6 +348,11 @@ class HunterLoop:
         # Когда последний раз писали, что в пару заходить нельзя
         self._blocked_noted: dict[str, float] = {}
         self._skip_noted: dict[str, float] = {}
+        # Убыточные круги по паре и до какого времени пара закрыта
+        self._losses: dict[str, int] = {}
+        self._cooling_until: dict[str, float] = {}
+        # Самый большой 15-минутный ход пары за сутки: символ → (значение, когда считали)
+        self._move: dict[str, tuple[Decimal | None, float]] = {}
         # Пары текущей выборки — на их стаканы охотник реагирует
         self._targets_now: set[str] = set()
         # Пары со сменившимся стаканом: символ → когда пришло первое обновление
@@ -637,6 +668,32 @@ class HunterLoop:
                 row.symbol, f"{row.symbol}: за круг {row.round_net_pct:.4f}%, но стакан не вмещает объём"
             )
             return False
+        cooling = self._cooling_until.get(row.symbol, 0.0)
+        if cooling > time.time():
+            self._note_skip(
+                row.symbol,
+                f"{row.symbol}: {self._losses.get(row.symbol, 0)} убыточных круга подряд — "
+                f"пара закрыта ещё на {(cooling - time.time()) / 3600:.1f} ч",
+            )
+            return False
+        min_take = self._min_take_pct(row)
+        take = self._take_profit_pct(cfg)
+        if take is not None and min_take is not None and take < min_take:
+            self._note_skip(
+                row.symbol,
+                f"{row.symbol}: тейк {take}% ниже стоимости выхода {min_take:.2f}% "
+                f"(комиссии входа {row.fee_pct / 2:.2f}%, выход {row.exit_cost_pct:.2f}%, "
+                f"запас на исполнение {cfg.exit_slippage_buffer_pct}%) — не заходим",
+            )
+            return False
+        move = self._max_move_15m(row.symbol)
+        if cfg.max_move_15m_pct > 0 and move is not None and move > cfg.max_move_15m_pct:
+            self._note_skip(
+                row.symbol,
+                f"{row.symbol}: за сутки был 15-минутный ход {move:.2f}% при пределе "
+                f"{cfg.max_move_15m_pct}% — на таком рынке выход дороже спреда",
+            )
+            return False
         if cfg.max_exit_cost_pct is not None and row.exit_cost_pct > cfg.max_exit_cost_pct:
             self._note_skip(
                 row.symbol,
@@ -705,6 +762,26 @@ class HunterLoop:
         )
         if net is not None:
             hunter.note(f"{shot.symbol}: круг закрыт, итог {net:.4f} USDT — {reason}")
+            self._remember_outcome(shot.symbol, net)
+
+    def _remember_outcome(self, symbol: str, net: Decimal) -> None:
+        """Убыточные круги подряд закрывают пару на время.
+
+        Пара, на которой уже дважды потеряли, обычно не «не повезло», а слишком
+        дёрганая для нашей скорости: 18.09.2026 восемь минусовых кругов подряд
+        были на одной паре.
+        """
+        if net > 0:
+            self._losses.pop(symbol, None)
+            return
+        losses = self._losses.get(symbol, 0) + 1
+        self._losses[symbol] = losses
+        if losses >= MAX_LOSSES_BEFORE_COOLDOWN:
+            self._cooling_until[symbol] = time.time() + LOSS_COOLDOWN_SEC
+            self.hunter.note(
+                f"{symbol}: {losses} убыточных круга подряд — не заходим "
+                f"{LOSS_COOLDOWN_SEC / 3600:.0f} ч"
+            )
 
     def _still_busy(self, shot: HunterShot) -> bool:
         # Бумажный круг закрывает `_review_paper`, а не таймауты задач: ни
@@ -944,6 +1021,47 @@ class HunterLoop:
             self._note_blocked(symbol, f"на биржах уже есть позиция ({legs})")
             return False
         return True
+
+    def _take_profit_pct(self, cfg: HunterConfig) -> Decimal | None:
+        """Тейк в процентах от номинала ноги; заданный в USDT пересчитывается."""
+        if cfg.take_profit_pct is not None:
+            return cfg.take_profit_pct
+        if cfg.take_profit_usdt is not None and cfg.leg_notional > 0:
+            return cfg.take_profit_usdt / cfg.leg_notional * HUNDRED
+        return None
+
+    def _min_take_pct(self, row: ScanRow) -> Decimal | None:
+        """Ниже какого тейка круг не окупается.
+
+        Комиссии входа уже уплачены и в порог сторожа не входят, но круг их
+        должен вернуть. Выход — ещё один переход через спред, и он исполняется
+        хуже расчёта: на это закладывается запас.
+        """
+        return row.fee_pct / 2 + row.exit_cost_pct + self.cfg.exit_slippage_buffer_pct
+
+    def _max_move_15m(self, symbol: str) -> Decimal | None:
+        """Самый большой ход цены за 15 минут в последние сутки. None — данных нет."""
+        import math
+
+        from .basis_history import STEP_SEC, store_for
+        from .network import current
+
+        hit = self._move.get(symbol)
+        now = time.time()
+        if hit is not None and now - hit[1] < MOVE_TTL_SEC:
+            return hit[0]
+        value: Decimal | None = None
+        try:
+            closes = store_for(current()).get(self.cfg.exchange_a, symbol)
+        except Exception:   # история цен — подсказка, а не условие работы
+            closes = None
+        if closes is not None:
+            points = [v for v in closes.values[-int(86400 / STEP_SEC):] if not math.isnan(v) and v > 0]
+            moves = [abs(points[i] / points[i - 1] - 1) * 100 for i in range(1, len(points))]
+            if len(moves) >= 24:
+                value = Decimal(str(round(max(moves), 4)))
+        self._move[symbol] = (value, now)
+        return value
 
     def _note_skip(self, symbol: str, text: str) -> None:
         # Реакция на стакан проверяет пару много раз в секунду — пишем реже

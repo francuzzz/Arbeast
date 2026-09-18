@@ -54,7 +54,11 @@ class HunterRequest(BaseModel):
     takeProfitUsdt: Decimal | None = None
     stopLossPct: Decimal | None = None
     stopLossUsdt: Decimal | None = None
-    guardOrderStyle: str = "MARKET"
+    guardOrderStyle: str = "IOC"
+    # Запас на исполнение выхода поверх комиссий и перехода через спред
+    exitSlippageBufferPct: Decimal = Field(default=Decimal("0.2"), ge=0)
+    # Пары с большим 15-минутным ходом за сутки пропускаем; 0 — не фильтровать
+    maxMove15mPct: Decimal = Field(default=Decimal("2"), ge=0)
 
 
 def _json(s: Hunter) -> dict:
@@ -77,6 +81,9 @@ def _json(s: Hunter) -> dict:
         "maxPositions": cfg.max_positions,
         "orderStyle": cfg.order_style,
         "firstLeg": cfg.first_leg,
+        "exitSlippageBufferPct": str(cfg.exit_slippage_buffer_pct),
+        "maxMove15mPct": str(cfg.max_move_15m_pct),
+        "guardOrderStyle": cfg.guard_order_style,
         "dryRun": cfg.dry_run,
         "universeFilter": cfg.universe_filter,
         "universeLimit": cfg.universe_limit,
@@ -147,6 +154,8 @@ async def start(req: HunterRequest) -> dict:
         stop_loss_pct=req.stopLossPct,
         stop_loss_usdt=req.stopLossUsdt,
         guard_order_style=req.guardOrderStyle,  # type: ignore[arg-type]
+        exit_slippage_buffer_pct=req.exitSlippageBufferPct,
+        max_move_15m_pct=req.maxMove15mPct,
     )
     # Проверяем до запуска: отказ ответом на кнопку понятнее, чем охотник,
     # который появился в списке и тут же упал.

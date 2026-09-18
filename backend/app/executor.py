@@ -376,11 +376,16 @@ class SpreadExecutor:
             else:
                 empty_parts = 0
 
+            # Ожидание против факта: по нему видно, во что обходится задержка
+            # между замером и исполнением. На закрытии именно она съедала прибыль.
+            slip = fill.realized_spread_pct - fill.spread_pct
             job.note(
                 f"порция {index}: {fill.buy_qty} @ {fill.buy_price} / "
                 f"{fill.sell_qty} @ {fill.sell_price}, "
                 f"спред {fill.realized_spread_pct:.4f}% "
                 f"(нетто {fill.realized_net_spread_pct:.4f}%)"
+                + (f", ожидали {fill.spread_pct:.4f}%, {'хуже' if slip < 0 else 'лучше'} на "
+                   f"{abs(slip):.4f}%" if fill.buy_qty > 0 or fill.sell_qty > 0 else "")
                 + (f", хвост {fill.residual_delta}" if fill.residual_delta else "")
             )
 

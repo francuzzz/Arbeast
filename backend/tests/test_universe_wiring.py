@@ -143,7 +143,9 @@ def test_hunter_never_takes_mismatched_contracts():
             fillable_qty=D("1"), source="ws", book_age_ms=0,
         )
 
-    loop = HunterLoop(Hunter(id="h", config=HunterConfig(take_profit_pct=D("0.2"))))
+    # Тейк выше стоимости выхода: иначе охотник не зайдёт вовсе, и проверка
+    # про разные контракты ничего не показала бы
+    loop = HunterLoop(Hunter(id="h", config=HunterConfig(take_profit_pct=D("0.5"))))
 
     assert not loop._can_take(row("8110", "-98"))
     assert loop._can_take(row("0.6", "-0.7"))

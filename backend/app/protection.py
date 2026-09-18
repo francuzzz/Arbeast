@@ -43,13 +43,18 @@ ZERO = Decimal(0)
 # Сколько сетевых сбоев подряд терпим, прежде чем признать защиту неработающей
 MAX_CONSECUTIVE_FAILURES = 5
 # Сколько раз пытаемся закрыть позицию, прежде чем признать, что не выходит
-MAX_CLOSE_ATTEMPTS = 5
+MAX_CLOSE_ATTEMPTS = 8
+# С какой попытки закрываем по рынку, не торгуясь за цену
+MARKET_AFTER_ATTEMPTS = 4
 # Сколько ждём одну закрывающую задачу
 CLOSE_JOB_TIMEOUT_SEC = 120.0
 # Пауза перед проверкой, чтобы биржи успели отразить сделки в позициях
 CLOSE_SETTLE_SEC = 1.0
 
-DECIMAL_FIELDS = ("take_profit_pct", "take_profit_usdt", "stop_loss_pct", "stop_loss_usdt", "part_qty")
+DECIMAL_FIELDS = (
+    "take_profit_pct", "take_profit_usdt", "stop_loss_pct", "stop_loss_usdt", "part_qty",
+    "close_slippage_pct",
+)
 
 
 def validate_thresholds(
@@ -102,8 +107,13 @@ class GuardConfig:
     # сработает при результате закрытия <= -значение.
     stop_loss_pct: Decimal | None = None
     stop_loss_usdt: Decimal | None = None
-    # Стоп обязан исполниться, поэтому по умолчанию рынок, а не мейкер.
-    order_style: OrderStyle = "MARKET"
+    # Закрываем лимиткой IOC с допуском к цене, а не рынком: 18.09.2026 восемь
+    # закрытий по рынку на GUSDT исполнились в среднем на 0.3% хуже стакана, по
+    # которому сработал порог, а в худшем — на 1.4%. Допуск растёт с попытками,
+    # и если цена так и не даётся, последние попытки идут по рынку: незакрытая
+    # позиция опаснее плохой цены.
+    order_style: OrderStyle = "IOC"
+    close_slippage_pct: Decimal = Decimal("0.05")
     part_qty: Decimal | None = None       # None — закрывать одной порцией
     interval_sec: float = 0.0
     poll_interval_sec: float = 2.0
@@ -360,8 +370,12 @@ class GuardWatcher:
     async def _close_once(self, legs: dict[str, Decimal]) -> None:
         guard, cfg = self.guard, self.cfg
         qty_a, qty_b = legs[cfg.exchange_a], legs[cfg.exchange_b]
-        # Первая попытка — как настроено, повторные — по рынку: закрыть важнее цены
-        style: OrderStyle = cfg.order_style if guard.close_attempts <= 1 else "MARKET"
+        # Допуск к цене расширяется с каждой попыткой, а после MARKET_AFTER_ATTEMPTS
+        # закрываем по рынку: цена уже не важнее самого закрытия
+        market = guard.close_attempts >= MARKET_AFTER_ATTEMPTS
+        style: OrderStyle = "MARKET" if market else cfg.order_style
+        slippage = cfg.close_slippage_pct * max(1, guard.close_attempts)
+        limit = "по рынку" if market else f"допуск {slippage}%"
 
         if qty_a != 0 and qty_b != 0 and (qty_a > 0) != (qty_b > 0):
             qty = min(abs(qty_a), abs(qty_b))
@@ -376,12 +390,15 @@ class GuardWatcher:
                     # Позицию надо закрыть по факту срабатывания, а не ждать спреда.
                     trigger_spread_pct=Decimal("-1000"),
                     order_style=style,
+                    max_slippage_pct=slippage,
                     reduce_only=True,
                     interval_sec=cfg.interval_sec,
                 )
             )
             guard.job_id = job.id
-            guard.note(f"попытка {guard.close_attempts}: закрытие {qty} задачей {job.id[:8]}")
+            guard.note(
+                f"попытка {guard.close_attempts}: закрытие {qty} задачей {job.id[:8]} ({limit})"
+            )
             await self._wait(job)
             return
 
@@ -495,7 +512,13 @@ def restore_guards() -> int:
             continue
         raw = dict(item["config"])
         for name in DECIMAL_FIELDS:
-            raw[name] = Decimal(raw[name]) if raw.get(name) is not None else None
+            # Поля, которых не было в старом файле, берут значение по умолчанию:
+            # пустой допуск к цене уронил бы закрытие уже на бирже
+            if name not in raw:
+                continue
+            raw[name] = Decimal(raw[name]) if raw[name] is not None else None
+        if raw.get("close_slippage_pct") is None:
+            raw.pop("close_slippage_pct", None)
         guard = Guard(
             id=item["id"],
             config=GuardConfig(**raw),

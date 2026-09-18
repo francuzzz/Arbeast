@@ -399,6 +399,8 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
   const [maxPositions, setMaxPositions] = useState("3");
   const [orderStyle, setOrderStyle] = useState<OrderStyle>("IOC");
   const [firstLeg, setFirstLeg] = useState<string | null>(null);
+  const [exitBuffer, setExitBuffer] = useState("0.2");
+  const [maxMove, setMaxMove] = useState("2");
   const [maxSlippagePct, setMaxSlippagePct] = useState("0.05");
   const [dryRunChoice, setDryRun] = useState(false);
   // На боевой сети, пока торговля там не открыта (ALLOW_MAINNET), охотник —
@@ -461,6 +463,8 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
         maxPositions: positions,
         orderStyle,
         firstLeg: orderStyle === "MAKER" ? null : firstLeg,
+        exitSlippageBufferPct: exitBuffer,
+        maxMove15mPct: maxMove,
         maxSlippagePct,
         universeFilter,
         universeLimit: parseInt(universeLimit) || DEFAULT_UNIVERSE_LIMIT,
@@ -622,6 +626,27 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
             )}
           </div>
         )}
+
+        <div className="grid grid-cols-2 gap-2 mt-2 first:mt-0 [&>*]:mt-0">
+          <Field label="запас на выход, %" hint="сверх комиссий и спреда">
+            <input
+              value={exitBuffer}
+              onChange={(e) => setExitBuffer(decimalInput(e.target.value))}
+              title="тейк ниже стоимости выхода плюс этот запас — в пару не заходим: выход исполняется хуже стакана"
+              className={inputCls}
+              inputMode="decimal"
+            />
+          </Field>
+          <Field label="ход за 15 мин, не больше %" hint="0 — не фильтровать">
+            <input
+              value={maxMove}
+              onChange={(e) => setMaxMove(decimalInput(e.target.value))}
+              title="самый большой 15-минутный ход пары за сутки; на дёрганых парах выход дороже спреда"
+              className={inputCls}
+              inputMode="decimal"
+            />
+          </Field>
+        </div>
 
         {orderStyle === "IOC" && (
           <Field label="допуск к цене, %">

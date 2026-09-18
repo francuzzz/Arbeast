@@ -674,6 +674,9 @@ export interface Hunter {
   maxPositions: number;
   orderStyle: OrderStyle;
   firstLeg: string | null;
+  exitSlippageBufferPct: string;
+  maxMove15mPct: string;
+  guardOrderStyle: OrderStyle;
   // Следопыт: считает и пишет в журнал, ордеров не ставит
   dryRun: boolean;
   universeFilter: UniverseFilter;
@@ -707,6 +710,8 @@ export interface HunterRequest {
   orderStyle?: OrderStyle;
   // null — ноги разом; имя биржи — сначала на ней, потом рыночный хедж
   firstLeg?: string | null;
+  exitSlippageBufferPct?: string;
+  maxMove15mPct?: string;
   maxSlippagePct?: string;
   // Какие пары обходить: фильтр выборки и её размер
   universeFilter?: UniverseFilter;
