@@ -517,6 +517,7 @@ export interface BasisStatus {
   exchangeErrors: Record<string, string>;
   exchanges: string[];
   bucketSec: number;
+  shortWindowSec: number;
   retentionDays: number;
   history: {
     running: boolean;
@@ -550,6 +551,12 @@ export interface BasisRow {
   nowPct: string;
   deviationPct: string;
   z: string;
+  // Короткое окно: отклонение от среднего за последние два часа
+  shortMeanPct: string | null;
+  shortSigmaPct: string | null;
+  shortDeviationPct: string | null;
+  shortZ: string | null;
+  shortPoints: number;
   longExchange: string;
   shortExchange: string;
   entryPct: string;

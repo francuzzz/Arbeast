@@ -215,6 +215,12 @@ class BasisRow:
     now_pct: float
     deviation_pct: float
     z: float
+    # Короткое окно: среднее, разброс и отклонение за последние два часа
+    short_mean_pct: float | None
+    short_sigma_pct: float | None
+    short_deviation_pct: float | None
+    short_z: float | None
+    short_points: int
     long_exchange: str
     short_exchange: str
     entry_pct: float
@@ -280,6 +286,15 @@ def score_pair(
     symbol, ex_a, ex_b = key
     deviation = now.mid - stats.baseline
     z = deviation / stats.sigma
+    # Короткое окно: то же отклонение, но от среднего за последние два часа
+    short = collector.short_stats(key)
+    short_mean = short_sigma = short_dev = short_z = None
+    short_points = 0
+    if short is not None:
+        short_mean, raw_sigma, short_points = short
+        short_sigma = max(raw_sigma, MIN_SIGMA_PCT)
+        short_dev = now.mid - short_mean
+        short_z = short_dev / short_sigma
     sign = 1 if deviation >= 0 else -1
     # A дороже обычного — шортим A, покупаем B
     long_ex, short_ex, entry = (ex_b, ex_a, now.long_b) if sign > 0 else (ex_a, ex_b, now.long_a)
@@ -305,7 +320,11 @@ def score_pair(
 
     parts: dict[str, float] = {}
     reasons: list[str] = []
-    parts["spike"] = clamp((abs(z) - 2) / 3)
+    # Всплеск берём по тому окну, где он заметнее, и только если оба окна
+    # смотрят в одну сторону: месячное сглаживает движения, живущие минуты
+    same_way = short_z is not None and (short_z >= 0) == (z >= 0)
+    spike_z = max(abs(z), abs(short_z)) if same_way else abs(z)
+    parts["spike"] = clamp((spike_z - 2) / 3)
     confidence = min(len(same_side) / 5, 1.0)
     if same_side:
         parts["reverts"] = UNKNOWN * (1 - confidence) + len(reverted) / len(same_side) * confidence
@@ -387,6 +406,8 @@ def score_pair(
         baseline_pct=stats.baseline, sigma_pct=stats.sigma, near_zero_share=stats.near_zero_share,
         min_pct=stats.minimum, max_pct=stats.maximum,
         now_pct=now.mid, deviation_pct=deviation, z=z,
+        short_mean_pct=short_mean, short_sigma_pct=short_sigma,
+        short_deviation_pct=short_dev, short_z=short_z, short_points=short_points,
         long_exchange=long_ex, short_exchange=short_ex, entry_pct=entry,
         exit_cost_pct=now.exit, edge_pct=edge,
         episodes=len(same_side),

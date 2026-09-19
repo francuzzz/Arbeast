@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import sqlite3
 import time
+from array import array
 from dataclasses import dataclass, field
 from decimal import Decimal
 from itertools import combinations
@@ -52,6 +54,13 @@ ELIGIBLE_TTL_SEC = 60.0
 # Устаревшие цены биржи в замер не идут: пропущенный опрос не должен
 # выдавать старое расхождение за нынешнее
 MAX_BOOK_AGE_SEC = 30.0
+# Короткое окно: расхождение за последние два часа, замер к замеру. Корзины по
+# 15 минут такие движения сглаживают, а живут они минутами — именно их и видно
+# в чужих терминалах как «rolling z-score».
+SHORT_WINDOW_SEC = 7200
+SHORT_POINTS = int(SHORT_WINDOW_SEC / SAMPLE_SEC)
+# Меньше этого считать среднее и разброс не по чему
+MIN_SHORT_POINTS = 60
 
 Key = tuple[str, str, str]   # (символ, биржа A, биржа B), A раньше B в списке бирж
 
@@ -78,6 +87,44 @@ def measure(a_bid: float, a_ask: float, b_bid: float, b_ask: float) -> tuple[flo
     long_b = (a_bid - b_ask) / b_ask * 100
     exit_cost = ((a_ask - a_bid) / 2 + (b_ask - b_bid) / 2) / ref * 100
     return mid, long_a, long_b, exit_cost
+
+
+class Ring:
+    """Последние N значений по паре: массив чисел вместо списка объектов.
+
+    По 1600 парам бирж список питоновских чисел занял бы десятки мегабайт —
+    на машине с гигабайтом это заметно. Массив double на 480 точек весит
+    четыре килобайта.
+    """
+
+    __slots__ = ("values", "pos", "count")
+
+    def __init__(self, size: int = SHORT_POINTS) -> None:
+        self.values = array("d", [0.0]) * size
+        self.pos = 0
+        self.count = 0
+
+    def add(self, value: float) -> None:
+        self.values[self.pos] = value
+        self.pos = (self.pos + 1) % len(self.values)
+        self.count = min(self.count + 1, len(self.values))
+
+    def stats(self) -> tuple[float, float, int] | None:
+        """Среднее, стандартное отклонение и число точек окна."""
+        n = self.count
+        if n < MIN_SHORT_POINTS:
+            return None
+        size = len(self.values)
+        start = (self.pos - n) % size
+        total = 0.0
+        for i in range(n):
+            total += self.values[(start + i) % size]
+        mean = total / n
+        var = 0.0
+        for i in range(n):
+            d = self.values[(start + i) % size] - mean
+            var += d * d
+        return mean, math.sqrt(var / n), n
 
 
 @dataclass
@@ -227,6 +274,8 @@ class BasisCollector:
         self._clock = clock
         self.status = BasisStatus()
         self.latest: dict[Key, Sample] = {}
+        # Расхождение за последние два часа по каждой паре бирж
+        self.recent: dict[Key, Ring] = {}
         self._buckets: dict[Key, Bucket] = {}
         self._bucket_ts: int | None = None
         self._eligible: dict[tuple[str, str], set[str]] = {}
@@ -306,6 +355,7 @@ class BasisCollector:
             # Другая сеть — другой рынок: недописанные корзины старой сети
             # в новую базу не кладём, ошибки старых хостов не показываем
             self._buckets, self._bucket_ts, self.latest = {}, None, {}
+            self.recent = {}
             self.status.exchanges = {}
             self._eligible_at = 0.0
             self._network = network
@@ -332,6 +382,7 @@ class BasisCollector:
                 sample = Sample(now, *measured)
                 key = (symbol, ex_a, ex_b)
                 self.latest[key] = sample
+                self.recent.setdefault(key, Ring()).add(sample.mid)
                 self._buckets.setdefault(key, Bucket()).add(sample)
                 count += 1
 
@@ -339,12 +390,18 @@ class BasisCollector:
         stale = [k for k, s in self.latest.items() if now - s.ts > MAX_BOOK_AGE_SEC]
         for key in stale:
             del self.latest[key]
+            self.recent.pop(key, None)
 
         st = self.status
         st.samples += 1
         st.pairs = count
         st.last_sample_at = now
         st.last_error = None
+
+    def short_stats(self, key: Key) -> tuple[float, float, int] | None:
+        """Среднее и разброс расхождения за короткое окно. None — данных мало."""
+        ring = self.recent.get(key)
+        return ring.stats() if ring is not None else None
 
     async def _flush(self, network: str) -> None:
         buckets, ts = self._buckets, self._bucket_ts

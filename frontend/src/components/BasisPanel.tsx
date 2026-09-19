@@ -184,8 +184,14 @@ export function BasisPanel() {
               <th className="font-normal py-1.5 text-right" title="обычное расхождение A − B за 30 дней → сейчас">
                 Обычно → сейчас
               </th>
-              <th className="font-normal py-1.5 text-right" title="сейчас минус обычно; в скобках — в сигмах разброса">
+              <th className="font-normal py-1.5 text-right" title="сейчас минус обычно за месяц; в скобках — в сигмах разброса">
                 Всплеск
+              </th>
+              <th
+                className="font-normal py-1.5 text-right"
+                title="то же, но относительно среднего за последние два часа: месячное окно сглаживает движения, которые живут минуты"
+              >
+                За 2 часа
               </th>
               <th className="font-normal py-1.5 text-right" title="всплеск минус комиссии круга и два перехода через спред">
                 Запас
@@ -219,7 +225,7 @@ export function BasisPanel() {
             ))}
             {rows.length === 0 && (
               <tr>
-                <td colSpan={12} className="px-3 py-6 text-center text-text-faint">
+                <td colSpan={13} className="px-3 py-6 text-center text-text-faint">
                   {analysis.error
                     ? analysis.error
                     : st && st.history.seriesReady === 0
@@ -262,6 +268,7 @@ function ScoreBadge({ row }: { row: BasisRow }) {
 
 function BasisRowView({ row: r, selected, onSelect }: { row: BasisRow; selected: boolean; onSelect: () => void }) {
   const z = parseFloat(r.z);
+  const shortZ = r.shortZ === null ? null : parseFloat(r.shortZ);
   return (
     <tr
       onClick={onSelect}
@@ -284,6 +291,18 @@ function BasisRowView({ row: r, selected, onSelect }: { row: BasisRow; selected:
       </td>
       <td className={`py-1.5 text-right num ${Math.abs(z) >= 3 ? "text-accent font-medium" : "text-text-dim"}`}>
         {signed(r.deviationPct, 2)} <span className="text-text-faint">({z.toFixed(1)}σ)</span>
+      </td>
+      <td
+        className={`py-1.5 text-right num ${shortZ !== null && Math.abs(shortZ) >= 3 ? "text-accent font-medium" : "text-text-dim"}`}
+        title={r.shortPoints ? `замеров в окне: ${r.shortPoints}` : "данных за два часа ещё мало"}
+      >
+        {shortZ === null ? (
+          <span className="text-text-faint">—</span>
+        ) : (
+          <>
+            {signed(r.shortDeviationPct, 2)} <span className="text-text-faint">({shortZ.toFixed(1)}σ)</span>
+          </>
+        )}
       </td>
       <td className={`py-1.5 text-right num font-medium ${signColor(r.edgePct)}`}>{signed(r.edgePct, 2)}</td>
       <td className="py-1.5 text-right num text-text-dim">
@@ -340,6 +359,12 @@ const BasisPairDetails = memo(function BasisPairDetails({ row, onClose }: { row:
           {row.score} · {VERDICT[row.verdict].label}
         </span>
         <span className="text-text-faint">
+          {row.shortZ !== null && (
+            <>
+              за 2 часа <span className="text-text num">{signed(row.shortDeviationPct, 2)}</span>{" "}
+              <span className="text-accent num">({parseFloat(row.shortZ).toFixed(1)}σ)</span> ·{" "}
+            </>
+          )}
           сделка: лонг {exLabel(row.longExchange)}, шорт {exLabel(row.shortExchange)} · вход сейчас{" "}
           <span className={signColor(row.entryPct)}>{signed(row.entryPct, 2)}</span> · запас{" "}
           <span className={signColor(row.edgePct)}>{signed(row.edgePct, 2)}</span>

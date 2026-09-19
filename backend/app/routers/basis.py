@@ -6,7 +6,7 @@ import time
 
 from fastapi import APIRouter, Query
 
-from ..basis import BUCKET_SEC, RETENTION_DAYS, collector, store_for
+from ..basis import BUCKET_SEC, RETENTION_DAYS, SHORT_WINDOW_SEC, collector, store_for
 from ..basis_analysis import ENTRY_Z, BasisRow, analyze
 from ..basis_history import collector as history_collector
 from ..exchanges.registry import list_adapters
@@ -32,6 +32,7 @@ def _status_json() -> dict:
         "exchangeErrors": {k: v for k, v in st.exchanges.items() if v},
         "exchanges": list(collector.exchanges),
         "bucketSec": BUCKET_SEC,
+        "shortWindowSec": SHORT_WINDOW_SEC,
         "retentionDays": RETENTION_DAYS,
         "history": {
             "running": history_collector.status.running,
@@ -65,6 +66,16 @@ def _row_json(r: BasisRow) -> dict:
         "nowPct": _f(r.now_pct),
         "deviationPct": _f(r.deviation_pct),
         "z": _f(r.z, 2),
+        "shortMeanPct": _f(r.short_mean_pct),
+        "shortSigmaPct": _f(r.short_sigma_pct),
+        "shortDeviationPct": _f(r.short_deviation_pct),
+        "shortZ": _f(r.short_z, 2),
+        "shortPoints": r.short_points,
+        "shortMeanPct": _f(r.short_mean_pct),
+        "shortSigmaPct": _f(r.short_sigma_pct),
+        "shortDeviationPct": _f(r.short_deviation_pct),
+        "shortZ": _f(r.short_z, 2),
+        "shortPoints": r.short_points,
         "longExchange": r.long_exchange,
         "shortExchange": r.short_exchange,
         "entryPct": _f(r.entry_pct),

@@ -8,6 +8,7 @@ from decimal import Decimal
 import pytest
 
 from app import basis
+from app.basis import collector as collector_mod
 from app.basis import Bucket, BasisCollector, BasisStore, BucketRow, Sample, measure
 from app.basis_analysis import carry, pair_stats, score_pair
 
@@ -261,3 +262,37 @@ async def test_candle_backfill_waits_when_the_weight_is_almost_spent(monkeypatch
     assert waited == [100], "запрос уходит только после того, как вес освободился"
     bh.configure_root(None)
     basis.configure_root(None)
+
+
+def test_short_window_catches_a_spike_the_month_smooths_out(monkeypatch):
+    """Расхождение, живущее минуты, в 15-минутных корзинах почти незаметно.
+
+    Именно такие движения показывают чужие терминалы как rolling z-score, и
+    без короткого окна оценка их пропускала.
+    """
+    from app.basis import Ring
+
+    stats = pair_stats(wave(0.0, 0.5, []))          # месячный разброс широкий
+    ring = Ring()
+    for _ in range(Ring().values.__len__() // 4):   # два часа стояло ровно
+        ring.add(0.0)
+    monkeypatch.setattr(collector_mod, "recent", {("XUSDT", "bybit", "gate"): ring}, raising=False)
+
+    now = Sample(time.time(), 0.9, long_a=-1.0, long_b=0.8, exit=0.03)
+    row = score_pair(("XUSDT", "bybit", "gate"), stats, "candles", now, paying_funding(), {}, 5_000_000, NOW_MS)
+
+    assert abs(row.z) < 2, "по месячному окну это обычное дело"
+    assert row.short_z is not None and row.short_z > 10, "по двухчасовому — резкий всплеск"
+    assert row.parts["spike"] == 1.0
+
+
+def test_short_window_needs_enough_points():
+    from app.basis import MIN_SHORT_POINTS, Ring
+
+    ring = Ring()
+    for _ in range(MIN_SHORT_POINTS - 1):
+        ring.add(1.0)
+    assert ring.stats() is None
+    ring.add(1.0)
+    mean, sigma, n = ring.stats()
+    assert n == MIN_SHORT_POINTS and mean == 1.0 and sigma == 0.0
