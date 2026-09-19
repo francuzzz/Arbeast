@@ -34,6 +34,7 @@ from pathlib import Path
 
 from . import tradelog
 from .exchanges import ExchangeAdapter, ExchangeError, Order, get_adapter
+from .exchanges.base import RateLimited
 from .executor import CLIENT_ID_PREFIX, OrderStyle, SpreadJob, SpreadJobConfig, start_job, stop_job
 from .positions import spread_position
 
@@ -50,6 +51,9 @@ MARKET_AFTER_ATTEMPTS = 4
 CLOSE_JOB_TIMEOUT_SEC = 120.0
 # Пауза перед проверкой, чтобы биржи успели отразить сделки в позициях
 CLOSE_SETTLE_SEC = 1.0
+# Дольше этого паузу биржи за частоту запросов не ждём за раз: лучше проверить
+# позицию ещё раз, чем спать вслепую
+RATE_LIMIT_WAIT_MAX_SEC = 30.0
 
 DECIMAL_FIELDS = (
     "take_profit_pct", "take_profit_usdt", "stop_loss_pct", "stop_loss_usdt", "part_qty",
@@ -219,6 +223,16 @@ class GuardWatcher:
                     pos = await spread_position(
                         cfg.symbol, cfg.exchange_a, cfg.exchange_b, with_funding_history=False
                     )
+                except RateLimited as exc:
+                    # Пауза за частоту запросов — не поломка биржи, а ожидание.
+                    # 19.09.2026 открытая вкладка терминала выбрала вес Binance
+                    # (запрос начислений стоит 30 из 2400 в минуту), сторожа
+                    # получили паузу пять раз подряд и упали в FAILED, оставив
+                    # две позиции без защиты. Паузу пережидаем, не считая сбоем:
+                    # ордера на закрытие мягкий тормоз не держит.
+                    guard.note(f"биржа на паузе ({exc}) — жду {exc.retry_in:.0f} с")
+                    await self._sleep(min(exc.retry_in, RATE_LIMIT_WAIT_MAX_SEC))
+                    continue
                 except ExchangeError as exc:
                     # Сбой связи нельзя принимать за «позиция закрыта»: так защита
                     # тихо снялась бы сама. Повторяем, но не бесконечно — если биржа
@@ -360,6 +374,9 @@ class GuardWatcher:
                         if o.client_order_id.startswith(CLIENT_ID_PREFIX)
                     ]
                 return legs, orders
+            except RateLimited as exc:
+                self.guard.note(f"биржа на паузе ({exc}) — жду {exc.retry_in:.0f} с")
+                await asyncio.sleep(min(exc.retry_in, RATE_LIMIT_WAIT_MAX_SEC))
             except ExchangeError as exc:
                 failures += 1
                 self.guard.note(f"не удалось проверить закрытие ({exc}), попытка {failures}")

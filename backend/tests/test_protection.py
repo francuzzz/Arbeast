@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import time
 from decimal import Decimal
 
 from fake_exchange import FakeExchange
@@ -290,3 +292,38 @@ async def test_guards_saved_by_an_older_version_restore_with_defaults(tmp_path):
             protection.stop_guard(g.id)
         protection._guards.clear()
         protection._watchers.clear()
+
+
+async def test_rate_limit_pause_does_not_kill_the_guard(monkeypatch):
+    """Пауза за частоту запросов — ожидание, а не поломка.
+
+    19.09.2026 открытая вкладка терминала выбрала вес Binance, сторожа получили
+    паузу пять раз подряд, упали в FAILED и оставили две позиции без защиты.
+    """
+    import asyncio
+
+    from app import protection
+    from app.exchanges.base import RateLimited
+    from app.protection import Guard, GuardConfig, GuardStatus, GuardWatcher
+
+    register_adapter("binance", FakeExchange("binance", price=D("100"), open_position_qty=D("1")))
+    register_adapter("aster", FakeExchange("aster", price=D("101"), open_position_qty=D("-1")))
+    calls = []
+
+    async def flaky(symbol, a, b, **kw):
+        calls.append(time.time())
+        if len(calls) <= 6:
+            raise RateLimited("binance", "запросы на паузе ещё 6 с", 6.0)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(protection, "spread_position", flaky)
+    monkeypatch.setattr(protection, "RATE_LIMIT_WAIT_MAX_SEC", 0)
+
+    guard = Guard(id="g-rate", config=GuardConfig(symbol="BTCUSDT", take_profit_pct=D("0.5")))
+    watcher = GuardWatcher(guard)
+    with contextlib.suppress(asyncio.CancelledError):
+        await watcher.run()
+
+    assert len(calls) > 5, "после паузы сторож обязан продолжать проверять позицию"
+    assert guard.status is not GuardStatus.FAILED
+    assert any("биржа на паузе" in line for line in guard.log)

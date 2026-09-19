@@ -22,7 +22,7 @@ class GuardRequest(BaseModel):
     # Стоп задаётся положительным числом — это размер убытка
     stopLossPct: Decimal | None = None
     stopLossUsdt: Decimal | None = None
-    orderStyle: str = "MARKET"
+    orderStyle: str = "IOC"
     partQty: Decimal | None = None
     intervalSec: float = Field(default=0.0, ge=0)
     pollIntervalSec: float = Field(default=2.0, gt=0)

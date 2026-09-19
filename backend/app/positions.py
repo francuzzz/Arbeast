@@ -244,22 +244,40 @@ async def _zero() -> Decimal:
     return ZERO
 
 
+# Начисления меняются раз в выплату (час и реже), а вкладка терминала
+# спрашивает позицию каждые пару секунд. Запрос истории начислений у Binance
+# стоит 30 единиц веса из 2400 в минуту: 19.09.2026 открытая вкладка выбрала
+# почти весь лимит, биржа поставила паузу, и сторожа остались без данных.
+FUNDING_INCOME_TTL_SEC = 60.0
+_income_cache: dict[tuple[str, str, int], tuple[float, Decimal]] = {}
+
+
 async def _funding_income(
     adapter: ExchangeAdapter, symbol: str, since_ms: int, quote: str
 ) -> Decimal:
-    """Сумма фандинга в валюте котировки.
+    """Сумма фандинга в валюте котировки, с кэшем на минуту.
 
     Начисления приходят в разных активах — Aster, например, списывает комиссию
     в токене ASTER. Складывать их в одну сумму нельзя, поэтому берём только
     строки в котируемой валюте.
     """
+    key = (adapter.name, symbol, since_ms // 60_000)
+    hit = _income_cache.get(key)
+    now = time.time()
+    if hit and now - hit[0] < FUNDING_INCOME_TTL_SEC:
+        return hit[1]
     try:
         rows: list[Income] = await adapter.income(
             symbol=symbol, income_type="FUNDING_FEE", start_time=since_ms, limit=1000
         )
     except ExchangeError:
         return ZERO
-    return sum((r.amount for r in rows if r.asset == quote), ZERO)
+    total = sum((r.amount for r in rows if r.asset == quote), ZERO)
+    _income_cache[key] = (now, total)
+    if len(_income_cache) > 500:
+        for old in sorted(_income_cache, key=lambda k: _income_cache[k][0])[:100]:
+            _income_cache.pop(old, None)
+    return total
 
 
 def _close_estimate(
