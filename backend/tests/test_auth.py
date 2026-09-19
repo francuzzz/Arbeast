@@ -133,3 +133,22 @@ async def test_without_a_token_only_this_machine_gets_in():
     app.state.allow_no_auth = True
     async with AsyncClient(transport=outside, base_url="http://test") as client:
         assert (await client.get("/api/market/exchanges")).status_code == 200
+
+
+def test_standby_instance_refuses_to_trade(monkeypatch):
+    """Работает всегда один экземпляр: запасной не запускает ни охоту, ни задачи.
+
+    Два активных означали бы двух сторожей на одной позиции и два закрытия.
+    """
+    import pytest
+
+    from app import activation
+    from app.network import SwitchRefused, ensure_can_start
+
+    activation.mark_standby()
+    try:
+        with pytest.raises(SwitchRefused, match="в режиме ожидания"):
+            ensure_can_start("охотника")
+    finally:
+        activation.mark_active()
+    ensure_can_start("охотника")

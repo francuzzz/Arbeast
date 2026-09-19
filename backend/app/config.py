@@ -1,6 +1,7 @@
 import os
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -65,6 +66,12 @@ class Settings(BaseSettings):
     # Поднимать ли после перезапуска охоты и задачи, прерванные остановкой
     # процесса. Выключается, если что-то пойдёт не так.
     resume_on_start: bool = True
+
+    # Роль экземпляра при выкладке без простоя: a или b. Работает всегда один,
+    # второй ждёт (см. activation). Имя переменной с приставкой: короткое ROLE
+    # слишком легко занять чем-то посторонним.
+    role: str = Field(default="a", validation_alias="ARBEAST_ROLE")
+
 
     # Журнал охоты: история кругов охотника, переживающая перезапуск
     journal_path: str = "data/hunts.jsonl"

@@ -31,7 +31,7 @@ try: rows=json.load(sys.stdin)
 except Exception: raise SystemExit
 for h in rows:
     if h[\"status\"] == \"HUNTING\":
-        print(\"!! будет снят охотник\", h[\"id\"][:8], \"(вхолостую)\" if h[\"dryRun\"] else \"(боевой)\")
+        print(\"   охота\", h[\"id\"][:8], \"(вхолостую)\" if h[\"dryRun\"] else \"(боевой)\", \"— продолжится на новом экземпляре\")
 " 2>/dev/null
   curl -s -m 5 -H "X-Arbeast-Token: $T" 127.0.0.1:4460/api/executor/jobs | python3 -c "
 import json,sys
@@ -39,7 +39,8 @@ try: rows=json.load(sys.stdin)
 except Exception: raise SystemExit
 for j in rows:
     if j[\"status\"] in (\"WAITING\", \"FILLING\"):
-        print(\"!! будет снята задача\", j[\"id\"][:8], j[\"symbol\"], j[\"status\"])
+        print(\"   задача\", j[\"id\"][:8], j[\"symbol\"], j[\"status\"],
+              \"— продолжится\" if j[\"status\"] == \"WAITING\" else \"— посреди залива, её разберёт сверка\")
 " 2>/dev/null
   curl -s -m 5 -H "X-Arbeast-Token: $T" 127.0.0.1:4460/api/protection/guards | python3 -c "
 import json,sys
@@ -47,8 +48,8 @@ try: rows=json.load(sys.stdin)
 except Exception: raise SystemExit
 live=[g for g in rows if g[\"status\"] in (\"WATCHING\", \"CLOSING\")]
 if live:
-    print(\"!! позиции под сторожами остаются без защиты на время перезапуска:\",
-          \", \".join(g[\"symbol\"] for g in live))
+    print(\"   под сторожами:\", \", \".join(g[\"symbol\"] for g in live),
+          \"— передача работы занимает секунду-другую\")
 " 2>/dev/null' || true
 
 REV="$(git rev-parse --short HEAD)"
@@ -82,18 +83,84 @@ cp -p "$BASE/.env" "$RELEASE/.env"
 ln -sfn "$RELEASE" "$BASE/current"
 cd "$BASE/current"
 
-echo "== сборка и запуск"
-# Имя проекта задано явно: каталог релиза каждый раз новый, а контейнеры и
-# том данных должны оставаться теми же
-docker compose -p arbeast up -d --build 2>&1 | grep -E 'Built|Started|Healthy|Recreated|rror' || true
+# Адрес активного бэкенда для nginx живёт вне релиза: его переписывает
+# переключение, и он должен пережить выкладку
+UPSTREAM="$BASE/upstream.conf"
+if [ ! -f "$UPSTREAM" ]; then
+  echo 'set $upstream http://backend-a:8000;' > "$UPSTREAM"
+fi
+export ARBEAST_UPSTREAM_CONF="$UPSTREAM"
+COMPOSE="docker compose -p arbeast"
+TOKEN="$(grep ^WEB_TOKEN= "$BASE/.env" | cut -d= -f2-)"
+api() {  # api <служба> <метод> <путь> — запрос к бэкенду изнутри его контейнера
+  $COMPOSE exec -T -e TOK="$TOKEN" -e M="$2" -e P="$3" "$1" python -c '
+import os, urllib.request
+req = urllib.request.Request("http://localhost:8000" + os.environ["P"], method=os.environ["M"],
+                             headers={"X-Arbeast-Token": os.environ["TOK"]})
+print(urllib.request.urlopen(req, timeout=60).read().decode())
+' 2>/dev/null
+}
+
+# Контейнер прежней однобэкендовой раскладки: он не входит в новый compose и
+# остался бы работать вторым торгующим процессом
+docker rm -f arbeast-backend-1 >/dev/null 2>&1 || true
+
+# Кто сейчас работает: по файлу для nginx. Новый поднимаем вторым.
+if grep -q backend-b "$UPSTREAM"; then OLD=backend-b; NEW=backend-a; else OLD=backend-a; NEW=backend-b; fi
+RUNNING="$($COMPOSE ps --status running --format '{{.Service}}' | tr '\n' ' ')"
+
+echo "== сборка"
+$COMPOSE --profile standby build 2>&1 | grep -E 'Built|rror' || true
+
+if ! echo "$RUNNING" | grep -q backend; then
+  # Первый запуск: некому передавать работу
+  echo "== первый запуск: поднимаю $OLD"
+  $COMPOSE up -d "$OLD" web 2>&1 | grep -E 'Started|Healthy|rror' || true
+else
+  echo "== поднимаю запасной $NEW и прогреваю его"
+  $COMPOSE --profile standby up -d --no-deps "$NEW" 2>&1 | grep -E 'Started|Recreated|rror' || true
+  for _ in $(seq 1 60); do
+    api "$NEW" GET /api/health >/dev/null 2>&1 && break
+    sleep 1
+  done
+  if ! api "$NEW" GET /api/health >/dev/null 2>&1; then
+    echo "!! запасной $NEW не поднялся — выкладка отменена, работает прежний $OLD" >&2
+    $COMPOSE stop "$NEW" >/dev/null 2>&1 || true
+    exit 1
+  fi
+
+  # Сеть у обоих должна совпадать: иначе новый экземпляр искал бы сторожей и
+  # задачи другой сети и молча оставил позиции без защиты
+  NET_OLD="$(api "$OLD" GET /api/network | python3 -c 'import json,sys; print(json.load(sys.stdin)["network"])' 2>/dev/null || echo '?')"
+  NET_NEW="$(api "$NEW" GET /api/network | python3 -c 'import json,sys; print(json.load(sys.stdin)["network"])' 2>/dev/null || echo '?')"
+  if [ "$NET_OLD" != "$NET_NEW" ]; then
+    echo "!! сети не совпадают: работает $NET_OLD, запасной $NET_NEW — выкладка отменена" >&2
+    echo "   поправьте NETWORK в $BASE/.env и повторите" >&2
+    $COMPOSE stop "$NEW" >/dev/null 2>&1 || true
+    exit 1
+  fi
+
+  echo "== передаю работу: $OLD → $NEW (сеть $NET_OLD)"
+  api "$OLD" POST /api/admin/drain >/dev/null || true     # сторожа и охота остановлены, состояние на диске
+  api "$NEW" POST /api/admin/activate >/dev/null          # и тут же подняты новым
+
+  echo "set \$upstream http://$NEW:8000;" > "$UPSTREAM"
+  $COMPOSE up -d --no-deps web 2>&1 | grep -E 'Started|Recreated|rror' || true
+  $COMPOSE exec -T web nginx -s reload 2>/dev/null || true
+
+  echo "== останавливаю прежний $OLD"
+  $COMPOSE stop "$OLD" >/dev/null 2>&1 || true
+  $COMPOSE rm -f "$OLD" >/dev/null 2>&1 || true
+fi
 
 for _ in $(seq 1 60); do
   curl -fsS -m 3 http://127.0.0.1:4460/api/health >/dev/null 2>&1 && break
   sleep 2
 done
 echo "== health: $(curl -fsS -m 5 http://127.0.0.1:4460/api/health)"
+echo "== работает: $(curl -fsS -m 5 -H "X-Arbeast-Token: $TOKEN" http://127.0.0.1:4460/api/admin/state)"
 echo "== ревизия: $(cat REVISION)"
-docker compose -p arbeast ps --format '{{.Name}}\t{{.Status}}\t{{.Ports}}'
+$COMPOSE ps --format '{{.Name}}\t{{.Status}}\t{{.Ports}}'
 
 # Старые релизы: текущий и два предыдущих остаются для отката
 ls -1dt "$BASE"/releases/*/ | tail -n +"$((KEEP + 1))" | xargs -r rm -rf

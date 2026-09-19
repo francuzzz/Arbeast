@@ -70,10 +70,16 @@ def ensure_can_start(what: str) -> None:
     Без папки данных не сохранятся журнал и сторожа: позиция, открытая сейчас,
     осталась бы без защиты после первого же перезапуска.
     """
-    from . import storage
+    from . import activation, storage
 
     if _switching:
         raise SwitchRefused(f"идёт переключение сети — {what} сейчас не запустить")
+    if not activation.is_active():
+        # Запасной экземпляр не торгует: два активных означали бы двух сторожей
+        # на одной позиции и два закрытия подряд
+        raise SwitchRefused(
+            f"экземпляр {activation.role()} в режиме ожидания — {what} запускает тот, кто работает"
+        )
     data = storage.status()
     if data is not None and not data.writable:
         raise SwitchRefused(

@@ -1,36 +1,64 @@
 # Запуск: docker compose up -d --build
 # Открыть: http://localhost:4460/?token=<WEB_TOKEN из .env>
+#
+# Бэкендов описано два — backend-a и backend-b, — но работает всегда один.
+# Второй поднимается только на время выкладки: он прогревается, пока первый
+# ещё обслуживает запросы, потом роли меняются местами, и старый
+# останавливается. Так обновление перестаёт оставлять позиции без сторожей на
+# десятки секунд (см. deploy/deploy.sh).
+#
+# Кто сейчас работает, написано в двух местах: nginx читает адрес из
+# /etc/nginx/arbeast-upstream.conf, а само приложение — из файла
+# data/active-role. По нему после перезагрузки машины экземпляр понимает,
+# включаться ему или ждать.
+
+x-backend: &backend
+  build: ./backend
+  # Ключи приезжают переменными окружения. Файл .env внутрь не кладём: в
+  # образе ему делать нечего, а pydantic-settings читает окружение и без него.
+  env_file: .env
+  volumes:
+    # Журнал охоты и состояние сторожей — в именованном томе Docker, а не в
+    # папке WSL. Однажды Docker Desktop перезапустился раньше, чем подключилась
+    # папка из WSL, и вместо данных контейнер получил пустую папку root:
+    # история пропала из интерфейса, а сторожей писать было некуда. Том живёт
+    # внутри Docker и от WSL не зависит. Удаляет его только
+    # `docker compose down -v` — без -v он переживает всё.
+    # Выгрузить данные: docker compose cp backend-a:/app/data ./data-backup
+    - arbeast-data:/app/data
+  healthcheck:
+    # curl в slim-образе нет, а python есть.
+    test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')
+    interval: 10s
+    timeout: 5s
+    retries: 5
+    start_period: 15s
+  restart: unless-stopped
 
 services:
-  backend:
-    build: ./backend
-    # Ключи приезжают переменными окружения. Файл .env внутрь не кладём: в
-    # образе ему делать нечего, а pydantic-settings читает окружение и без него.
-    env_file: .env
-    volumes:
-      # Журнал охоты и состояние сторожей — в именованном томе Docker, а не в
-      # папке WSL. Однажды Docker Desktop перезапустился раньше, чем подключилась
-      # папка из WSL, и вместо данных контейнер получил пустую папку root:
-      # история пропала из интерфейса, а сторожей писать было некуда. Том живёт
-      # внутри Docker и от WSL не зависит. Удаляет его только
-      # `docker compose down -v` — без -v он переживает всё.
-      # Выгрузить данные: docker compose cp backend:/app/data ./data-backup
-      - arbeast-data:/app/data
-    healthcheck:
-      # curl в slim-образе нет, а python есть.
-      test:
-        - CMD
-        - python
-        - -c
-        - import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
-    restart: unless-stopped
+  backend-a:
+    <<: *backend
+    environment:
+      ARBEAST_ROLE: a
+
+  backend-b:
+    <<: *backend
+    environment:
+      ARBEAST_ROLE: b
+    # Сам по себе не поднимается: его запускает выкладка, а после переключения
+    # ролей он остаётся работать уже вместо backend-a
+    profiles: ["standby"]
 
   web:
     build: ./frontend
+    volumes:
+      # Адрес активного бэкенда: файл переписывает выкладка, nginx перечитывает
+      # конфигурацию без разрыва соединений
+      - ${ARBEAST_UPSTREAM_CONF:-./deploy/upstream.conf}:/etc/nginx/arbeast-upstream.conf:ro
     ports:
       # Единственная дверь наружу: nginx отдаёт интерфейс и он же проксирует
       # /api в бэкенд. Порт бэкенда не публикуем — торговые ручки не должны
@@ -40,9 +68,6 @@ services:
       # браузер на этой же машине до него дотянутся, а соседи по сети — нет.
       # Открыть на все интерфейсы: WEB_BIND=0.0.0.0 в .env (и обязательно WEB_TOKEN).
       - "${WEB_BIND:-127.0.0.1}:4460:80"
-    depends_on:
-      backend:
-        condition: service_healthy
     restart: unless-stopped
 
 volumes:

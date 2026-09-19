@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import state, storage, tradelog
+from . import activation, state, storage, tradelog
 from .auth import require_token
 from .config import get_settings
 from .exchanges import close_all, get_adapter, list_adapters
@@ -19,6 +19,7 @@ from .basis import collector as basis_collector
 from .basis_history import collector as history_collector
 from .funding_farm import collector as funding_collector
 from .routers import (
+    admin,
     basis,
     account,
     funding,
@@ -40,23 +41,37 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Защита открытых позиций — первым делом, до того как API начнёт принимать
-    # запросы и кто-то сможет запустить новый вход в ту же пару.
+    # Запасной экземпляр только отвечает на чтение: сторожей, охоту и сборщики
+    # запускает тот, кто принимает работу (см. activation)
+    if activation.should_start_active():
+        await take_over()
+    else:
+        activation.mark_standby()
+        logger.warning("экземпляр %s поднялся в режиме ожидания", activation.role())
+    yield
+    await stand_down()
+    await close_all()
+
+
+async def take_over() -> None:
+    """Принять работу: защита позиций, прерванные задачи, сборщики."""
+    # Защита открытых позиций — первым делом, до того как кто-то сможет
+    # запустить новый вход в ту же пару.
     restored = restore_guards()
     if restored:
-        logger.warning("восстановлено сторожей после перезапуска: %s", restored)
+        logger.warning("восстановлено сторожей: %s", restored)
     # Охоты и задачи, прерванные остановкой процесса. После сторожей: позиции
-    # должны быть под защитой раньше, чем кто-то снова начнёт в них заходить.
+    # должны быть под защитой раньше, чем охотник снова начнёт в них заходить.
     if get_settings().resume_on_start:
         resumed = resume_hunters() + resume_jobs()
         if resumed:
-            logger.warning("восстановлено после перезапуска: охот и задач — %s", resumed)
+            logger.warning("восстановлено охот и задач: %s", resumed)
     try:
         # Круги, оставшиеся открытыми после прошлой остановки, иначе висели бы
         # в истории вечно. Сверка не критична — биржа может быть недоступна.
         closed = await reconcile_rounds()
         if closed:
-            logger.info("история охоты: досчитано кругов после перезапуска — %s", closed)
+            logger.info("история охоты: досчитано кругов — %s", closed)
     except Exception as exc:
         logger.warning("сверка истории охоты не выполнена: %s", exc)
     # История фандинга догружается в фоне: первый проход — минуты, дальше
@@ -66,7 +81,13 @@ async def lifespan(app: FastAPI):
     basis_collector.start()
     # Свечи за 30 дней — чтобы статистика пар была сразу, а не через месяц
     history_collector.start()
-    yield
+    activation.mark_active()
+    logger.warning("экземпляр %s принял работу", activation.role())
+
+
+async def stand_down() -> None:
+    """Отдать работу: остановить всё, что торгует и пишет на диск."""
+    activation.mark_standby()
     await history_collector.stop()
     await basis_collector.stop()
     await funding_collector.stop()
@@ -77,7 +98,6 @@ async def lifespan(app: FastAPI):
     await stop_alerts()
     await stop_guards()
     await stop_all()
-    await close_all()
 
 
 app = FastAPI(title="Arbeast", version="0.1.0", lifespan=lifespan)
@@ -97,6 +117,7 @@ if data_dir.writable:
     # стоит в каждой строке
     tradelog.configure(Path(data_dir.path) / "trade.log")
 configure_guard_store(guards_path(current_network()))
+activation.configure(get_settings().role, data_dir.path if data_dir.writable else None)
 if data_dir.writable:
     state.configure(Path(data_dir.path) / f"state-{current_network()}.sqlite")
 app.state.web_token = get_settings().web_token
@@ -125,6 +146,7 @@ app.include_router(network.router)
 app.include_router(universe.router)
 app.include_router(funding.router)
 app.include_router(basis.router)
+app.include_router(admin.router)
 
 
 @app.get("/api/health")
