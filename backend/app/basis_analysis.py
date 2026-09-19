@@ -24,7 +24,12 @@
   которая на деле зарабатывает на крупных всплесках. Бэктест в минусе или
   меньше половины сделок в плюс — оценка не выше «ждать»;
 * **фандинг** — сколько в сутки платят позиции в сторону сделки за 30 дней;
-* **ликвидность** — объём на более тонкой бирже.
+* **ликвидность** — объём на более тонкой бирже;
+* **связь ног** — корреляция их движений и бета. У одного и того же актива на
+  двух биржах корреляция близка к единице, а бета — к единице же: ноги ходят
+  вместе и одинаково. Бета сильно мимо единицы означает разный размер
+  контракта (PEPE против 1000PEPE), низкая корреляция — что пары сопоставлены
+  неверно или рынок мёртвый. Такие пары в зелёные не попадают.
 
 Меньше трёх всплесков в истории — не выше «можно»: не на чем судить.
 
@@ -42,7 +47,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from statistics import median
 
 from .basis import BucketRow, Key, Sample, collector, store_for
@@ -68,6 +73,11 @@ MIN_EDGE_PCT = 0.1
 MIN_EPISODES = 3
 # После входа уходило дальше этого — не выше «ждать», каким бы ни был всплеск
 MAX_ADVERSE_PCT = 5.0
+# Ноги должны ходить вместе: это один и тот же актив на двух биржах
+MIN_CORR = 0.8
+# Бета дальше этого от единицы — почти наверняка разный размер контракта
+BETA_TOLERANCE = 0.25
+MAX_BETA_GAP = 0.5
 CACHE_SEC = 60.0
 
 # Вес признаков в оценке
@@ -116,6 +126,10 @@ class PairStats:
     near_zero_share: float
     minimum: float
     maximum: float
+    # Как ноги ходят друг относительно друга: корреляция их движений и бета.
+    # None — точек слишком мало
+    corr: float | None = None
+    beta: float | None = None
     series: tuple[tuple[int, float], ...] = field(repr=False, default=())
     _episodes: dict = field(default_factory=dict, repr=False, compare=False)
 
@@ -184,8 +198,52 @@ def pair_stats(series: list[tuple[int, float]]) -> PairStats | None:
     )
 
 
+def link(rows: list[tuple[int, float, float]]) -> tuple[float | None, float | None]:
+    """Корреляция движений ног и бета — насколько шаг одной отвечает шагу другой.
+
+    Считается по изменениям цены, а не по самим ценам: две растущие монеты
+    коррелируют «по уровню» всегда, а нас интересует, ходят ли они вместе.
+    """
+    ra: list[float] = []
+    rb: list[float] = []
+    for i in range(1, len(rows)):
+        pa0, pb0 = rows[i - 1][1], rows[i - 1][2]
+        if pa0 <= 0 or pb0 <= 0:
+            continue
+        ra.append(rows[i][1] / pa0 - 1)
+        rb.append(rows[i][2] / pb0 - 1)
+    n = len(ra)
+    if n < MIN_HISTORY_POINTS:
+        return None, None
+    mean_a, mean_b = sum(ra) / n, sum(rb) / n
+    cov = var_a = var_b = 0.0
+    for x, y in zip(ra, rb):
+        dx, dy = x - mean_a, y - mean_b
+        cov += dx * dy
+        var_a += dx * dx
+        var_b += dy * dy
+    if var_a <= 0 or var_b <= 0:
+        return None, None
+    corr = cov / math.sqrt(var_a * var_b)
+    beta = cov / var_b          # на сколько ходит A на каждую единицу хода B
+    return corr, beta
+
+
 def divergence_series(a: Closes, b: Closes) -> list[tuple[int, float]]:
     return [(ts, (pa - pb) / ((pa + pb) / 2) * 100) for ts, pa, pb in aligned(a, b)]
+
+
+def pair_stats_from(a: Closes, b: Closes) -> PairStats | None:
+    """Статистика пары по свечам обеих ног: уровень, разброс, эпизоды и связь."""
+    rows = aligned(a, b)
+    if len(rows) < MIN_HISTORY_POINTS:
+        return None
+    series = [(ts, (pa - pb) / ((pa + pb) / 2) * 100) for ts, pa, pb in rows]
+    stats = pair_stats(series)
+    if stats is None:
+        return None
+    corr, beta = link(rows)
+    return replace(stats, corr=corr, beta=beta)
 
 
 def carry(long_rows: list[Row], short_rows: list[Row], days: int, now_ms: int) -> tuple[float, float] | None:
@@ -221,6 +279,9 @@ class BasisRow:
     short_deviation_pct: float | None
     short_z: float | None
     short_points: int
+    # Связь ног: корреляция движений и бета
+    corr: float | None
+    beta: float | None
     long_exchange: str
     short_exchange: str
     entry_pct: float
@@ -396,6 +457,17 @@ def score_pair(
     if 0 < edge < MIN_EDGE_PCT:
         score = min(score, 54)
         reasons.append(f"запас меньше {MIN_EDGE_PCT}%")
+    if stats.corr is not None and stats.corr < MIN_CORR:
+        score = min(score, 39)
+        reasons.append(f"ноги ходят вразнобой: связь {stats.corr:.2f}")
+    if stats.beta is not None and abs(stats.beta - 1) > MAX_BETA_GAP:
+        # Один и тот же актив ходит один к одному; сильное отличие — разный
+        # размер контракта под тем же тикером
+        score = min(score, 39)
+        reasons.append(f"шаг ног не совпадает: бета {stats.beta:.2f}")
+    elif stats.beta is not None and abs(stats.beta - 1) > BETA_TOLERANCE:
+        score = min(score, 54)
+        reasons.append(f"шаг ног расходится: бета {stats.beta:.2f}")
     if source != "candles":
         score = min(score, 54)
         reasons.append("истории свечей ещё нет — статистика по своим корзинам")
@@ -408,6 +480,7 @@ def score_pair(
         now_pct=now.mid, deviation_pct=deviation, z=z,
         short_mean_pct=short_mean, short_sigma_pct=short_sigma,
         short_deviation_pct=short_dev, short_z=short_z, short_points=short_points,
+        corr=stats.corr, beta=stats.beta,
         long_exchange=long_ex, short_exchange=short_ex, entry_pct=entry,
         exit_cost_pct=now.exit, edge_pct=edge,
         episodes=len(same_side),
@@ -444,8 +517,7 @@ def stats_for(key: Key, closes: dict[tuple[str, str], Closes], buckets: list[Buc
     if a is not None and b is not None:
         version = (key, a.start, len(a.values), b.start, len(b.values), a.last_ts(), b.last_ts())
         if version not in _stats_cache:
-            series = divergence_series(a, b)
-            _stats_cache[version] = pair_stats(series) if len(series) >= MIN_HISTORY_POINTS else None
+            _stats_cache[version] = pair_stats_from(a, b)
         stats = _stats_cache[version]
         if stats is not None:
             return stats, "candles"

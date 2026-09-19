@@ -10,7 +10,7 @@ import pytest
 from app import basis
 from app.basis import collector as collector_mod
 from app.basis import Bucket, BasisCollector, BasisStore, BucketRow, Sample, measure
-from app.basis_analysis import carry, pair_stats, score_pair
+from app.basis_analysis import carry, pair_stats, pair_stats_from, score_pair
 
 DAY_MS = 86_400_000
 
@@ -296,3 +296,60 @@ def test_short_window_needs_enough_points():
     ring.add(1.0)
     mean, sigma, n = ring.stats()
     assert n == MIN_SHORT_POINTS and mean == 1.0 and sigma == 0.0
+
+
+def closes_from(prices: list[float], start: int = 0):
+    from app.basis_history import Closes
+
+    return Closes.from_points([(start + i * 900, p) for i, p in enumerate(prices)])
+
+
+def test_same_asset_on_two_exchanges_walks_one_to_one():
+    """Одна монета на двух биржах: связь около единицы, бета около единицы."""
+    import random
+
+    random.seed(7)
+    a, b = [100.0], [100.0]
+    for _ in range(400):
+        step = random.gauss(0, 0.004)
+        a.append(a[-1] * (1 + step))
+        b.append(b[-1] * (1 + step + random.gauss(0, 0.0002)))
+    stats = pair_stats_from(closes_from(a), closes_from(b))
+
+    assert stats.corr > 0.95 and 0.9 < stats.beta < 1.1
+
+
+def test_different_contract_size_is_caught_by_beta():
+    """Под одним тикером разные контракты: шаг ноги отличается в разы."""
+    import random
+
+    random.seed(9)
+    a, b = [100.0], [100.0]
+    for _ in range(400):
+        step = random.gauss(0, 0.004)
+        a.append(a[-1] * (1 + step * 2))      # одна нога ходит вдвое сильнее
+        b.append(b[-1] * (1 + step))
+    stats = pair_stats_from(closes_from(a), closes_from(b))
+    assert stats.beta > 1.5
+
+    now = Sample(time.time(), 1.2, long_a=-1.3, long_b=1.1, exit=0.03)
+    row = score_pair(("FAKEUSDT", "bybit", "gate"), stats, "candles", now, paying_funding(), {}, 5_000_000, NOW_MS)
+    assert row.verdict == "no"
+    assert any("бета" in r for r in row.reasons)
+
+
+def test_legs_that_walk_apart_are_not_a_pair():
+    import random
+
+    random.seed(11)
+    a = [100.0]
+    b = [100.0]
+    for _ in range(400):
+        a.append(a[-1] * (1 + random.gauss(0, 0.004)))
+        b.append(b[-1] * (1 + random.gauss(0, 0.004)))   # независимое движение
+    stats = pair_stats_from(closes_from(a), closes_from(b))
+    assert abs(stats.corr) < 0.5
+
+    now = Sample(time.time(), 1.2, long_a=-1.3, long_b=1.1, exit=0.03)
+    row = score_pair(("XUSDT", "bybit", "gate"), stats, "candles", now, paying_funding(), {}, 5_000_000, NOW_MS)
+    assert row.verdict == "no" and any("вразнобой" in r for r in row.reasons)

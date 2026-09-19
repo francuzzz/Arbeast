@@ -71,6 +71,8 @@ def _row_json(r: BasisRow) -> dict:
         "shortDeviationPct": _f(r.short_deviation_pct),
         "shortZ": _f(r.short_z, 2),
         "shortPoints": r.short_points,
+        "corr": _f(r.corr, 3),
+        "beta": _f(r.beta, 3),
         "shortMeanPct": _f(r.short_mean_pct),
         "shortSigmaPct": _f(r.short_sigma_pct),
         "shortDeviationPct": _f(r.short_deviation_pct),

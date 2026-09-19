@@ -557,6 +557,9 @@ export interface BasisRow {
   shortDeviationPct: string | null;
   shortZ: string | null;
   shortPoints: number;
+  // Связь ног: корреляция движений и бета
+  corr: string | null;
+  beta: string | null;
   longExchange: string;
   shortExchange: string;
   entryPct: string;

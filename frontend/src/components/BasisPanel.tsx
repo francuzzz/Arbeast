@@ -211,6 +211,12 @@ export function BasisPanel() {
               <th className="font-normal py-1.5 text-right" title="фандинг позиции в сутки за 30 дней; в скобках — доля дней в плюс">
                 Фандинг 30д
               </th>
+              <th
+                className="font-normal py-1.5 text-right"
+                title="как ноги ходят друг относительно друга: связь движений и бета. У одной монеты на двух биржах обе близки к единице; бета мимо единицы — разный размер контракта под одним тикером"
+              >
+                Связь · бета
+              </th>
               <th className="font-normal py-1.5 text-right px-3">Объём</th>
             </tr>
           </thead>
@@ -225,7 +231,7 @@ export function BasisPanel() {
             ))}
             {rows.length === 0 && (
               <tr>
-                <td colSpan={13} className="px-3 py-6 text-center text-text-faint">
+                <td colSpan={14} className="px-3 py-6 text-center text-text-faint">
                   {analysis.error
                     ? analysis.error
                     : st && st.history.seriesReady === 0
@@ -323,6 +329,19 @@ function BasisRowView({ row: r, selected, onSelect }: { row: BasisRow; selected:
       <td className={`py-1.5 text-right num ${signColor(r.carry30dPct ?? "0")}`}>
         {signed(r.carry30dPct, 4)}
         {r.positiveShare30dPct !== null && <span className="text-text-faint"> ({r.positiveShare30dPct}%)</span>}
+      </td>
+      <td className="py-1.5 text-right num text-text-dim">
+        {r.corr === null ? (
+          <span className="text-text-faint">—</span>
+        ) : (
+          <>
+            <span className={parseFloat(r.corr) < 0.8 ? "text-down" : ""}>{parseFloat(r.corr).toFixed(2)}</span>
+            <span className="text-text-faint"> · </span>
+            <span className={r.beta !== null && Math.abs(parseFloat(r.beta) - 1) > 0.25 ? "text-down" : ""}>
+              {r.beta === null ? "—" : parseFloat(r.beta).toFixed(2)}
+            </span>
+          </>
+        )}
       </td>
       <td className="py-1.5 text-right num text-text-faint px-3">{usd(r.volumeUsd)}</td>
     </tr>
