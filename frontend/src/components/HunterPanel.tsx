@@ -400,7 +400,7 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
   const [orderStyle, setOrderStyle] = useState<OrderStyle>("IOC");
   const [firstLeg, setFirstLeg] = useState<string | null>(null);
   const [exitBuffer, setExitBuffer] = useState("0.2");
-  const [maxMove, setMaxMove] = useState("2");
+  const [maxMove, setMaxMove] = useState("3");
   const [maxSlippagePct, setMaxSlippagePct] = useState("0.05");
   const [dryRunChoice, setDryRun] = useState(false);
   // На боевой сети, пока торговля там не открыта (ALLOW_MAINNET), охотник —

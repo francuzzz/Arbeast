@@ -772,7 +772,7 @@ def test_take_in_usdt_is_compared_in_percent_of_the_leg():
 
 def test_jumpy_pair_is_skipped(monkeypatch):
     loop = loop_with(take_profit_pct=D("1"), take_profit_usdt=None)
-    monkeypatch.setattr(loop, "_max_move_15m", lambda s: D("2.5"))
+    monkeypatch.setattr(loop, "_max_move_15m", lambda s: D("3.5"))
     assert not loop._can_take(row_for(symbol="GUSDT"))
     assert any("15-минутный ход" in line for line in loop.hunter.log)
 

@@ -58,7 +58,7 @@ class HunterRequest(BaseModel):
     # Запас на исполнение выхода поверх комиссий и перехода через спред
     exitSlippageBufferPct: Decimal = Field(default=Decimal("0.2"), ge=0)
     # Пары с большим 15-минутным ходом за сутки пропускаем; 0 — не фильтровать
-    maxMove15mPct: Decimal = Field(default=Decimal("2"), ge=0)
+    maxMove15mPct: Decimal = Field(default=Decimal("3"), ge=0)
 
 
 def _json(s: Hunter) -> dict:
