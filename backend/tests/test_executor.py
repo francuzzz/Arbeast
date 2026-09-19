@@ -580,3 +580,22 @@ def test_maker_improve_can_be_disabled():
     bid, ask = D("50.30"), D("50.33")
     assert maker_price(bid, ask, D("0.01"), "BUY", 0) == bid
     assert maker_price(bid, ask, D("0.01"), "SELL", 0) == ask
+
+
+async def test_stopping_the_server_is_written_into_the_job_log():
+    """Задача живёт в памяти: при остановке сервера она должна сказать об этом.
+
+    Иначе со стороны выглядит так, будто её кто-то снял: 19.09.2026 ручной
+    залив на 龙虾USDT пропал после выкладки без единой строки в журнале.
+    """
+    from app import executor as ex
+
+    job = ex.SpreadJob(id="shutdown1", config=ex.SpreadJobConfig(
+        symbol="龙虾USDT", total_qty=D("100"), part_qty=D("25")))
+    job.status = ex.JobStatus.WAITING
+    ex._jobs[job.id] = job
+    try:
+        await ex.stop_all()
+        assert any("снята остановкой сервера" in line for line in job.log)
+    finally:
+        ex._jobs.pop(job.id, None)

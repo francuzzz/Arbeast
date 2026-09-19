@@ -1321,6 +1321,11 @@ def stop_job(job_id: str) -> bool:
 
 
 async def stop_all() -> None:
+    for job in _jobs.values():
+        if job.status in (JobStatus.WAITING, JobStatus.FILLING):
+            # Иначе задача пропадает молча, и со стороны это выглядит так,
+            # будто её кто-то снял
+            job.note("снята остановкой сервера — после перезапуска запустите заново")
     for executor in _executors.values():
         executor.stop()
     tasks = [j.task for j in _jobs.values() if j.task and not j.task.done()]

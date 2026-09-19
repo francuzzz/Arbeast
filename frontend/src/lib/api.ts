@@ -216,6 +216,8 @@ export type OrderStyle = "IOC" | "MARKET" | "MAKER";
 export type JobStatus = "WAITING" | "FILLING" | "DONE" | "STOPPED" | "FAILED";
 
 export interface StartJobRequest {
+  // null — ноги разом; имя биржи — сначала на ней, потом рыночный хедж
+  firstLeg?: string | null;
   symbol: string;
   totalQty: string;
   partQty: string;

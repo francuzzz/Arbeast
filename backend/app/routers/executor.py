@@ -23,6 +23,8 @@ class StartRequest(BaseModel):
     triggerSpreadPct: Decimal = Decimal("0.05")
     direction: str | None = None
     orderStyle: str = "IOC"
+    # null — ноги разом; имя биржи — сначала IOC на ней, потом рыночный хедж
+    firstLeg: str | None = None
     maxSlippagePct: Decimal = Decimal("0.02")
     leverage: int | None = None
     pollIntervalSec: float = Field(default=0.05, gt=0)
@@ -47,6 +49,7 @@ def _job_json(job: SpreadJob) -> dict:
         "partQty": str(cfg.part_qty),
         "triggerSpreadPct": str(cfg.trigger_spread_pct),
         "orderStyle": cfg.order_style,
+        "firstLeg": cfg.first_leg,
         "reduceOnly": cfg.reduce_only,
         "direction": cfg.direction,
         "metricLabel": job.metric_label,
@@ -114,6 +117,7 @@ async def start(req: StartRequest) -> dict:
         trigger_spread_pct=req.triggerSpreadPct,
         direction=req.direction,  # type: ignore[arg-type]
         order_style=req.orderStyle,  # type: ignore[arg-type]
+        first_leg=req.firstLeg or None,
         max_slippage_pct=req.maxSlippagePct,
         leverage=req.leverage,
         poll_interval_sec=req.pollIntervalSec,

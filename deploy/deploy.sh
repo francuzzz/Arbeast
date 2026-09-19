@@ -22,6 +22,35 @@ cd "$(git rev-parse --show-toplevel)"
 if [ -n "$(git status --porcelain)" ]; then
   echo "!! есть незакоммиченные изменения — они НЕ попадут на прод, выкладывается HEAD" >&2
 fi
+# Что на сервере сейчас живёт в памяти: перезапуск снимает охотников и задачи
+# (сторожа поднимутся сами из файла). Лучше узнать об этом до выкладки.
+ssh "$HOST" 'T=$(sudo grep ^WEB_TOKEN= '"$BASE"'/.env 2>/dev/null | cut -d= -f2-); [ -n "$T" ] || exit 0
+  curl -s -m 5 -H "X-Arbeast-Token: $T" 127.0.0.1:4460/api/hunter/list | python3 -c "
+import json,sys
+try: rows=json.load(sys.stdin)
+except Exception: raise SystemExit
+for h in rows:
+    if h[\"status\"] == \"HUNTING\":
+        print(\"!! будет снят охотник\", h[\"id\"][:8], \"(вхолостую)\" if h[\"dryRun\"] else \"(боевой)\")
+" 2>/dev/null
+  curl -s -m 5 -H "X-Arbeast-Token: $T" 127.0.0.1:4460/api/executor/jobs | python3 -c "
+import json,sys
+try: rows=json.load(sys.stdin)
+except Exception: raise SystemExit
+for j in rows:
+    if j[\"status\"] in (\"WAITING\", \"FILLING\"):
+        print(\"!! будет снята задача\", j[\"id\"][:8], j[\"symbol\"], j[\"status\"])
+" 2>/dev/null
+  curl -s -m 5 -H "X-Arbeast-Token: $T" 127.0.0.1:4460/api/protection/guards | python3 -c "
+import json,sys
+try: rows=json.load(sys.stdin)
+except Exception: raise SystemExit
+live=[g for g in rows if g[\"status\"] in (\"WATCHING\", \"CLOSING\")]
+if live:
+    print(\"!! позиции под сторожами остаются без защиты на время перезапуска:\",
+          \", \".join(g[\"symbol\"] for g in live))
+" 2>/dev/null' || true
+
 REV="$(git rev-parse --short HEAD)"
 RELEASE="$BASE/releases/$REV-$(date -u +%Y%m%d%H%M%S)"
 echo "== выкладываю $REV на $HOST:$RELEASE"

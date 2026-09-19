@@ -53,6 +53,7 @@ export function EntryForm({
   const [intervalSec, setIntervalSec] = useState("2");
   const [orderStyle, setOrderStyle] = useState<OrderStyle>("IOC");
   const [maxSlippagePct, setMaxSlippagePct] = useState("0.05");
+  const [firstLeg, setFirstLeg] = useState<string | null>(null);
   const [leverage, setLeverage] = useState("3");
   const [makerExchange, setMakerExchange] = useState<string>("");
   const [makerTimeoutSec, setMakerTimeoutSec] = useState("30");
@@ -145,6 +146,7 @@ export function EntryForm({
         direction: mode === "open" ? planDirection : null,
         intervalSec: Number(intervalSec) || 0,
         orderStyle,
+        firstLeg: orderStyle === "MAKER" ? null : firstLeg,
         maxSlippagePct,
         leverage: leverage ? Number(leverage) : null,
         reduceOnly: mode === "close",
@@ -417,6 +419,32 @@ export function EntryForm({
               </button>
             ))}
           </div>
+
+          {orderStyle !== "MAKER" && (
+            <div className="mt-2">
+              <label className="text-[11px] text-text-faint">очерёдность ног</label>
+              <div className="grid grid-cols-3 gap-1.5 mt-1 text-xs">
+                {[null, exchangeA, exchangeB].map((leg) => (
+                  <button
+                    key={leg ?? "both"}
+                    onClick={() => setFirstLeg(leg)}
+                    title={
+                      leg
+                        ? `сначала ${exLabel(leg)}, вторая нога по рынку на исполненный объём — промах ничего не стоит`
+                        : "обе ноги разом: промах одной стоит комиссий на срезание второй"
+                    }
+                    className={`rounded border px-2 py-1.5 ${
+                      firstLeg === leg
+                        ? "border-accent text-accent bg-accent/10"
+                        : "border-bg-border text-text-dim hover:border-text-faint"
+                    }`}
+                  >
+                    {leg ? `сначала ${exLabel(leg)}` : "разом"}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           {orderStyle === "IOC" && (
             <div className="mt-2">
