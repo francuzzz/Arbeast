@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, ApiError, type PositionList, type SpreadPosition } from "../lib/api";
 import { usePolling } from "../hooks/usePolling";
-import { n, pct, signColor, countdown, exLabel, decimalInput } from "../lib/format";
+import { n, pct, price, signColor, countdown, exLabel, decimalInput } from "../lib/format";
 
 interface Props {
   exchangeA: string;
@@ -158,11 +158,18 @@ function PositionRow({
         {position.legs
           .filter((l) => l.side !== "FLAT")
           .map((l) => (
-            <span key={l.exchange} className="text-xs">
+            <span
+              key={l.exchange}
+              className="text-xs"
+              title={`средняя цена входа ${l.entryPrice} — биржа пересчитывает её при доливе; сейчас ${l.markPrice}; номинал ${l.notional} USDT`}
+            >
               <span className="text-text-dim capitalize">{exLabel(l.exchange)} </span>
               <span className={l.side === "LONG" ? "text-up" : "text-down"}>{l.side}</span>{" "}
               <span className="num">{n(l.qty, 4)}</span>
-              <span className="text-text-faint num"> @ {n(l.entryPrice, 4)}</span>
+              <span className="text-text-faint"> вход </span>
+              <span className="num">{price(l.entryPrice)}</span>
+              <span className="text-text-faint num"> → {price(l.markPrice)}</span>
+              <span className="text-text-faint num"> · {n(l.notional, 2)} USDT</span>
             </span>
           ))}
 

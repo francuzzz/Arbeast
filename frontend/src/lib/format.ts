@@ -1,3 +1,17 @@
+/** Цена как её показывает биржа: точность по величине, без потери знаков.
+ *
+ * Фиксированные четыре знака врали на дешёвых монетах: вход по 0.026250
+ * превращался в 0.0263, и посчитать по такой цене результат было нельзя.
+ */
+export function price(v: string | number | null | undefined): string {
+  if (v === null || v === undefined) return "—";
+  const num = typeof v === "string" ? parseFloat(v) : v;
+  if (!Number.isFinite(num)) return "—";
+  const abs = Math.abs(num);
+  const digits = abs === 0 ? 2 : abs >= 1000 ? 2 : abs >= 1 ? 4 : abs >= 0.01 ? 6 : 8;
+  return num.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: digits });
+}
+
 export function n(v: string | number | null | undefined, digits = 2): string {
   if (v === null || v === undefined) return "—";
   const num = typeof v === "string" ? parseFloat(v) : v;
