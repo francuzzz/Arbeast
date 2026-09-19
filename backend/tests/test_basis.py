@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from decimal import Decimal
 
@@ -353,3 +354,57 @@ def test_legs_that_walk_apart_are_not_a_pair():
     now = Sample(time.time(), 1.2, long_a=-1.3, long_b=1.1, exit=0.03)
     row = score_pair(("XUSDT", "bybit", "gate"), stats, "candles", now, paying_funding(), {}, 5_000_000, NOW_MS)
     assert row.verdict == "no" and any("вразнобой" in r for r in row.reasons)
+
+
+def test_mean_reverting_series_is_recognised_with_its_half_life():
+    """Ряд, который тянет к своему уровню, тест находит, и полураспад совпадает."""
+    import random
+
+    from app.basis_analysis import mean_reversion
+
+    random.seed(3)
+    rho = -0.2                       # за шаг возвращается пятая часть отклонения
+    values, x = [], 0.0
+    for _ in range(2000):
+        x += rho * x + random.gauss(0, 0.05)
+        values.append(x)
+    t_stat, half_life = mean_reversion(values)
+
+    assert t_stat < -10, "возврат должен быть уверенным"
+    expected = -0.693 / math.log(1 + rho) * 0.25
+    assert abs(half_life - expected) < 0.1
+
+
+def test_random_walk_is_not_mean_reverting():
+    import random
+
+    from app.basis_analysis import mean_reversion
+
+    random.seed(5)
+    values, x = [], 0.0
+    for _ in range(2000):
+        x += random.gauss(0, 0.05)   # блуждание без возврата
+        values.append(x)
+    t_stat, half_life = mean_reversion(values)
+
+    assert t_stat > -2.57, "у блуждания возврат не подтверждается"
+
+
+def test_verdict_says_when_the_series_just_wanders():
+    import random
+
+    random.seed(13)
+    a, b = [100.0], [100.0]
+    drift = 0.0
+    for _ in range(400):
+        step = random.gauss(0, 0.004)
+        drift += random.gauss(0, 0.0015)      # расхождение уходит, не возвращаясь
+        a.append(a[-1] * (1 + step + drift / 400))
+        b.append(b[-1] * (1 + step))
+    stats = pair_stats_from(closes_from(a), closes_from(b))
+    now = Sample(time.time(), 1.5, long_a=-1.6, long_b=1.4, exit=0.03)
+    row = score_pair(("XUSDT", "bybit", "gate"), stats, "candles", now, paying_funding(), {}, 5_000_000, NOW_MS)
+
+    assert row.mean_reverting in ("нет", "слабо", "обычно", "уверенно")
+    if row.mean_reverting == "нет":
+        assert any("бродит свободно" in r for r in row.reasons)

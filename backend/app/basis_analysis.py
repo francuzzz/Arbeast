@@ -25,6 +25,11 @@
   меньше половины сделок в плюс — оценка не выше «ждать»;
 * **фандинг** — сколько в сутки платят позиции в сторону сделки за 30 дней;
 * **ликвидность** — объём на более тонкой бирже;
+* **возвратность** — проверка Дики–Фуллера на ряде расхождения и период
+  полураспада. Тест отвечает, тянет ли спред обратно к своему уровню или он
+  свободно бродит; полураспад говорит, за сколько в среднем уходит половина
+  отклонения. Это статистика, а не обещание: решают всё равно эпизоды —
+  сколько всплесков реально вернулось и за какое время;
 * **связь ног** — корреляция их движений и бета. У одного и того же актива на
   двух биржах корреляция близка к единице, а бета — к единице же: ноги ходят
   вместе и одинаково. Бета сильно мимо единицы означает разный размер
@@ -75,6 +80,12 @@ MIN_EPISODES = 3
 MAX_ADVERSE_PCT = 5.0
 # Ноги должны ходить вместе: это один и тот же актив на двух биржах
 MIN_CORR = 0.8
+# Критические значения теста Дики–Фуллера с константой (большая выборка):
+# ниже −3.43 — уверенный возврат, ниже −2.86 — обычный порог, ниже −2.57 —
+# слабое свидетельство. Выше — ряд ведёт себя как случайное блуждание.
+ADF_STRONG, ADF_NORMAL, ADF_WEAK = -3.43, -2.86, -2.57
+# Шаг ряда расхождения — 15-минутная свеча
+STEP_HOURS = 0.25
 # Бета дальше этого от единицы — почти наверняка разный размер контракта
 BETA_TOLERANCE = 0.25
 MAX_BETA_GAP = 0.5
@@ -130,6 +141,9 @@ class PairStats:
     # None — точек слишком мало
     corr: float | None = None
     beta: float | None = None
+    # Возвратность ряда: t-статистика Дики–Фуллера и полураспад в часах
+    adf_t: float | None = None
+    half_life_h: float | None = None
     series: tuple[tuple[int, float], ...] = field(repr=False, default=())
     _episodes: dict = field(default_factory=dict, repr=False, compare=False)
 
@@ -198,6 +212,49 @@ def pair_stats(series: list[tuple[int, float]]) -> PairStats | None:
     )
 
 
+def _ols(x: list[float], y: list[float]) -> tuple[float, float] | None:
+    """Наклон и его стандартная ошибка в регрессии y на x с константой."""
+    n = len(x)
+    if n < 30:
+        return None
+    mean_x, mean_y = sum(x) / n, sum(y) / n
+    sxx = sum((v - mean_x) ** 2 for v in x)
+    if sxx <= 0:
+        return None
+    sxy = sum((a - mean_x) * (b - mean_y) for a, b in zip(x, y))
+    slope = sxy / sxx
+    intercept = mean_y - slope * mean_x
+    residual = sum((b - intercept - slope * a) ** 2 for a, b in zip(x, y))
+    dof = n - 2
+    if dof <= 0 or residual <= 0:
+        return None
+    se = math.sqrt(residual / dof / sxx)
+    return slope, se
+
+
+def mean_reversion(values: list[float]) -> tuple[float | None, float | None]:
+    """Тест Дики–Фуллера и период полураспада по ряду расхождения.
+
+    Оцениваем Δd = a + ρ·d(пред). Отрицательное ρ — ряд тянет обратно к
+    своему уровню: t-статистика ρ и есть тест, а из самого ρ считается, за
+    сколько часов уходит половина отклонения. Полная реализация теста с
+    лагами здесь не нужна: ряд у нас и так остаток (расхождение), а не цена.
+    """
+    if len(values) < 50:
+        return None, None
+    prev = values[:-1]
+    diff = [values[i] - values[i - 1] for i in range(1, len(values))]
+    fit = _ols(prev, diff)
+    if fit is None:
+        return None, None
+    rho, se = fit
+    t_stat = rho / se if se > 0 else None
+    half_life = None
+    if -1 < rho < 0:
+        half_life = -math.log(2) / math.log(1 + rho) * STEP_HOURS
+    return t_stat, half_life
+
+
 def link(rows: list[tuple[int, float, float]]) -> tuple[float | None, float | None]:
     """Корреляция движений ног и бета — насколько шаг одной отвечает шагу другой.
 
@@ -243,7 +300,8 @@ def pair_stats_from(a: Closes, b: Closes) -> PairStats | None:
     if stats is None:
         return None
     corr, beta = link(rows)
-    return replace(stats, corr=corr, beta=beta)
+    adf_t, half_life = mean_reversion([v for _, v in series])
+    return replace(stats, corr=corr, beta=beta, adf_t=adf_t, half_life_h=half_life)
 
 
 def carry(long_rows: list[Row], short_rows: list[Row], days: int, now_ms: int) -> tuple[float, float] | None:
@@ -282,6 +340,10 @@ class BasisRow:
     # Связь ног: корреляция движений и бета
     corr: float | None
     beta: float | None
+    # Возвратность: тест Дики–Фуллера и полураспад отклонения в часах
+    adf_t: float | None
+    half_life_h: float | None
+    mean_reverting: str          # уверенно / обычно / слабо / нет / неизвестно
     long_exchange: str
     short_exchange: str
     entry_pct: float
@@ -386,6 +448,17 @@ def score_pair(
     same_way = short_z is not None and (short_z >= 0) == (z >= 0)
     spike_z = max(abs(z), abs(short_z)) if same_way else abs(z)
     parts["spike"] = clamp((spike_z - 2) / 3)
+    reverting = "неизвестно"
+    if stats.adf_t is not None:
+        t = stats.adf_t
+        reverting = (
+            "уверенно" if t <= ADF_STRONG
+            else "обычно" if t <= ADF_NORMAL
+            else "слабо" if t <= ADF_WEAK
+            else "нет"
+        )
+        if reverting == "нет":
+            reasons.append("статистика возврата не подтверждается — ряд бродит свободно")
     confidence = min(len(same_side) / 5, 1.0)
     if same_side:
         parts["reverts"] = UNKNOWN * (1 - confidence) + len(reverted) / len(same_side) * confidence
@@ -481,6 +554,8 @@ def score_pair(
         short_mean_pct=short_mean, short_sigma_pct=short_sigma,
         short_deviation_pct=short_dev, short_z=short_z, short_points=short_points,
         corr=stats.corr, beta=stats.beta,
+        adf_t=stats.adf_t, half_life_h=stats.half_life_h,
+        mean_reverting=reverting,
         long_exchange=long_ex, short_exchange=short_ex, entry_pct=entry,
         exit_cost_pct=now.exit, edge_pct=edge,
         episodes=len(same_side),

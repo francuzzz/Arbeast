@@ -560,6 +560,10 @@ export interface BasisRow {
   // Связь ног: корреляция движений и бета
   corr: string | null;
   beta: string | null;
+  // Возвратность ряда: тест Дики–Фуллера, полураспад отклонения и вердикт
+  adfT: string | null;
+  halfLifeH: string | null;
+  meanReverting: string;
   longExchange: string;
   shortExchange: string;
   entryPct: string;

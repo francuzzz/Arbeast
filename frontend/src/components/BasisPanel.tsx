@@ -85,6 +85,14 @@ const tooltipStyle = {
   color: "#e6e8eb",
 };
 
+// Насколько статистика подтверждает, что расхождение тянет назад
+const REVERT_COLOR: Record<string, string> = {
+  уверенно: "text-up",
+  обычно: "text-text",
+  слабо: "text-text-dim",
+  нет: "text-down",
+};
+
 const rowKey = (r: BasisRow) => `${r.symbol}:${r.exchangeA}:${r.exchangeB}`;
 
 export function BasisPanel() {
@@ -213,6 +221,12 @@ export function BasisPanel() {
               </th>
               <th
                 className="font-normal py-1.5 text-right"
+                title="тянет ли расхождение обратно к своему уровню (проверка Дики–Фуллера) и за сколько уходит половина отклонения. Это статистика, а не обещание: решают эпизоды возвратов"
+              >
+                Возврат · полураспад
+              </th>
+              <th
+                className="font-normal py-1.5 text-right"
                 title="как ноги ходят друг относительно друга: связь движений и бета. У одной монеты на двух биржах обе близки к единице; бета мимо единицы — разный размер контракта под одним тикером"
               >
                 Связь · бета
@@ -231,7 +245,7 @@ export function BasisPanel() {
             ))}
             {rows.length === 0 && (
               <tr>
-                <td colSpan={14} className="px-3 py-6 text-center text-text-faint">
+                <td colSpan={15} className="px-3 py-6 text-center text-text-faint">
                   {analysis.error
                     ? analysis.error
                     : st && st.history.seriesReady === 0
@@ -329,6 +343,15 @@ function BasisRowView({ row: r, selected, onSelect }: { row: BasisRow; selected:
       <td className={`py-1.5 text-right num ${signColor(r.carry30dPct ?? "0")}`}>
         {signed(r.carry30dPct, 4)}
         {r.positiveShare30dPct !== null && <span className="text-text-faint"> ({r.positiveShare30dPct}%)</span>}
+      </td>
+      <td className="py-1.5 text-right num text-text-dim" title={r.adfT ? `статистика теста ${r.adfT}` : ""}>
+        <span className={REVERT_COLOR[r.meanReverting] ?? "text-text-faint"}>{r.meanReverting}</span>
+        {r.halfLifeH && (
+          <>
+            <span className="text-text-faint"> · </span>
+            {hours(r.halfLifeH)}
+          </>
+        )}
       </td>
       <td className="py-1.5 text-right num text-text-dim">
         {r.corr === null ? (
