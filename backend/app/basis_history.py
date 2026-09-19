@@ -34,6 +34,10 @@ CYCLE_SEC = 3600.0
 # Пауза между рядами: у Binance и Aster свечи дороже по весу
 PAUSE_SEC = {"binance": 0.35, "aster": 0.35}
 DEFAULT_PAUSE_SEC = 0.15
+# Догрузка истории — работа фоновая и терпит. Если биржа уже израсходовала
+# столько веса за минуту, ждём: торговля и сторожа важнее свечей.
+WEIGHT_BACKOFF = 1200
+WEIGHT_BACKOFF_SLEEP_SEC = 10.0
 NAN = float("nan")
 
 
@@ -195,6 +199,11 @@ class HistoryCollector:
                 logger.warning("история цен: %s", self.status.last_error)
             await asyncio.sleep(CYCLE_SEC)
 
+    def _stop_requested(self, network: str) -> bool:
+        from .network import current
+
+        return current() != network
+
     def targets(self) -> dict[str, list[str]]:
         from .basis import collector
 
@@ -226,6 +235,12 @@ class HistoryCollector:
             for symbol in symbols:
                 if current() != network:
                     return
+                used = adapter.rate_limit.last_used_weight or 0
+                while used > WEIGHT_BACKOFF and not self._stop_requested(network):
+                    # Вес почти выбран — ждём, иначе биржа поставит паузу всем,
+                    # включая сторожей (19.09.2026 они из-за этого упали)
+                    await asyncio.sleep(WEIGHT_BACKOFF_SLEEP_SEC)
+                    used = adapter.rate_limit.last_used_weight or 0
                 have = store.get(exchange, symbol)
                 last = have.last_ts() if have else None
                 if last is not None and now - last < CYCLE_SEC:

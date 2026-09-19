@@ -223,3 +223,41 @@ def test_single_past_spike_is_not_enough_for_green():
     row = score_pair(("BTWUSDT", "bybit", "gate"), stats, "candles", now, paying_funding(), {}, 5_000_000, NOW_MS)
     assert row.episodes == 1 and row.verdict != "go"
     assert any("мало истории" in r for r in row.reasons)
+
+
+async def test_candle_backfill_waits_when_the_weight_is_almost_spent(monkeypatch, tmp_path):
+    """Фоновая догрузка уступает дорогу сторожам и торговле."""
+    from app import basis_history as bh
+
+    basis.configure_root(tmp_path)
+    bh.configure_root(tmp_path)
+    monkeypatch.setattr(bh, "WEIGHT_BACKOFF_SLEEP_SEC", 0)
+
+    waited = []
+
+    class Adapter:
+        name = "binance"
+
+        class rate_limit:
+            last_used_weight = 2000
+
+        async def closes_15m(self, symbol, since):
+            waited.append(Adapter.rate_limit.last_used_weight)
+            return [(int(time.time()) // 900 * 900, 1.0)]
+
+    adapter = Adapter()
+
+    async def sleep(_):
+        # Второй заход по кругу ожидания уже видит освободившийся вес
+        Adapter.rate_limit.last_used_weight = 100
+
+    monkeypatch.setattr(bh.asyncio, "sleep", sleep)
+    monkeypatch.setattr(bh, "get_adapter", lambda name: adapter)
+    monkeypatch.setattr(bh.HistoryCollector, "targets", lambda self: {"binance": ["BTCUSDT"]})
+
+    collector = bh.HistoryCollector()
+    await collector.cycle()
+
+    assert waited == [100], "запрос уходит только после того, как вес освободился"
+    bh.configure_root(None)
+    basis.configure_root(None)
