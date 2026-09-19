@@ -17,9 +17,12 @@ def isolated_journal(tmp_path, monkeypatch):
     теста блокировали бы пару в следующем, а сохранённые — попали бы в
     настоящий файл состояния.
     """
-    from app import executor, network, protection
+    from app import executor, network, protection, state
 
     journal.configure(tmp_path / "hunts.jsonl")
+    # Состояние охот и задач в тестах на диск не пишем: иначе одна проверка
+    # поднимала бы задачи другой
+    state.configure(None)
     protection._guards.clear()
     protection._watchers.clear()
     protection.configure_store(tmp_path / "guards.json")

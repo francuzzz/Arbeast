@@ -245,6 +245,9 @@ async def tune(hunter_id: str, req: TuneRequest) -> dict:
         changes.append(f"{label}: {getattr(cfg, field_name)} → {value}")
         setattr(cfg, field_name, value)
     if changes:
+        from ..hunter import remember_hunter
+
+        remember_hunter(found)   # чтобы перезапуск поднял новые пороги, а не старые
         found.note("настройки изменены на ходу — " + "; ".join(changes))
     return _json(found)
 

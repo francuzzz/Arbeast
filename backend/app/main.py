@@ -5,15 +5,15 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import storage, tradelog
+from . import state, storage, tradelog
 from .auth import require_token
 from .config import get_settings
 from .exchanges import close_all, get_adapter, list_adapters
 from .network import current as current_network, guards_path, is_mainnet, journal_path
 from .journal import configure as configure_journal
-from .executor import stop_all
+from .executor import resume_jobs, stop_all
 from .alerts import stop_all as stop_alerts
-from .hunter import reconcile_rounds, stop_all as stop_hunters
+from .hunter import reconcile_rounds, resume_hunters, stop_all as stop_hunters
 from .protection import configure_store as configure_guard_store, restore_guards, stop_all as stop_guards
 from .basis import collector as basis_collector
 from .basis_history import collector as history_collector
@@ -45,6 +45,12 @@ async def lifespan(app: FastAPI):
     restored = restore_guards()
     if restored:
         logger.warning("восстановлено сторожей после перезапуска: %s", restored)
+    # Охоты и задачи, прерванные остановкой процесса. После сторожей: позиции
+    # должны быть под защитой раньше, чем кто-то снова начнёт в них заходить.
+    if get_settings().resume_on_start:
+        resumed = resume_hunters() + resume_jobs()
+        if resumed:
+            logger.warning("восстановлено после перезапуска: охот и задач — %s", resumed)
     try:
         # Круги, оставшиеся открытыми после прошлой остановки, иначе висели бы
         # в истории вечно. Сверка не критична — биржа может быть недоступна.
@@ -91,6 +97,8 @@ if data_dir.writable:
     # стоит в каждой строке
     tradelog.configure(Path(data_dir.path) / "trade.log")
 configure_guard_store(guards_path(current_network()))
+if data_dir.writable:
+    state.configure(Path(data_dir.path) / f"state-{current_network()}.sqlite")
 app.state.web_token = get_settings().web_token
 app.state.allow_no_auth = get_settings().allow_no_auth
 if not app.state.web_token and not app.state.allow_no_auth:

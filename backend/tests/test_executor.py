@@ -586,7 +586,8 @@ async def test_stopping_the_server_is_written_into_the_job_log():
     """Задача живёт в памяти: при остановке сервера она должна сказать об этом.
 
     Иначе со стороны выглядит так, будто её кто-то снял: 19.09.2026 ручной
-    залив на 龙虾USDT пропал после выкладки без единой строки в журнале.
+    залив на 龙虾USDT пропал после выкладки без единой строки в журнале. Та,
+    что ещё ждала триггер, после перезапуска продолжится сама.
     """
     from app import executor as ex
 
@@ -596,6 +597,44 @@ async def test_stopping_the_server_is_written_into_the_job_log():
     ex._jobs[job.id] = job
     try:
         await ex.stop_all()
-        assert any("снята остановкой сервера" in line for line in job.log)
+        assert any("продолжит ждать триггер" in line for line in job.log)
     finally:
         ex._jobs.pop(job.id, None)
+
+
+async def test_waiting_job_survives_a_restart_and_filling_one_does_not(tmp_path):
+    """Ждущая задача поднимается сама; прерванная посреди залива — нет."""
+    from app import executor as ex
+    from app import state
+
+    state.configure(tmp_path / "state.sqlite")
+    make_pair()
+
+    def waiting_config(symbol: str) -> SpreadJobConfig:
+        # Триггер недостижим — задача так и останется в ожидании
+        return SpreadJobConfig(symbol=symbol, total_qty=D("1"), part_qty=D("1"),
+                               trigger_spread_pct=D("500"), poll_interval_sec=0.01)
+
+    try:
+        waiting = ex.start_job(waiting_config("BTCUSDT"))
+        filling = ex.start_job(waiting_config("ETHUSDT"))
+        await asyncio.sleep(0.05)
+        filling.status = ex.JobStatus.FILLING
+        state.save("job", filling.id, filling.status.value, filling.config)
+
+        await ex.stop_all()
+        ids = {waiting.id, filling.id}
+        for jid in ids:
+            ex._jobs.pop(jid, None)
+            ex._executors.pop(jid, None)
+
+        assert ex.resume_jobs() == 1
+        resumed = ex.get_job(waiting.id)
+        assert resumed is not None and resumed.config.symbol == "BTCUSDT"
+        assert any("восстановлена после перезапуска" in line for line in resumed.log)
+        assert ex.get_job(filling.id) is None, "задачу посреди залива не продолжаем"
+    finally:
+        await ex.stop_all()
+        ex._jobs.clear()
+        ex._executors.clear()
+        state.configure(None)

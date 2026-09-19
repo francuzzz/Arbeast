@@ -22,7 +22,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from . import history, journal
+from . import history, journal, state
 from .config import get_settings
 
 Network = Literal["testnet", "mainnet"]
@@ -152,10 +152,18 @@ async def switch(target: Network) -> Network:
         _funding_cache.clear()
         journal.configure(journal_path(target))
         configure_store(guards_path(target))
+        # Состояние охот и задач у каждой сети своё
+        state.configure(Path(get_settings().journal_path).parent / f"state-{target}.sqlite")
     finally:
         _switching = False
     # Сторожа этой сети, оставшиеся с прошлого раза, снова берут свои позиции
     restore_guards()
+    if get_settings().resume_on_start:
+        from .executor import resume_jobs
+        from .hunter import resume_hunters
+
+        resume_hunters()
+        resume_jobs()
     # История фандинга у каждой сети своя — начать собирать новую сразу
     from .funding_farm import collector
 

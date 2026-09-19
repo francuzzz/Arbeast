@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -29,12 +30,14 @@ from decimal import Decimal
 from enum import Enum
 from typing import Literal
 
-from . import tradelog
+from . import state, tradelog
 from .config import get_settings
 from .exchanges import ExchangeAdapter, ExchangeError, Order, get_adapter, get_stream
 from .exchanges.base import OutcomeUnknown
 from .positions import spread_position
 from .spread import Direction, SpreadQuote, SpreadSide, quote_spread
+
+logger = logging.getLogger(__name__)
 
 ZERO = Decimal(0)
 OrderStyle = Literal["MARKET", "IOC", "MAKER"]
@@ -304,8 +307,16 @@ class SpreadExecutor:
         # Отметки времени от сигнала охотника, ещё не записанные в лог
         self._marks: list[str] = []
         self._last_quote_marked = False
+        # Процесс останавливается — задача не снята, а прервана
+        self._shutdown = False
 
-    def stop(self) -> None:
+    def stop(self, shutdown: bool = False) -> None:
+        """Снять задачу. `shutdown=True` — процесс останавливается, а не человек.
+
+        Разница важна для восстановления: снятое руками не поднимается после
+        перезапуска, а прерванное остановкой сервера — поднимается.
+        """
+        self._shutdown = shutdown
         self._stop.set()
 
     # --- основной цикл ---
@@ -349,13 +360,18 @@ class SpreadExecutor:
                 break
 
             job.status = JobStatus.WAITING
+            state.save("job", job.id, job.status.value, cfg)
             side = await self._wait_for_trigger(part, deadline)
             if side is None:
                 job.status = JobStatus.STOPPED
-                job.note("остановлено: триггер не сработал")
+                if not self._shutdown:
+                    job.note("остановлено: триггер не сработал")
                 break
 
             job.status = JobStatus.FILLING
+            # С этого момента ордера могут уйти: после перезапуска задачу
+            # продолжать нельзя, её разбирает сверка
+            state.save("job", job.id, job.status.value, cfg)
             index += 1
             if cfg.order_style == "MAKER":
                 fill = await self._fill_part_maker(side, part, index)
@@ -394,6 +410,8 @@ class SpreadExecutor:
 
         if job.status not in (JobStatus.STOPPED, JobStatus.FAILED):
             job.status = JobStatus.DONE if job.filled_qty >= cfg.total_qty else JobStatus.STOPPED
+        if not self._shutdown:
+            state.forget("job", job.id)
 
     # --- подготовка ---
 
@@ -1288,14 +1306,16 @@ _jobs: dict[str, SpreadJob] = {}
 _executors: dict[str, SpreadExecutor] = {}
 
 
-def start_job(config: SpreadJobConfig) -> SpreadJob:
+def start_job(config: SpreadJobConfig, job_id: str | None = None) -> SpreadJob:
     from .network import current, ensure_can_start
 
     ensure_can_start("задачу исполнения")
-    job = SpreadJob(id=uuid.uuid4().hex, config=config, network=current())
+    job = SpreadJob(id=job_id or uuid.uuid4().hex, config=config, network=current())
     executor = SpreadExecutor(job)
     _jobs[job.id] = job
     _executors[job.id] = executor
+    # Пока ордера не ушли, задачу можно поднять после перезапуска как есть
+    state.save("job", job.id, job.status.value, config)
     job.task = asyncio.create_task(executor.run())
     job.note(
         f"старт: {config.symbol} {config.total_qty} порциями по {config.part_qty}, "
@@ -1312,22 +1332,58 @@ def list_jobs() -> list[SpreadJob]:
     return sorted(_jobs.values(), key=lambda j: j.started_at, reverse=True)
 
 
+def resume_jobs() -> int:
+    """Поднимает задачи, прерванные остановкой процесса.
+
+    Только те, что ещё ждали триггер: на бирже по ним ничего нет, и продолжить
+    ожидание безопасно. Задача, прерванная посреди залива, не продолжается —
+    её ноги разбирают сторож и сверка позиций.
+    """
+    from .network import current
+
+    restored = 0
+    for item in state.saved("job", current()):
+        if item["id"] in _jobs:
+            continue
+        if item["status"] != JobStatus.WAITING.value:
+            # Ордера уже уходили — сами не продолжаем
+            logger.warning(
+                "задача %s прервана посреди залива и не восстановлена: позицию разбирает сверка",
+                item["id"][:8],
+            )
+            state.forget("job", item["id"])
+            continue
+        try:
+            config = state.load_config(SpreadJobConfig, item["config"])
+        except Exception as exc:
+            logger.warning("задача %s не восстановлена: %s", item["id"][:8], exc)
+            state.forget("job", item["id"])
+            continue
+        job = start_job(config, job_id=item["id"])
+        job.note("задача восстановлена после перезапуска — ордера ещё не уходили")
+        restored += 1
+    return restored
+
+
 def stop_job(job_id: str) -> bool:
     executor = _executors.get(job_id)
     if executor is None:
         return False
+    state.forget("job", job_id)
     executor.stop()
     return True
 
 
 async def stop_all() -> None:
     for job in _jobs.values():
-        if job.status in (JobStatus.WAITING, JobStatus.FILLING):
-            # Иначе задача пропадает молча, и со стороны это выглядит так,
-            # будто её кто-то снял
-            job.note("снята остановкой сервера — после перезапуска запустите заново")
+        if job.status is JobStatus.WAITING:
+            job.note("сервер останавливается — задача продолжит ждать триггер после запуска")
+        elif job.status is JobStatus.FILLING:
+            # Ордера уже уходили: сама такая задача не продолжится, её ноги
+            # разбирают сторож и сверка позиций
+            job.note("!! сервер останавливается посреди залива — позицию разберёт сверка")
     for executor in _executors.values():
-        executor.stop()
+        executor.stop(shutdown=True)
     tasks = [j.task for j in _jobs.values() if j.task and not j.task.done()]
     for task in tasks:
         task.cancel()

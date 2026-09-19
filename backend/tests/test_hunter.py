@@ -816,3 +816,36 @@ async def test_thresholds_change_without_stopping_the_hunter():
         assert any("настройки изменены на ходу" in line for line in hunter.log)
     finally:
         hunter_mod._hunters.pop(hunter.id, None)
+
+
+async def test_hunt_survives_a_restart(tmp_path):
+    """Охота переживает перезапуск: иначе каждая выкладка требует поднимать её руками."""
+    from app import hunter as hunter_mod
+    from app import state
+
+    state.configure(tmp_path / "state.sqlite")
+    make_pair(spread="0")
+    try:
+        started = hunter_mod.start_hunter(config(min_round_pct=D("0.7"), dry_run=True))
+        await asyncio.sleep(0.05)
+
+        await hunter_mod.stop_all()          # как при остановке сервера
+        hunter_mod._hunters.clear()
+        hunter_mod._loops.clear()
+
+        assert hunter_mod.resume_hunters() == 1
+        resumed = hunter_mod.get_hunter(started.id)
+        assert resumed is not None and resumed.config.min_round_pct == D("0.7")
+        assert any("восстановлена после перезапуска" in line for line in resumed.log)
+
+        # Снятая руками охота после перезапуска не поднимается
+        hunter_mod.stop_hunter(resumed.id)
+        await asyncio.sleep(0.05)
+        hunter_mod._hunters.clear()
+        hunter_mod._loops.clear()
+        assert hunter_mod.resume_hunters() == 0
+    finally:
+        await hunter_mod.stop_all()
+        hunter_mod._hunters.clear()
+        hunter_mod._loops.clear()
+        state.configure(None)

@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 
-from . import journal, tradelog
+from . import journal, state, tradelog
 from .config import get_settings
 from .network import is_mainnet
 from .exchanges import ExchangeError, get_adapter, get_stream
@@ -372,8 +372,16 @@ class HunterLoop:
         self._exposure_at = 0.0
         self._background: list[asyncio.Task] = []
         self._listening: list = []
+        # Процесс останавливается — охота не отменена, а прервана
+        self._shutdown = False
 
-    def stop(self) -> None:
+    def stop(self, shutdown: bool = False) -> None:
+        """Остановить охоту. `shutdown=True` — процесс останавливается, а не человек.
+
+        Снятая руками охота после перезапуска не поднимается, прерванная
+        остановкой сервера — поднимается.
+        """
+        self._shutdown = shutdown
         self._stop.set()
 
     async def run(self) -> None:
@@ -440,15 +448,22 @@ class HunterLoop:
 
                 await self._sleep(cfg.poll_interval_sec)
             hunter.status = HunterStatus.STOPPED
-            hunter.note("охота остановлена")
+            if self._shutdown:
+                hunter.note("сервер останавливается — охота продолжится после запуска")
+            else:
+                state.forget("hunter", hunter.id)
+                hunter.note("охота остановлена")
             self._abandon_paper("следопыт остановлен")
         except asyncio.CancelledError:
+            # Снятие процессом — не отмена охоты: состояние остаётся на диске,
+            # и после перезапуска охота поднимется сама
             hunter.status = HunterStatus.STOPPED
             self._abandon_paper("следопыт снят")
             raise
         except Exception as exc:
             hunter.status = HunterStatus.FAILED
             hunter.error = str(exc) or type(exc).__name__
+            state.forget("hunter", hunter.id)
             hunter.note(f"ошибка: {hunter.error}")
         finally:
             await self._stop_background()
@@ -1215,16 +1230,51 @@ _hunters: dict[str, Hunter] = {}
 _loops: dict[str, HunterLoop] = {}
 
 
-def start_hunter(config: HunterConfig) -> Hunter:
+def start_hunter(config: HunterConfig, hunter_id: str | None = None) -> Hunter:
     from .network import ensure_can_start
 
     ensure_can_start("охотника")
-    hunter = Hunter(id=uuid.uuid4().hex, config=config)
+    hunter = Hunter(id=hunter_id or uuid.uuid4().hex, config=config)
     loop = HunterLoop(hunter)
     _hunters[hunter.id] = hunter
     _loops[hunter.id] = loop
+    # Охота переживает перезапуск: иначе каждая выкладка требует поднимать её
+    # руками, а в промежутке пары никто не ищет
+    state.save("hunter", hunter.id, hunter.status.value, config)
     hunter.task = asyncio.create_task(loop.run())
     return hunter
+
+
+def remember_hunter(hunter: Hunter) -> None:
+    """Сохранить настройки охоты — после правки порогов на ходу."""
+    if hunter.status is HunterStatus.HUNTING:
+        state.save("hunter", hunter.id, hunter.status.value, hunter.config)
+
+
+def resume_hunters() -> int:
+    """Поднимает охоты, прерванные остановкой процесса.
+
+    Занятые пары не восстанавливаются: позиции под сторожами, а сторож не даёт
+    зайти в пару повторно. Настройки, которые не проходят проверку (например,
+    боевая охота при закрытой торговле), просто пропускаются с записью в лог.
+    """
+    from .network import current
+
+    restored = 0
+    for item in state.saved("hunter", current()):
+        if item["id"] in _hunters or item["status"] != HunterStatus.HUNTING.value:
+            continue
+        try:
+            config = state.load_config(HunterConfig, item["config"])
+            config.validate()
+        except Exception as exc:
+            logger.warning("охота %s не восстановлена: %s", item["id"][:8], exc)
+            state.forget("hunter", item["id"])
+            continue
+        hunter = start_hunter(config, hunter_id=item["id"])
+        hunter.note("охота восстановлена после перезапуска")
+        restored += 1
+    return restored
 
 
 def get_hunter(hunter_id: str) -> Hunter | None:
@@ -1239,6 +1289,9 @@ def stop_hunter(hunter_id: str, stop_guards: bool = False) -> bool:
     loop = _loops.get(hunter_id)
     if loop is None:
         return False
+    # Остановка руками — это конец охоты, а не пауза: с диска её убираем сразу,
+    # чтобы перезапуск не поднял то, что человек только что выключил
+    state.forget("hunter", hunter_id)
     loop.stop()
     if stop_guards:
         # Снять защиту вместе с охотой просят редко: обычно позиции остаются
@@ -1251,7 +1304,7 @@ def stop_hunter(hunter_id: str, stop_guards: bool = False) -> bool:
 
 async def stop_all() -> None:
     for loop in _loops.values():
-        loop.stop()
+        loop.stop(shutdown=True)
     tasks = [h.task for h in _hunters.values() if h.task and not h.task.done()]
     for task in tasks:
         task.cancel()
