@@ -54,7 +54,9 @@ export function BottomPanel({
   onOpenFarm,
   symbol,
 }: Props) {
-  const [tab, setTab] = useState<Tab>("positions");
+  // Первым показываем охотника: с него начинается работа, а позиции и так
+  // видны в верхней части терминала
+  const [tab, setTab] = useState<Tab>("hunter");
 
   return (
     <div className="rounded border border-bg-border bg-bg-panel flex flex-col min-h-[220px]">
