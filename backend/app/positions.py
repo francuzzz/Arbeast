@@ -153,6 +153,8 @@ class SpreadPosition:
     legs: list[LegPosition]
     exit_spread_pct: Decimal
     since_ms: int
+    # Фандинг посчитан с момента входа (по журналу), а не за окно по умолчанию
+    funding_from_entry: bool = False
     entry_spread_pct: Decimal = ZERO
     close: CloseEstimate | None = None
 
@@ -356,6 +358,34 @@ async def spread_positions(
     return sorted(positions, key=lambda p: p.notional, reverse=True)
 
 
+# Журнал кругов читается с диска, а панель позиций спрашивает раз в пару
+# секунд — кэш на минуту
+ENTRY_TTL_SEC = 60.0
+_entry_cache: tuple[float, dict[str, float]] = (0.0, {})
+
+
+def entry_time_ms(symbol: str) -> int | None:
+    """Когда открыт незакрытый круг по паре, по журналу охоты. None — неизвестно.
+
+    Фандинг за фиксированные семь дней вводит в заблуждение: у позиции,
+    открытой час назад, он показывал бы выплаты по прошлым позициям той же
+    пары. С известным временем входа считается ровно то, что набежало.
+    """
+    global _entry_cache
+    now = time.time()
+    if now - _entry_cache[0] > ENTRY_TTL_SEC:
+        from . import journal
+
+        opened: dict[str, float] = {}
+        for r in journal.load_rounds():
+            if r.dry or r.is_closed or r.symbol in opened:
+                continue
+            opened[r.symbol] = r.entry_ts
+        _entry_cache = (now, opened)
+    ts = _entry_cache[1].get(symbol)
+    return int(ts * 1000) if ts else None
+
+
 async def spread_position(
     symbol: str,
     exchange_a: str = "binance",
@@ -364,7 +394,12 @@ async def spread_position(
     with_funding_history: bool = True,
 ) -> SpreadPosition:
     """Снимок парной позиции. since_ms — с какого момента считать фандинг."""
-    since_ms = since_ms or int(time.time() * 1000) - 7 * DAY_MS
+    from_entry = False
+    if since_ms is None:
+        entry = entry_time_ms(symbol)
+        # Секундой раньше входа: выплата могла пройти в ту же секунду
+        since_ms = entry - 1000 if entry else int(time.time() * 1000) - 7 * DAY_MS
+        from_entry = entry is not None
 
     a, b = await asyncio.gather(
         _leg(get_adapter(exchange_a), symbol, since_ms, with_funding_history),
@@ -399,6 +434,7 @@ async def spread_position(
         symbol=symbol,
         legs=[a, b],
         exit_spread_pct=exit_spread,
+        funding_from_entry=from_entry,
         since_ms=since_ms,
         entry_spread_pct=entry_spread,
         close=close,

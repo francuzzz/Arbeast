@@ -327,3 +327,25 @@ async def test_rate_limit_pause_does_not_kill_the_guard(monkeypatch):
     assert len(calls) > 5, "после паузы сторож обязан продолжать проверять позицию"
     assert guard.status is not GuardStatus.FAILED
     assert any("биржа на паузе" in line for line in guard.log)
+
+
+def test_funding_is_counted_from_the_entry_when_it_is_known(tmp_path, monkeypatch):
+    """Фандинг за фиксированные 7 дней приписывал позиции чужие выплаты."""
+    import time as _time
+
+    from app import journal, positions
+
+    journal.configure(tmp_path / "hunts.jsonl")
+    entry_ts = _time.time() - 3600
+    journal.record_entry(
+        round_id="r1", hunter_id="h1", symbol="PLAYUSDT", long_exchange="binance",
+        short_exchange="aster", qty=D("10"), leg_notional=D("30"), leverage=3,
+        entry_net_pct=D("0.5"), entry_gross_pct=D("0.7"), ts=entry_ts,
+    )
+    positions._entry_cache = (0.0, {})
+    assert positions.entry_time_ms("PLAYUSDT") == int(entry_ts * 1000)
+
+    journal.record_exit(round_id="r1", reason="тейк", filled=True, net_usdt=D("0.2"))
+    positions._entry_cache = (0.0, {})
+    assert positions.entry_time_ms("PLAYUSDT") is None, "закрытый круг не задаёт окно"
+    assert positions.entry_time_ms("EDGEUSDT") is None

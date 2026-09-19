@@ -82,6 +82,8 @@ def _json(pos: SpreadPosition) -> dict:
         "exitSpreadPct": str(pos.exit_spread_pct),
         "hoursToFundingBreakeven": _opt(pos.hours_to_funding_breakeven),
         "openedAt": pos.opened_at,
+        "fundingSinceMs": pos.since_ms,
+        "fundingFromEntry": pos.funding_from_entry,
         "close": _close_json(pos.close) if pos.close else None,
     }
 

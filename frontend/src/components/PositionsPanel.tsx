@@ -198,8 +198,27 @@ function PositionRow({
               {close ? `${parseFloat(close.netPnl) >= 0 ? "+" : ""}${n(close.netPnl, 2)}` : "—"} USDT
             </span>
           </span>
-          <span>
+          <span
+            title={
+              (position.fundingFromEntry
+                ? `накоплено с входа (${new Date(position.fundingSinceMs).toLocaleString("ru-RU")})`
+                : "накоплено за последние 7 дней: время входа неизвестно, позицию открывали не мы") +
+              "\n" +
+              position.legs
+                .filter((l) => l.side !== "FLAT")
+                .map((l) => `${exLabel(l.exchange)}: ${n(l.fundingPaid, 4)} USDT`)
+                .join("\n")
+            }
+          >
             <span className="text-text-faint">фандинг </span>
+            <span className={`num font-medium ${signColor(position.fundingPnl)}`}>
+              {parseFloat(position.fundingPnl) >= 0 ? "+" : ""}
+              {n(position.fundingPnl, 3)}
+            </span>
+            <span className="text-text-faint">
+              {" "}
+              {position.fundingFromEntry ? "с входа" : "за 7 дн"} · прогноз{" "}
+            </span>
             <span className={`num ${signColor(position.funding24hForecast)}`}>
               {n(position.funding24hForecast, 3)}/сут
             </span>

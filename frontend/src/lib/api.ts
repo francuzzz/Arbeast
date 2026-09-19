@@ -341,6 +341,9 @@ export interface SpreadPosition {
   totalPnl: string;
   fundingNext: string;
   funding24hForecast: string;
+  // С какого момента посчитан fundingPnl
+  fundingSinceMs: number;
+  fundingFromEntry: boolean;
   nextFundingTime: number;
   entrySpreadPct: string;
   exitSpreadPct: string;
