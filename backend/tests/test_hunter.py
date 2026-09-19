@@ -790,3 +790,29 @@ def test_pair_is_closed_after_losing_rounds():
 
     loop._remember_outcome("GUSDT", D("0.3"))
     assert loop._losses.get("GUSDT") is None, "плюсовой круг обнуляет счётчик"
+
+
+def test_skips_are_counted_by_reason():
+    """«Охотник не заходит» должно быть объяснимо цифрами, а не только журналом."""
+    loop = loop_with(take_profit_pct=D("1"), take_profit_usdt=None)
+    loop._max_move_15m = lambda s: D("5")
+    assert not loop._can_take(row_for(symbol="GUSDT"))
+    assert not loop._can_take(row_for(symbol="AKEUSDT"))
+    assert loop.hunter.skips == {"ход цены": 2}
+
+
+async def test_thresholds_change_without_stopping_the_hunter():
+    from app.routers.hunter import TuneRequest, tune
+
+    make_pair(spread="0")
+    hunter = Hunter(id="tune1", config=config(min_round_pct=D("0.5"), max_move_15m_pct=D("3")))
+    from app import hunter as hunter_mod
+
+    hunter_mod._hunters[hunter.id] = hunter
+    try:
+        out = await tune(hunter.id, TuneRequest(minRoundPct=D("0.3"), maxMove15mPct=D("10")))
+        assert out["minRoundPct"] == "0.3" and out["maxMove15mPct"] == "10"
+        assert hunter.config.min_round_pct == D("0.3")
+        assert any("настройки изменены на ходу" in line for line in hunter.log)
+    finally:
+        hunter_mod._hunters.pop(hunter.id, None)

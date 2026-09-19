@@ -83,6 +83,7 @@ def _json(s: Hunter) -> dict:
         "firstLeg": cfg.first_leg,
         "exitSlippageBufferPct": str(cfg.exit_slippage_buffer_pct),
         "maxMove15mPct": str(cfg.max_move_15m_pct),
+        "skips": dict(sorted(s.skips.items(), key=lambda kv: kv[1], reverse=True)),
         "guardOrderStyle": cfg.guard_order_style,
         "dryRun": cfg.dry_run,
         "universeFilter": cfg.universe_filter,
@@ -210,6 +211,42 @@ def _summary_json(s: HuntSummary) -> dict:
         "commissions": {a: str(v) for a, v in s.commissions.items()},
         "avgDurationSec": s.avg_duration_sec,
     }
+
+
+class TuneRequest(BaseModel):
+    """Что можно поменять у работающего охотника, не останавливая его."""
+
+    minRoundPct: Decimal | None = Field(default=None, gt=0)
+    maxMove15mPct: Decimal | None = Field(default=None, ge=0)
+    maxExitCostPct: Decimal | None = Field(default=None, gt=0)
+    minVolumeUsd: Decimal | None = Field(default=None, ge=0)
+
+
+@router.post("/{hunter_id}/settings")
+async def tune(hunter_id: str, req: TuneRequest) -> dict:
+    """Подправить пороги на ходу: остановка охотника ради этого не нужна.
+
+    Меняются только условия отбора. Размер позиции, плечо и план выхода
+    остаются прежними: они уже записаны в открытые позиции и сторожей.
+    """
+    found = get_hunter(hunter_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="охотник не найден")
+    cfg = found.config
+    changes = []
+    for field_name, value, label in (
+        ("min_round_pct", req.minRoundPct, "порог за круг"),
+        ("max_move_15m_pct", req.maxMove15mPct, "предел хода за 15 мин"),
+        ("max_exit_cost_pct", req.maxExitCostPct, "предел стоимости выхода"),
+        ("min_volume_usd", req.minVolumeUsd, "порог объёма"),
+    ):
+        if value is None or getattr(cfg, field_name) == value:
+            continue
+        changes.append(f"{label}: {getattr(cfg, field_name)} → {value}")
+        setattr(cfg, field_name, value)
+    if changes:
+        found.note("настройки изменены на ходу — " + "; ".join(changes))
+    return _json(found)
 
 
 @router.get("/history")

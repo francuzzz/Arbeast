@@ -27,6 +27,16 @@ interface Props {
   onPickSymbol: (symbol: string) => void;
 }
 
+// Готовые пороги «дёрганости» пары. По данным 19.09.2026: у половины рынка
+// самый большой 15-минутный ход за сутки ниже 1.5%, у GUSDT 2.3%, у AKEUSDT 8%.
+const MOVE_PRESETS = [
+  { value: "1.5", label: "1.5%", hint: "только спокойные пары — половина рынка" },
+  { value: "3", label: "3%", hint: "по умолчанию" },
+  { value: "5", label: "5%", hint: "пропускает почти всё, кроме совсем диких" },
+  { value: "10", label: "10%", hint: "фильтр почти не мешает" },
+  { value: "0", label: "выкл", hint: "без ограничения — как было до 18.09" },
+];
+
 const STYLE_LABEL: Record<OrderStyle, string> = {
   IOC: "лимит IOC",
   MARKET: "по рынку",
@@ -257,6 +267,19 @@ function Hunting({
   onStopped: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [move, setMove] = useState(hunter.maxMove15mPct);
+  const [round, setRound] = useState(hunter.minRoundPct);
+  const [tuneError, setTuneError] = useState<string | null>(null);
+  const skips = Object.entries(hunter.skips ?? {});
+
+  async function tune(body: { minRoundPct?: string; maxMove15mPct?: string }) {
+    setTuneError(null);
+    try {
+      await api.tuneHunter(hunter.id, body);
+    } catch (e) {
+      setTuneError(e instanceof ApiError ? e.message : "не удалось изменить");
+    }
+  }
 
   async function stop(stopGuards: boolean) {
     setBusy(true);
@@ -326,6 +349,44 @@ function Hunting({
             <span className="num">{hunter.busy.join(", ")}</span>
           </div>
         )}
+
+        {skips.length > 0 && (
+          <div className="text-xs" title="сколько кандидатов отсеял каждый фильтр с начала охоты">
+            <div className="text-text-faint uppercase tracking-wide text-[11px]">почему не заходит</div>
+            <span className="text-text-dim">
+              {skips.map(([kind, count]) => `${kind} ${count}`).join(" · ")}
+            </span>
+          </div>
+        )}
+
+        <div className="text-xs flex items-end gap-2" title="меняется у работающего охотника, без остановки">
+          <div>
+            <div className="text-text-faint uppercase tracking-wide text-[11px]">за круг ≥ %</div>
+            <input
+              value={round}
+              onChange={(e) => setRound(decimalInput(e.target.value))}
+              className="w-16 bg-bg-raised border border-bg-border rounded px-2 py-0.5 num"
+              inputMode="decimal"
+            />
+          </div>
+          <div>
+            <div className="text-text-faint uppercase tracking-wide text-[11px]">ход ≤ %</div>
+            <input
+              value={move}
+              onChange={(e) => setMove(decimalInput(e.target.value))}
+              className="w-16 bg-bg-raised border border-bg-border rounded px-2 py-0.5 num"
+              inputMode="decimal"
+            />
+          </div>
+          <button
+            onClick={() => tune({ minRoundPct: round, maxMove15mPct: move })}
+            disabled={move === hunter.maxMove15mPct && round === hunter.minRoundPct}
+            className="rounded border border-accent/50 text-accent px-2 py-0.5 disabled:opacity-40 hover:bg-accent/10"
+          >
+            применить
+          </button>
+          {tuneError && <span className="text-down">{tuneError}</span>}
+        </div>
 
         <div className="ml-auto flex gap-2">
           <button
@@ -645,6 +706,22 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
               className={inputCls}
               inputMode="decimal"
             />
+            <div className="grid grid-cols-5 gap-1 mt-1 text-[11px]">
+              {MOVE_PRESETS.map((p) => (
+                <button
+                  key={p.value}
+                  onClick={() => setMaxMove(p.value)}
+                  title={p.hint}
+                  className={`rounded border px-1 py-0.5 num ${
+                    maxMove === p.value
+                      ? "border-accent text-accent"
+                      : "border-bg-border text-text-dim hover:text-text"
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
           </Field>
         </div>
 

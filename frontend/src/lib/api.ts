@@ -678,6 +678,8 @@ export interface Hunter {
   firstLeg: string | null;
   exitSlippageBufferPct: string;
   maxMove15mPct: string;
+  // Сколько кандидатов отсеял каждый фильтр с начала охоты
+  skips: Record<string, number>;
   guardOrderStyle: OrderStyle;
   // Следопыт: считает и пишет в журнал, ордеров не ставит
   dryRun: boolean;
@@ -986,6 +988,8 @@ export const api = {
     request<Hunter>("/hunter/start", { method: "POST", body: JSON.stringify(body) }),
   listHunters: () => request<Hunter[]>("/hunter/list"),
   hunterHistory: (limit = 100) => request<HuntHistory>(`/hunter/history?limit=${limit}`),
+  tuneHunter: (id: string, body: { minRoundPct?: string; maxMove15mPct?: string; maxExitCostPct?: string }) =>
+    request<Hunter>(`/hunter/${id}/settings`, { method: "POST", body: JSON.stringify(body) }),
   stopHunter: (id: string, stopGuards = false) =>
     request<{ stopped: string }>(`/hunter/${id}/stop?stopGuards=${stopGuards}`, {
       method: "POST",

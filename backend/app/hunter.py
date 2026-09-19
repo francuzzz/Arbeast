@@ -336,6 +336,9 @@ class Hunter:
     task: asyncio.Task | None = field(default=None, repr=False)
     # Пары, по которым вход запущен или позиция ещё жива: symbol -> shot
     busy: dict[str, HunterShot] = field(default_factory=dict)
+    # Сколько кандидатов какой фильтр отсеял с начала охоты. Без этого
+    # «охотник не заходит» — загадка: в журнале видно только последние записи.
+    skips: dict[str, int] = field(default_factory=dict)
 
     def note(self, message: str) -> None:
         self.log.append(f"{time.strftime('%H:%M:%S')} {message}")
@@ -664,12 +667,14 @@ class HunterLoop:
         if row.price_mismatch:
             # Молча: такая пара стоит в скане каждый проход, и запись о ней
             # раз в две секунды забила бы журнал. Сканер помечает её сам.
+            self._count_skip("разные контракты")
             return False
         if not row.is_fillable:
             # Спред красивый, но стакан не вмещает нужный объём — заходить нечем
             self._note_skip(
                 row.symbol, f"{row.symbol}: за круг {row.round_net_pct:.4f}%, но стакан не вмещает объём"
             )
+            self._count_skip("стакан")
             return False
         cooling = self._cooling_until.get(row.symbol, 0.0)
         if cooling > time.time():
@@ -678,6 +683,7 @@ class HunterLoop:
                 f"{row.symbol}: {self._losses.get(row.symbol, 0)} убыточных круга подряд — "
                 f"пара закрыта ещё на {(cooling - time.time()) / 3600:.1f} ч",
             )
+            self._count_skip("пауза после убытков")
             return False
         min_take = self._min_take_pct(row)
         take = self._take_profit_pct(cfg)
@@ -688,6 +694,7 @@ class HunterLoop:
                 f"(комиссии входа {row.fee_pct / 2:.2f}%, выход {row.exit_cost_pct:.2f}%, "
                 f"запас на исполнение {cfg.exit_slippage_buffer_pct}%) — не заходим",
             )
+            self._count_skip("тейк ниже издержек")
             return False
         move = self._max_move_15m(row.symbol)
         if cfg.max_move_15m_pct > 0 and move is not None and move > cfg.max_move_15m_pct:
@@ -696,6 +703,7 @@ class HunterLoop:
                 f"{row.symbol}: за сутки был 15-минутный ход {move:.2f}% при пределе "
                 f"{cfg.max_move_15m_pct}% — на таком рынке выход дороже спреда",
             )
+            self._count_skip("ход цены")
             return False
         if cfg.max_exit_cost_pct is not None and row.exit_cost_pct > cfg.max_exit_cost_pct:
             self._note_skip(
@@ -703,6 +711,7 @@ class HunterLoop:
                 f"{row.symbol}: за круг {row.round_net_pct:.4f}%, но выход стоит "
                 f"{row.exit_cost_pct:.4f}% при пределе {cfg.max_exit_cost_pct}%",
             )
+            self._count_skip("дорогой выход")
             return False
         return True
 
@@ -1065,6 +1074,9 @@ class HunterLoop:
                 value = Decimal(str(round(max(moves), 4)))
         self._move[symbol] = (value, now)
         return value
+
+    def _count_skip(self, kind: str) -> None:
+        self.hunter.skips[kind] = self.hunter.skips.get(kind, 0) + 1
 
     def _note_skip(self, symbol: str, text: str) -> None:
         # Реакция на стакан проверяет пару много раз в секунду — пишем реже
