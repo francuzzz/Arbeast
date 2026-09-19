@@ -152,3 +152,40 @@ def test_standby_instance_refuses_to_trade(monkeypatch):
     finally:
         activation.mark_active()
     ensure_can_start("охотника")
+
+
+async def test_standby_takes_over_and_resumes_the_hunt(tmp_path, monkeypatch):
+    """Приняв работу, экземпляр поднимает охоту, а не отказывает сам себе.
+
+    19.09.2026 выкладка встала ровно на этом: пометка «работаю» ставилась
+    последней, и восстановление охоты натыкалось на «экземпляр в режиме
+    ожидания». Работу не принял никто, позиция осталась без сторожа.
+    """
+    from app import activation, hunter as hunter_mod, main, state
+    from app.hunter import HunterConfig
+    from decimal import Decimal as D
+    from fake_exchange import FakeExchange
+    from app.exchanges import register_adapter
+
+    register_adapter("binance", FakeExchange("binance", price=D("100")))
+    register_adapter("aster", FakeExchange("aster", price=D("100")))
+    state.configure(tmp_path / "state.sqlite")
+    activation.mark_standby()
+    try:
+        hunter_mod.start_hunter.__wrapped__ if False else None
+        state.save("hunter", "resumed1", "HUNTING", HunterConfig(take_profit_pct=D("1"), symbols=["BTCUSDT"]))
+        monkeypatch.setattr(main, "reconcile_rounds", lambda: _zero())
+        await main.take_over()
+
+        assert activation.is_active()
+        assert hunter_mod.get_hunter("resumed1") is not None
+    finally:
+        await main.stand_down()
+        hunter_mod._hunters.clear()
+        hunter_mod._loops.clear()
+        state.configure(None)
+        activation.mark_active()
+
+
+async def _zero() -> int:
+    return 0

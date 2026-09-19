@@ -55,6 +55,9 @@ async def lifespan(app: FastAPI):
 
 async def take_over() -> None:
     """Принять работу: защита позиций, прерванные задачи, сборщики."""
+    # Пометка «работаю» — до всего остального: восстановление охоты проверяет
+    # её и отказало бы самому себе («экземпляр в режиме ожидания»).
+    activation.mark_active()
     # Защита открытых позиций — первым делом, до того как кто-то сможет
     # запустить новый вход в ту же пару.
     restored = restore_guards()
@@ -81,7 +84,6 @@ async def take_over() -> None:
     basis_collector.start()
     # Свечи за 30 дней — чтобы статистика пар была сразу, а не через месяц
     history_collector.start()
-    activation.mark_active()
     logger.warning("экземпляр %s принял работу", activation.role())
 
 

@@ -142,7 +142,15 @@ else
 
   echo "== передаю работу: $OLD → $NEW (сеть $NET_OLD)"
   api "$OLD" POST /api/admin/drain >/dev/null || true     # сторожа и охота остановлены, состояние на диске
-  api "$NEW" POST /api/admin/activate >/dev/null          # и тут же подняты новым
+  if ! api "$NEW" POST /api/admin/activate >/dev/null; then
+    # Работу не принял никто — возвращаем её прежнему, иначе позиции останутся
+    # без сторожей (так и случилось 19.09.2026)
+    echo "!! $NEW не принял работу — возвращаю её $OLD" >&2
+    api "$OLD" POST /api/admin/activate >/dev/null || true
+    $COMPOSE stop "$NEW" >/dev/null 2>&1 || true
+    curl -fsS -m 5 -H "X-Arbeast-Token: $TOKEN" http://127.0.0.1:4460/api/admin/state || true
+    exit 1
+  fi
 
   echo "set \$upstream http://$NEW:8000;" > "$UPSTREAM"
   $COMPOSE up -d --no-deps web 2>&1 | grep -E 'Started|Recreated|rror' || true
