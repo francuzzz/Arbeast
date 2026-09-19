@@ -349,7 +349,8 @@ function BasisRowView({ row: r, selected, onSelect }: { row: BasisRow; selected:
         {r.halfLifeH && (
           <>
             <span className="text-text-faint"> · </span>
-            {hours(r.halfLifeH)}
+            {/* Шаг ряда — 15 минут: меньше него оценка упирается в разрешение данных */}
+            {parseFloat(r.halfLifeH) < 0.25 ? "<15 мин" : hours(r.halfLifeH)}
           </>
         )}
       </td>
