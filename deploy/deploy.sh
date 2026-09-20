@@ -120,8 +120,12 @@ $COMPOSE --profile standby build 2>&1 | grep -E 'Built|rror' || true
 # машина уходит в своп, и «выкладка без простоя» оборачивается получасовой
 # комой: так было 19.09.2026 в Токио. Тогда честнее короткий перезапуск на
 # месте — сторожа, охоты и задачи поднимаются с диска за несколько секунд.
-LIMIT_MB="$(docker inspect arbeast-backend-b-1 arbeast-backend-a-1 --format '{{.HostConfig.Memory}}' 2>/dev/null \
-  | grep -v '^0$' | head -1 | awk '{print int($1/1048576)}')"
+# Потолок памяти берём у работающего контейнера. Пустой ответ здесь не повод
+# останавливать выкладку — потолка может не быть вовсе, тогда считаем по
+# умолчанию (set -e обрывал выкладку прямо на этой строке 20.09.2026)
+LIMIT_MB="$({ docker inspect arbeast-backend-b-1 arbeast-backend-a-1 \
+  --format '{{.HostConfig.Memory}}' 2>/dev/null || true; } \
+  | awk '$1 > 0 {print int($1/1048576); exit}')"
 LIMIT_MB="${LIMIT_MB:-640}"
 FREE_MB="$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)"
 NEED_MB="$((LIMIT_MB + 200))"   # запас на сборку и на nginx
