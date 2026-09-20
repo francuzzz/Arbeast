@@ -208,9 +208,16 @@ class BasisStore:
         with self._connect() as db:
             return db.execute("DELETE FROM buckets WHERE ts < ?", (before_ts,)).rowcount
 
-    def series(self, since_ts: int) -> dict[Key, list[BucketRow]]:
-        """Все корзины с `since_ts`, сгруппированные по паре и биржам, по времени."""
+    def series(self, since_ts: int, keys: set[Key] | None = None) -> dict[Key, list[BucketRow]]:
+        """Корзины с `since_ts`, сгруппированные по паре и биржам, по времени.
+
+        `keys` ограничивает выборку. Анализатору корзины нужны только там, где
+        свечей ещё нет, а без ограничения месяц корзин по всем парам — это
+        сотни тысяч объектов в памяти на каждый разбор.
+        """
         out: dict[Key, list[BucketRow]] = {}
+        if keys is not None and not keys:
+            return out
         with self._connect() as db:
             cursor = db.execute(
                 "SELECT symbol, ex_a, ex_b, ts, n, mid_mean, mid_min, mid_max, long_a_max, long_b_max, exit_mean "
@@ -218,7 +225,10 @@ class BasisStore:
                 (since_ts,),
             )
             for s, a, b, *rest in cursor:
-                out.setdefault((s, a, b), []).append(BucketRow(*rest))
+                key = (s, a, b)
+                if keys is not None and key not in keys:
+                    continue
+                out.setdefault(key, []).append(BucketRow(*rest))
         return out
 
     def pair(self, symbol: str, ex_a: str, ex_b: str, since_ts: int) -> list[BucketRow]:

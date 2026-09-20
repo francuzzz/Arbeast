@@ -408,3 +408,52 @@ def test_verdict_says_when_the_series_just_wanders():
     assert row.mean_reverting in ("нет", "слабо", "обычно", "уверенно")
     if row.mean_reverting == "нет":
         assert any("бродит свободно" in r for r in row.reasons)
+
+
+def test_growing_candles_do_not_pile_up_pair_statistics():
+    """19.09.2026: прод-машину убило ядро — бэкенд набрал 2.9 ГБ.
+
+    Кэш статистики был устроен по версии ряда, а версия менялась каждый раз,
+    когда сборщик дописывал свечу. Старые версии оставались в памяти навсегда,
+    и каждая держала ряд расхождения за 30 дней целиком.
+    """
+    from app.basis_analysis import _stats_cache, candle_stats, forget_stats
+    from app.basis_history import Closes
+
+    forget_stats()
+    key = ("LSKUSDT", "binance", "aster")
+    a = [(i * 900, 100.0 + (0.1 if i % 2 else -0.1)) for i in range(96 * 30)]
+    b = [(ts, price * 1.01) for ts, price in a]
+    for extra in range(5):
+        end = a[-1][0] + (extra + 1) * 900
+        closes = {
+            ("binance", "LSKUSDT"): Closes.from_points(a + [(end, 100.0)]),
+            ("aster", "LSKUSDT"): Closes.from_points(b + [(end, 101.0)]),
+        }
+        assert candle_stats(key, closes) is not None
+        assert len(_stats_cache) == 1, "на пару должен оставаться один слот"
+
+    forget_stats(keep=set())
+    assert not _stats_cache, "пары, пропавшей из замеров, в кэше быть не должно"
+
+
+def test_entry_thresholds_do_not_pile_up_inside_pair_statistics():
+    """Порог входа плывёт вместе со спредом: словарь эпизодов держим коротким."""
+    from app.basis_analysis import MAX_EPISODE_THRESHOLDS, pair_stats
+
+    stats = pair_stats(wave(0.0, 0.05, [(100, 0.6, 4), (400, 0.7, 4)]))
+    for i in range(MAX_EPISODE_THRESHOLDS * 3):
+        stats.episodes_at(0.20 + i * 0.01)
+    assert len(stats._episodes) <= MAX_EPISODE_THRESHOLDS
+
+
+def test_pair_series_is_stored_as_a_compact_array():
+    """Ряд за 30 дней — массив чисел: список кортежей весил в пятнадцать раз больше."""
+    from array import array
+
+    from app.basis_analysis import pair_stats
+
+    points = wave(0.0, 0.05, [])
+    stats = pair_stats(points)
+    assert isinstance(stats.series.values, array)
+    assert stats.series.points() == points

@@ -5,8 +5,12 @@
 #   deploy/deploy.sh [host]        # по умолчанию vps-e7199df5.vps.ovh.ca
 #
 # Выкладывается HEAD, а не рабочая копия: на проде должно быть ровно то, что
-# лежит в истории git. Перезапуск бэкенда останавливает охотников — они живут
-# в памяти; сторожа восстанавливаются сами.
+# лежит в истории git. Охоты, задачи и сторожа переживают выкладку: они лежат
+# на диске и поднимаются на новом экземпляре.
+#
+# Работа передаётся второму бэкенду без простоя, но только если на машине
+# хватает памяти на оба сразу. Не хватает — короткий перезапуск на месте.
+# Поведение задаётся ARBEAST_HANDOVER=auto|on|off (по умолчанию auto).
 #
 # На сервере:
 #   /opt/arbeast/.env               секреты, общие для всех версий
@@ -112,10 +116,32 @@ RUNNING="$($COMPOSE ps --status running --format '{{.Service}}' | tr '\n' ' ')"
 echo "== сборка"
 $COMPOSE --profile standby build 2>&1 | grep -E 'Built|rror' || true
 
+# Передача работы держит два бэкенда одновременно. Если памяти на второй нет,
+# машина уходит в своп, и «выкладка без простоя» оборачивается получасовой
+# комой: так было 19.09.2026 в Токио. Тогда честнее короткий перезапуск на
+# месте — сторожа, охоты и задачи поднимаются с диска за несколько секунд.
+LIMIT_MB="$(docker inspect arbeast-backend-b-1 arbeast-backend-a-1 --format '{{.HostConfig.Memory}}' 2>/dev/null \
+  | grep -v '^0$' | head -1 | awk '{print int($1/1048576)}')"
+LIMIT_MB="${LIMIT_MB:-640}"
+FREE_MB="$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)"
+NEED_MB="$((LIMIT_MB + 200))"   # запас на сборку и на nginx
+HANDOVER="${ARBEAST_HANDOVER:-auto}"
+if [ "$HANDOVER" = auto ]; then
+  if [ "$FREE_MB" -ge "$NEED_MB" ]; then HANDOVER=on; else HANDOVER=off; fi
+fi
+
 if ! echo "$RUNNING" | grep -q backend; then
   # Первый запуск: некому передавать работу
   echo "== первый запуск: поднимаю $OLD"
   $COMPOSE up -d "$OLD" web 2>&1 | grep -E 'Started|Healthy|rror' || true
+elif [ "$HANDOVER" != on ]; then
+  echo "== перезапуск на месте: свободно ${FREE_MB} МБ, второму экземпляру нужно ${NEED_MB} МБ"
+  echo "   простой на несколько секунд; сторожа и охоты поднимутся с диска"
+  CURRENT="$OLD"
+  echo "set \$upstream http://$CURRENT:8000;" > "$UPSTREAM"
+  $COMPOSE up -d --no-deps "$CURRENT" 2>&1 | grep -E 'Started|Recreated|rror' || true
+  $COMPOSE up -d --no-deps web 2>&1 | grep -E 'Started|Recreated|rror' || true
+  $COMPOSE exec -T web nginx -s reload 2>/dev/null || true
 else
   echo "== поднимаю запасной $NEW и прогреваю его"
   $COMPOSE --profile standby up -d --no-deps "$NEW" 2>&1 | grep -E 'Started|Recreated|rror' || true

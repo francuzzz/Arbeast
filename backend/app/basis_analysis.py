@@ -52,11 +52,12 @@ from __future__ import annotations
 import asyncio
 import math
 import time
+from array import array
 from dataclasses import dataclass, field, replace
 from statistics import median
 
 from .basis import BucketRow, Key, Sample, collector, store_for
-from .basis_history import Closes, aligned
+from .basis_history import STEP_SEC, Closes, aligned
 from .basis_history import store_for as history_store_for
 from .exchanges.base import DEFAULT_FEES
 from .funding_farm import DAY_MS, Row, _daily, intervals
@@ -129,6 +130,46 @@ class Episode:
         return self.entry_dev - self.exit_dev
 
 
+NAN = float("nan")
+# Сколько порогов входа помним на пару. Порог зависит от живого спреда и
+# меняется от замера к замеру, так что без предела словарь рос бы вечно.
+MAX_EPISODE_THRESHOLDS = 8
+
+
+@dataclass(frozen=True)
+class Series:
+    """Ряд расхождения на сетке 15 минут: массив чисел вместо списка пар.
+
+    Список из 2880 кортежей `(время, значение)` весит около 350 КБ: сами
+    кортежи, объекты int и float внутри. По 1700 парам это 600 МБ — столько
+    процесс и набирал за час, пока статистика пар копилась в кэше. Массив
+    double на те же 2880 точек весит 23 КБ, время считается от начала ряда.
+    Пропуски хранятся как NaN.
+    """
+
+    start: int
+    values: array
+
+    @classmethod
+    def of(cls, points: list[tuple[int, float]]) -> "Series":
+        start = points[0][0] // STEP_SEC * STEP_SEC
+        size = (points[-1][0] // STEP_SEC * STEP_SEC - start) // STEP_SEC + 1
+        values = array("d", [NAN]) * size
+        for ts, value in points:
+            values[(ts // STEP_SEC * STEP_SEC - start) // STEP_SEC] = value
+        return cls(start, values)
+
+    def points(self) -> list[tuple[int, float]]:
+        return [
+            (self.start + i * STEP_SEC, v)
+            for i, v in enumerate(self.values)
+            if not math.isnan(v)
+        ]
+
+    def numbers(self) -> list[float]:
+        return [v for v in self.values if not math.isnan(v)]
+
+
 @dataclass(frozen=True)
 class PairStats:
     points: int
@@ -144,14 +185,19 @@ class PairStats:
     # Возвратность ряда: t-статистика Дики–Фуллера и полураспад в часах
     adf_t: float | None = None
     half_life_h: float | None = None
-    series: tuple[tuple[int, float], ...] = field(repr=False, default=())
+    series: Series | None = field(repr=False, default=None)
     _episodes: dict = field(default_factory=dict, repr=False, compare=False)
 
     def episodes_at(self, entry_dev: float) -> tuple[Episode, ...]:
         """Эпизоды с входом от `entry_dev` % отклонения. Кэш по порогу с шагом 0.01%."""
         key = round(entry_dev, 2)
         if key not in self._episodes:
-            self._episodes[key] = tuple(episodes(list(self.series), self.baseline, self.sigma, entry_dev=key))
+            points = self.series.points() if self.series is not None else []
+            self._episodes[key] = tuple(episodes(points, self.baseline, self.sigma, entry_dev=key))
+            # Словарь держим коротким: порог плывёт вместе со спредом, а
+            # старые пороги больше никто не спросит
+            while len(self._episodes) > MAX_EPISODE_THRESHOLDS:
+                self._episodes.pop(next(iter(self._episodes)))
         return self._episodes[key]
 
     @property
@@ -208,7 +254,7 @@ def pair_stats(series: list[tuple[int, float]]) -> PairStats | None:
         near_zero_share=sum(1 for v in values if abs(v) < NEAR_ZERO_PCT) / len(values),
         minimum=min(values),
         maximum=max(values),
-        series=tuple(series),
+        series=Series.of(series),
     )
 
 
@@ -588,20 +634,41 @@ def bucket_series(rows: list[BucketRow]) -> list[tuple[int, float]]:
     return [(r.ts, r.mid_mean) for r in rows]
 
 
-_stats_cache: dict[tuple, PairStats | None] = {}
+# Считанная статистика пары: по слоту на пару, а не по слоту на версию ряда.
+# Версия меняется каждый раз, когда сборщик дописывает свечу, — раньше старые
+# версии оставались в словаре навсегда, и процесс набирал сотни мегабайт в час,
+# пока его не убивало ядро (19.09.2026 на прод-машине).
+_stats_cache: dict[Key, tuple[tuple, PairStats | None]] = {}
 _cache: dict[str, tuple[float, list[BasisRow]]] = {}
 
 
-def stats_for(key: Key, closes: dict[tuple[str, str], Closes], buckets: list[BucketRow] | None) -> tuple[PairStats | None, str]:
+def candle_stats(key: Key, closes: dict[tuple[str, str], Closes]) -> PairStats | None:
+    """Статистика пары по свечам. None — свечей нет или их слишком мало."""
     symbol, ex_a, ex_b = key
     a, b = closes.get((ex_a, symbol)), closes.get((ex_b, symbol))
-    if a is not None and b is not None:
-        version = (key, a.start, len(a.values), b.start, len(b.values), a.last_ts(), b.last_ts())
-        if version not in _stats_cache:
-            _stats_cache[version] = pair_stats_from(a, b)
-        stats = _stats_cache[version]
-        if stats is not None:
-            return stats, "candles"
+    if a is None or b is None:
+        return None
+    version = (a.start, len(a.values), b.start, len(b.values), a.last_ts(), b.last_ts())
+    hit = _stats_cache.get(key)
+    if hit is None or hit[0] != version:
+        hit = (version, pair_stats_from(a, b))
+        _stats_cache[key] = hit
+    return hit[1]
+
+
+def forget_stats(keep: set[Key] | None = None) -> None:
+    """Выбросить статистику пар, которых больше нет в замерах."""
+    if keep is None:
+        _stats_cache.clear()
+        return
+    for key in [k for k in _stats_cache if k not in keep]:
+        del _stats_cache[key]
+
+
+def stats_for(key: Key, closes: dict[tuple[str, str], Closes], buckets: list[BucketRow] | None) -> tuple[PairStats | None, str]:
+    stats = candle_stats(key, closes)
+    if stats is not None:
+        return stats, "candles"
     if buckets:
         return pair_stats(bucket_series(buckets)), "buckets"
     return None, "none"
@@ -620,10 +687,25 @@ async def analyze() -> list[BasisRow]:
     now_ms = int(time.time() * 1000)
     since = int(time.time()) - 30 * 86400
     latest = dict(collector.latest)
-    buckets, closes = await asyncio.gather(
-        asyncio.to_thread(store_for(network).series, since),
-        asyncio.to_thread(lambda: dict(history_store_for(network).all())),
-    )
+    closes = await asyncio.to_thread(lambda: dict(history_store_for(network).all()))
+
+    def by_candles() -> tuple[dict[Key, PairStats], set[Key]]:
+        forget_stats(set(latest))
+        ready: dict[Key, PairStats] = {}
+        need: set[Key] = set()
+        for key in latest:
+            stats = candle_stats(key, closes)
+            if stats is None:
+                need.add(key)
+            else:
+                ready[key] = stats
+        return ready, need
+
+    # Корзины — запасной источник: читаем их только там, где свечей не хватило.
+    # Месяц корзин по всем парам — сотни тысяч объектов на каждый разбор, и
+    # именно они поднимали процесс на сотни мегабайт раз в минуту
+    from_candles, without_candles = await asyncio.to_thread(by_candles)
+    buckets = await asyncio.to_thread(store_for(network).series, since, without_candles)
     fstore = funding_store_for(network)
 
     exchanges = {ex for (_, a, b) in latest for ex in (a, b)}
@@ -649,9 +731,15 @@ async def analyze() -> list[BasisRow]:
         out = []
         for key, now in latest.items():
             symbol, ex_a, ex_b = key
-            stats, source = stats_for(key, closes, buckets.get(key))
+            stats = from_candles.get(key)
+            source = "candles"
             if stats is None:
-                continue
+                rows = buckets.get(key)
+                if not rows:
+                    continue
+                stats, source = pair_stats(bucket_series(rows)), "buckets"
+                if stats is None:
+                    continue
             funding = {ex: fstore.load(ex, symbol) for ex in (ex_a, ex_b)}
             now_rates = {ex: rates.get(ex, {}).get(symbol) for ex in (ex_a, ex_b)}
             vols = [volumes.get(ex, {}).get(symbol) for ex in (ex_a, ex_b)]
