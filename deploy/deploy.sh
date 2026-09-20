@@ -195,8 +195,10 @@ for _ in $(seq 1 60); do
   curl -fsS -m 3 http://127.0.0.1:4460/api/health >/dev/null 2>&1 && break
   sleep 2
 done
-echo "== health: $(curl -fsS -m 5 http://127.0.0.1:4460/api/health)"
-echo "== работает: $(curl -fsS -m 5 -H "X-Arbeast-Token: $TOKEN" http://127.0.0.1:4460/api/admin/state)"
+# Итог печатаем как есть: неответивший запрос — повод показать это глазами,
+# а не оборвать выкладку молча на последнем шаге (set -e делал именно так)
+echo "== health: $(curl -fsS -m 5 http://127.0.0.1:4460/api/health || echo 'не ответил')"
+echo "== работает: $(curl -fsS -m 5 -H "X-Arbeast-Token: $TOKEN" http://127.0.0.1:4460/api/admin/state || echo 'не ответил')"
 echo "== ревизия: $(cat REVISION)"
 $COMPOSE ps --format '{{.Name}}\t{{.Status}}\t{{.Ports}}'
 
