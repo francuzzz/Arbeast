@@ -419,3 +419,58 @@ def test_first_leg_must_be_one_of_the_pair():
     with pytest.raises(ValueError, match="мейкер"):
         HunterConfig(take_profit_pct=D("0.2"), first_leg="aster", order_style="MAKER").validate()
     HunterConfig(take_profit_pct=D("0.2"), first_leg="aster").validate()
+
+
+# --- сверка не трогает чужие позиции ---
+
+
+async def test_settle_leaves_positions_that_were_there_before_the_job(monkeypatch):
+    """龙虾USDT 21.09.2026: задача Gate⇄Aster упёрлась в лимит Aster (-5018) и
+    ничего не исполнила. Сверка увидела на Aster шорт 200 — хедж связки
+    Binance⇄Aster — приняла его за перекос и откупила, оставив лонг на
+    Binance голым. Позиции, бывшие до задачи, сверка трогать не должна."""
+    from app import executor
+
+    monkeypatch.setattr(executor, "SETTLE_DELAY_SEC", 0)
+    a, b = pair(b={"fail_on_side": "SELL"}, b_pos="-2")
+    job = await run(entry(first_leg="aster"))
+
+    assert job.status is JobStatus.FAILED
+    assert b.open_position_qty == D("-2"), "шорт другой связки должен остаться"
+    assert a.open_position_qty == D("0")
+    assert reduce_orders(b) == [], "на Aster не должно быть ни одного откупа"
+    assert any("позиции до задачи" in line for line in job.log)
+
+
+async def test_settle_removes_only_what_the_job_added(monkeypatch):
+    """Ноги разом: Binance купил, Aster отказал. Лишнюю ногу на Binance сверка
+    снимает, а чужой шорт на Aster оставляет как был."""
+    from app import executor
+
+    monkeypatch.setattr(executor, "SETTLE_DELAY_SEC", 0)
+    a, b = pair(b={"fail_on_side": "SELL"}, b_pos="-2")
+    job = await run(entry())
+
+    assert job.status is JobStatus.FAILED
+    assert a.open_position_qty == D("0"), "купленное задачей снято"
+    assert b.open_position_qty == D("-2"), "чужой шорт не тронут"
+    assert reduce_orders(b) == []
+    assert not job.unhedged
+
+
+async def test_settle_needs_a_baseline_before_any_order(monkeypatch):
+    """Позиции до задачи не получить — задача не ставит ни одного ордера:
+    разобрать сбой потом было бы не по чему."""
+    from app import executor
+
+    monkeypatch.setattr(executor, "SETTLE_DELAY_SEC", 0)
+    a, b = pair()
+
+    async def broken(symbol=None):
+        raise executor.ExchangeError("aster", "позиции недоступны")
+
+    monkeypatch.setattr(b, "positions", broken)
+    job = await run(entry())
+    assert job.status is JobStatus.FAILED
+    assert a.orders == [] and b.orders == []
+    assert "до задачи не получены" in (job.error or "")

@@ -203,6 +203,11 @@ class SpreadJobConfig:
     # Кто завёл задачу: manual, hunter или guard. Нужно журналу порций —
     # ручные заливы в истории смотрят отдельно от охотника
     origin: str = "manual"
+    # Позиции по символу на обеих биржах до задачи: {биржа: qty строкой}.
+    # None — задача снимет их сама перед первым ордером. Охотник передаёт нули:
+    # он заходит только в символ без позиций и уже проверил это своим снимком,
+    # а лишний запрос стоил бы ему времени на входе
+    baseline: dict | None = None
 
 
 @dataclass
@@ -313,6 +318,8 @@ class SpreadExecutor:
         self._seq = 0
         # Уходил ли в сеть хоть один ордер: сверять позиции без него незачем
         self._orders_sent = False
+        # Позиции по символу до первого ордера: от них считает перекос сверка
+        self._baseline: dict[str, Decimal] | None = None
         # Был сбой, после которого учёт мог разойтись с биржами
         self._trouble = False
         # Последний замер спреда: по нему видно, какие стаканы стояли за решением
@@ -360,6 +367,7 @@ class SpreadExecutor:
             cfg.direction = await self._resolve_close_direction()
         step = await self._common_step()
         await self._apply_leverage()
+        await self._snapshot_baseline()
 
         deadline = time.time() + cfg.timeout_sec if cfg.timeout_sec else None
         index = 0
@@ -1091,6 +1099,47 @@ class SpreadExecutor:
 
     # --- сверка по позициям ---
 
+    async def _snapshot_baseline(self) -> None:
+        """Запомнить позиции по символу до первого ордера задачи.
+
+        Сверка выравнивает только то, что изменилось с этого момента. Раньше
+        она смотрела на позиции целиком: 21.09.2026 задача Gate⇄Aster по
+        龙虾USDT упёрлась в лимит Aster, ни одного ордера не исполнила, а
+        сверка приняла шорт 200 на Aster — хедж связки Binance⇄Aster — за
+        перекос и откупила его, оставив лонг на Binance голым.
+
+        Без снимка задача ордеров не ставит: разобрать сбой потом было бы не
+        по чему.
+        """
+        cfg, job = self.cfg, self.job
+        if cfg.baseline is not None:
+            self._baseline = {ex: Decimal(str(q)) for ex, q in cfg.baseline.items()}
+            return
+        last_error: Exception | None = None
+        for _ in range(SETTLE_ATTEMPTS):
+            try:
+                found = await asyncio.gather(
+                    *(get_adapter(ex).positions(cfg.symbol) for ex in (cfg.exchange_a, cfg.exchange_b))
+                )
+            except Exception as exc:
+                last_error = exc
+                await asyncio.sleep(SETTLE_DELAY_SEC)
+                continue
+            self._baseline = {
+                ex: sum((p.qty for p in rows if p.symbol == cfg.symbol), ZERO)
+                for ex, rows in zip((cfg.exchange_a, cfg.exchange_b), found)
+            }
+            if any(self._baseline.values()):
+                job.note(
+                    "позиции до задачи: "
+                    + ", ".join(f"{ex} {q}" for ex, q in self._baseline.items())
+                    + " — сверка их не трогает"
+                )
+            return
+        raise ExchangeError(
+            "spread", f"позиции по {cfg.symbol} до задачи не получены ({last_error}) — ордера не ставим"
+        )
+
     async def _settle(self) -> None:
         """Сверяет ноги по позициям бирж и устраняет перекос.
 
@@ -1111,7 +1160,10 @@ class SpreadExecutor:
                 job.note(f"сверка позиций не удалась ({exc})")
                 continue
 
-            net = pos.net_delta
+            # Перекос — только то, что изменилось за задачу. Позиции, бывшие
+            # на счёте до неё, принадлежат другим связкам
+            base = self._baseline or {}
+            net = pos.net_delta - sum(base.values(), ZERO)
             if abs(net) < step:
                 job.note("сверка: перекос устранён" if attempt else "сверка: ноги ровные")
                 job.unhedged = False

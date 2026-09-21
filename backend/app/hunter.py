@@ -948,6 +948,10 @@ class HunterLoop:
                 # Спред живёт недолго: не дождались — отпускаем пару
                 timeout_sec=ENTRY_TIMEOUT_SEC,
                 signal_ts=signal_ts,
+                # Позиции по символу нет ни на одной бирже пары — это проверено
+                # перед входом (см. _pair_is_clear). Снимок заново стоил бы
+                # запроса на пути к ордерам
+                baseline={cfg.exchange_a: "0", cfg.exchange_b: "0"},
             )
         )
 
