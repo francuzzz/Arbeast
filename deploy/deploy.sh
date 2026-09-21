@@ -21,6 +21,11 @@ set -euo pipefail
 HOST="${1:-${ARBEAST_HOST:-vps-e7199df5.vps.ovh.ca}}"
 BASE="${APP_DIR:-/opt/arbeast}"
 KEEP_RELEASES=3
+# Соединение с сервером дважды (21.09.2026) замирало на середине: удалённая
+# часть доходила до конца, а локальный ssh ждал вывода вечно. Keepalive
+# обрывает мёртвое соединение за минуту — дальше смотреть состояние прода
+# ssh-ом отдельно
+SSH=(ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 
 cd "$(git rev-parse --show-toplevel)"
 if [ -n "$(git status --porcelain)" ]; then
@@ -28,7 +33,7 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 # Что на сервере сейчас живёт в памяти: перезапуск снимает охотников и задачи
 # (сторожа поднимутся сами из файла). Лучше узнать об этом до выкладки.
-ssh "$HOST" 'T=$(sudo grep ^WEB_TOKEN= '"$BASE"'/.env 2>/dev/null | cut -d= -f2-); [ -n "$T" ] || exit 0
+"${SSH[@]}" "$HOST" 'T=$(sudo grep ^WEB_TOKEN= '"$BASE"'/.env 2>/dev/null | cut -d= -f2-); [ -n "$T" ] || exit 0
   curl -s -m 5 -H "X-Arbeast-Token: $T" 127.0.0.1:4460/api/hunter/list | python3 -c "
 import json,sys
 try: rows=json.load(sys.stdin)
@@ -60,10 +65,10 @@ REV="$(git rev-parse --short HEAD)"
 RELEASE="$BASE/releases/$REV-$(date -u +%Y%m%d%H%M%S)"
 echo "== выкладываю $REV на $HOST:$RELEASE"
 
-git archive --format=tar HEAD | ssh "$HOST" \
+git archive --format=tar HEAD | "${SSH[@]}" "$HOST" \
   "set -e; mkdir -p '$RELEASE'; tar -x -C '$RELEASE'; echo '$REV' > '$RELEASE/REVISION'"
 
-ssh "$HOST" "BASE='$BASE' RELEASE='$RELEASE' KEEP='$KEEP_RELEASES' bash -s" <<'REMOTE'
+"${SSH[@]}" "$HOST" "BASE='$BASE' RELEASE='$RELEASE' KEEP='$KEEP_RELEASES' bash -s" <<'REMOTE'
 set -euo pipefail
 # Этот скрипт приходит в bash через stdin. Любая команда, читающая stdin, —
 # а docker compose exec читает его всегда, даже с -T, — проглатывает остаток
