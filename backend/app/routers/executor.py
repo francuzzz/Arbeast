@@ -130,10 +130,31 @@ async def start(req: StartRequest) -> dict:
         maker_improve_ticks=req.makerImproveTicks,
         max_empty_parts=req.maxEmptyParts,
     )
+    # Чужая нога на общей бирже: залив отклоняем, закрытие пускаем с
+    # предупреждением — запирать выход из позиции нельзя
+    from ..exchanges import ExchangeError
+    from ..positions import foreign_legs, shared_leg_problem
+
     try:
-        return _job_json(start_job(config))
+        pair_legs, other_legs = await foreign_legs(config.symbol, config.exchange_a, config.exchange_b)
+    except ExchangeError as exc:
+        if not config.reduce_only:
+            raise HTTPException(status_code=409, detail=f"залив не начат: {exc}") from exc
+        pair_legs, other_legs = {}, {}
+    problem = shared_leg_problem(config.symbol, pair_legs, other_legs)
+    if problem and not config.reduce_only:
+        raise HTTPException(status_code=409, detail=f"залив не начат: {problem}")
+
+    try:
+        job = start_job(config)
     except SwitchRefused as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if problem:
+        job.note(
+            f"!! {problem}. Закрытие идёт, но объём по общей бирже может задеть и ту связку — "
+            "проверьте позиции после"
+        )
+    return _job_json(job)
 
 
 @router.get("/jobs")

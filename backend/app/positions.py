@@ -439,3 +439,46 @@ async def spread_position(
         entry_spread_pct=entry_spread,
         close=close,
     )
+
+
+async def foreign_legs(symbol: str, exchange_a: str, exchange_b: str) -> tuple[dict[str, Decimal], dict[str, Decimal]]:
+    """Позиции по символу: на биржах пары и на всех остальных биржах с ключами.
+
+    Биржа складывает одну монету из разных связок в одну позицию: шорт 200
+    из Binance⇄Aster и шорт 100 из Gate⇄Aster на Aster — это просто шорт 300.
+    Ни сторож, ни сверка, ни панель позиций не могут потом разделить, чья
+    какая часть. 21.09.2026 из-за этого сверка задачи Gate⇄Aster откупила
+    хедж связки Binance⇄Aster. Возвращает (пара, остальные); нулевые позиции
+    не попадают. Биржу, которую не удалось спросить, — ExchangeError: не
+    знать про чужую ногу хуже, чем не начать задачу.
+    """
+    from .exchanges import get_adapter, list_adapters
+
+    names = [exchange_a, exchange_b] + [
+        n for n in list_adapters()
+        if n not in (exchange_a, exchange_b) and get_adapter(n).has_credentials
+    ]
+    found = await asyncio.gather(*(get_adapter(n).positions(symbol) for n in names), return_exceptions=True)
+    pair: dict[str, Decimal] = {}
+    other: dict[str, Decimal] = {}
+    for name, rows in zip(names, found):
+        if isinstance(rows, Exception):
+            raise ExchangeError(name, f"позиции по {symbol} не проверить: {rows}")
+        qty = sum((p.qty for p in rows if p.symbol == symbol), ZERO)
+        if qty != 0:
+            (pair if name in (exchange_a, exchange_b) else other)[name] = qty
+    return pair, other
+
+
+def shared_leg_problem(symbol: str, pair: dict[str, Decimal], other: dict[str, Decimal]) -> str | None:
+    """Текст отказа, если на бирже пары лежит нога другой связки. None — можно."""
+    if not pair or not other:
+        return None
+    here = ", ".join(f"{ex} {q}" for ex, q in pair.items())
+    there = ", ".join(f"{ex} {q}" for ex, q in other.items())
+    return (
+        f"по {symbol} на бирже этой пары уже есть позиция ({here}), а у монеты есть и "
+        f"нога вне пары ({there}) — это другая связка. Биржа сложит их в одну позицию, "
+        "и сторож со сверкой перестанут отличать, где чья. Закройте ту связку или "
+        "заливайте на другой паре бирж"
+    )
