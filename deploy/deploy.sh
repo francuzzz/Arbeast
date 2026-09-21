@@ -148,8 +148,11 @@ elif [ "$HANDOVER" != on ]; then
   echo "   простой на несколько секунд; сторожа и охоты поднимутся с диска"
   CURRENT="$OLD"
   echo "set \$upstream http://$CURRENT:8000;" > "$UPSTREAM"
-  $COMPOSE up -d --no-deps "$CURRENT" 2>&1 | grep -E 'Started|Recreated|rror' || true
-  $COMPOSE up -d --no-deps web 2>&1 | grep -E 'Started|Recreated|rror' || true
+  # --force-recreate: выкладка — это всегда новый код. 21.09.2026 compose
+  # собрал свежий образ, но контейнер оставил прежним, и прод продолжал
+  # работать на старой версии при отчёте об успешной выкладке
+  $COMPOSE up -d --no-deps --force-recreate "$CURRENT" </dev/null 2>&1 | grep -E 'Started|Recreated|rror' || true
+  $COMPOSE up -d --no-deps web </dev/null 2>&1 | grep -E 'Started|Recreated|rror' || true
   $COMPOSE exec -T web nginx -s reload 2>/dev/null </dev/null || true
 else
   echo "== поднимаю запасной $NEW и прогреваю его"
@@ -205,6 +208,15 @@ done
 echo "== health: $(curl -fsS -m 5 http://127.0.0.1:4460/api/health || echo 'не ответил')"
 echo "== работает: $(curl -fsS -m 5 -H "X-Arbeast-Token: $TOKEN" http://127.0.0.1:4460/api/admin/state || echo 'не ответил')"
 echo "== ревизия: $(cat REVISION)"
+# Работает ли бэкенд на только что собранном образе, а не на прежнем
+ACTIVE="$(grep -o 'backend-[ab]' "$UPSTREAM" | head -1)"
+RUN_IMAGE="$(docker inspect "arbeast-$ACTIVE-1" --format '{{.Image}}' 2>/dev/null || true)"
+BUILT_IMAGE="$(docker image inspect "arbeast-$ACTIVE" --format '{{.Id}}' 2>/dev/null || true)"
+if [ -n "$RUN_IMAGE" ] && [ "$RUN_IMAGE" = "$BUILT_IMAGE" ]; then
+  echo "== образ $ACTIVE: свежий"
+else
+  echo "!! $ACTIVE работает НЕ на свежем образе — новая версия не запущена" >&2
+fi
 $COMPOSE ps --format '{{.Name}}\t{{.Status}}\t{{.Ports}}'
 
 # Старые релизы: текущий и два предыдущих остаются для отката
