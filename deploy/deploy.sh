@@ -65,6 +65,11 @@ git archive --format=tar HEAD | ssh "$HOST" \
 
 ssh "$HOST" "BASE='$BASE' RELEASE='$RELEASE' KEEP='$KEEP_RELEASES' bash -s" <<'REMOTE'
 set -euo pipefail
+# Этот скрипт приходит в bash через stdin. Любая команда, читающая stdin, —
+# а docker compose exec читает его всегда, даже с -T, — проглатывает остаток
+# скрипта, и тот молча не выполняется. Так до 21.09.2026 ни разу не доходило
+# до отчёта и чистки: релизов накопилось восемь, диск забился до 96%.
+# Поэтому у каждого exec ниже stdin закрыт: </dev/null.
 
 if [ ! -f "$BASE/.env" ]; then
   # Первая выкладка: .env собирается из примера со своим секретом. Ключи бирж
@@ -102,7 +107,7 @@ import os, urllib.request
 req = urllib.request.Request("http://localhost:8000" + os.environ["P"], method=os.environ["M"],
                              headers={"X-Arbeast-Token": os.environ["TOK"]})
 print(urllib.request.urlopen(req, timeout=60).read().decode())
-' 2>/dev/null
+' 2>/dev/null </dev/null
 }
 
 # Контейнер прежней однобэкендовой раскладки: он не входит в новый compose и
@@ -145,7 +150,7 @@ elif [ "$HANDOVER" != on ]; then
   echo "set \$upstream http://$CURRENT:8000;" > "$UPSTREAM"
   $COMPOSE up -d --no-deps "$CURRENT" 2>&1 | grep -E 'Started|Recreated|rror' || true
   $COMPOSE up -d --no-deps web 2>&1 | grep -E 'Started|Recreated|rror' || true
-  $COMPOSE exec -T web nginx -s reload 2>/dev/null || true
+  $COMPOSE exec -T web nginx -s reload 2>/dev/null </dev/null || true
 else
   echo "== поднимаю запасной $NEW и прогреваю его"
   $COMPOSE --profile standby up -d --no-deps "$NEW" 2>&1 | grep -E 'Started|Recreated|rror' || true
@@ -184,7 +189,7 @@ else
 
   echo "set \$upstream http://$NEW:8000;" > "$UPSTREAM"
   $COMPOSE up -d --no-deps web 2>&1 | grep -E 'Started|Recreated|rror' || true
-  $COMPOSE exec -T web nginx -s reload 2>/dev/null || true
+  $COMPOSE exec -T web nginx -s reload 2>/dev/null </dev/null || true
 
   echo "== останавливаю прежний $OLD"
   $COMPOSE stop "$OLD" >/dev/null 2>&1 || true
