@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
@@ -44,6 +44,14 @@ class FillRecord:
     order_style: str = ""
     # Восстановлена из журнала событий и истории сделок биржи задним числом
     backfilled: bool = False
+    # Фактические комиссии по данным биржи: {биржа: {актив: сумма}}, суммы со
+    # знаком минус. Ордер их не возвращает, поэтому подбираются из истории
+    # начислений после порции — см. enrich
+    commissions: dict = field(default_factory=dict)
+    # Все комиссии порции в USDT. Чужой актив (ASTER) — по текущему курсу
+    commission_usdt: Decimal | None = None
+    # Подбор комиссий завершён: даже если начислений не нашлось, больше не ищем
+    enriched: bool = False
 
     @property
     def net_pct(self) -> Decimal:
@@ -66,6 +74,12 @@ def append(record: FillRecord) -> None:
     data = asdict(record)
     for key in DECIMALS:
         data[key] = str(data[key])
+    if data["commission_usdt"] is not None:
+        data["commission_usdt"] = str(data["commission_usdt"])
+    data["commissions"] = {
+        ex: {asset: str(amount) for asset, amount in by_asset.items()}
+        for ex, by_asset in record.commissions.items()
+    }
     try:
         _path.parent.mkdir(parents=True, exist_ok=True)
         with _path.open("a", encoding="utf-8") as fh:
@@ -103,6 +117,12 @@ def read(network: str, symbol: str | None = None, origin: str | None = None,
         try:
             for key in DECIMALS:
                 data[key] = Decimal(str(data[key]))
+            if data.get("commission_usdt") is not None:
+                data["commission_usdt"] = Decimal(str(data["commission_usdt"]))
+            data["commissions"] = {
+                ex: {asset: Decimal(str(v)) for asset, v in by_asset.items()}
+                for ex, by_asset in (data.get("commissions") or {}).items()
+            }
             out.append(FillRecord(**{k: v for k, v in data.items() if k in known}))
         except (KeyError, TypeError, ValueError, ArithmeticError):
             continue
@@ -110,3 +130,132 @@ def read(network: str, symbol: str | None = None, origin: str | None = None,
             break
     out.sort(key=lambda r: r.ts, reverse=True)
     return out
+
+
+# --- комиссии порций по данным биржи ---
+
+# Начисление комиссии относится к порции, если пришло не раньше чем за столько
+# секунд до её записи: ноги исполняются до того, как порция записана. После
+# записи — только на расхождение часов с биржей: порции ручного залива идут
+# через две секунды, и допуск шире отдал бы комиссию соседней порции
+MATCH_BEFORE_SEC = 30.0
+MATCH_AFTER_SEC = 0.5
+# Раньше этого после порции биржа может ещё не показать начисление
+SETTLE_SEC = 20.0
+# Искать дольше бессмысленно: не нашлось — значит, и не найдётся
+GIVE_UP_SEC = 600.0
+# Подбор не чаще раза в столько секунд: история начислений на Binance стоит
+# 30 единиц веса, а журнал опрашивается раз в пять секунд
+ENRICH_PAUSE_SEC = 30.0
+# Вес выше этого — начисления не трогаем, он нужнее сторожам
+WEIGHT_BACKOFF = 1200
+
+_enrich_at = 0.0
+_enrich_task = None
+
+
+def assign(fill_times: list[float], rows: list[tuple[float, str, Decimal]]) -> dict[int, dict[str, Decimal]]:
+    """Разложить начисления комиссии по порциям одной биржи и символа.
+
+    `fill_times` — моменты записи порций по возрастанию, `rows` — (время,
+    актив, сумма). Строка уходит ближайшей порции не раньше себя: порции
+    ручного залива идут через две секунды, и широкое окно посчитало бы одну
+    комиссию дважды. Начисление далеко от любой порции — чужое (например,
+    откуп лишней ноги) и не берётся.
+    """
+    out: dict[int, dict[str, Decimal]] = {}
+    for t, asset, amount in rows:
+        for i, ts in enumerate(fill_times):
+            if ts + MATCH_AFTER_SEC >= t:
+                if ts - t <= MATCH_BEFORE_SEC:
+                    by_asset = out.setdefault(i, {})
+                    by_asset[asset] = by_asset.get(asset, Decimal(0)) + amount
+                break
+    return out
+
+
+def schedule_enrich(network: str) -> None:
+    """Запустить подбор комиссий в фоне, если он не идёт и давно не шёл."""
+    import asyncio
+    import time
+
+    global _enrich_at, _enrich_task
+    if _path is None or (_enrich_task is not None and not _enrich_task.done()):
+        return
+    if time.time() - _enrich_at < ENRICH_PAUSE_SEC:
+        return
+    _enrich_at = time.time()
+    _enrich_task = asyncio.create_task(enrich(network))
+
+
+async def enrich(network: str) -> int:
+    """Подобрать фактические комиссии порциям, у которых их ещё нет.
+
+    Один запрос истории начислений на биржу и символ покрывает все его
+    порции сразу. Возвращает, сколько порций дописано.
+    """
+    import time
+
+    from .exchanges import ExchangeError, get_adapter
+    from .pnl import asset_price
+
+    now = time.time()
+    pending = [r for r in read(network, limit=2000) if not r.enriched and now - r.ts >= SETTLE_SEC]
+    if not pending:
+        return 0
+
+    groups: dict[tuple[str, str], list[FillRecord]] = {}
+    for r in pending:
+        for ex in {r.long_exchange, r.short_exchange}:
+            groups.setdefault((ex, r.symbol), []).append(r)
+
+    found: dict[str, dict[str, dict[str, Decimal]]] = {}   # id → биржа → актив → сумма
+    failed: set[str] = set()
+    for (ex, symbol), records in groups.items():
+        try:
+            adapter = get_adapter(ex)
+        except Exception:
+            failed.update(r.id for r in records)
+            continue
+        used = getattr(getattr(adapter, "rate_limit", None), "last_used_weight", None) or 0
+        if used > WEIGHT_BACKOFF:
+            failed.update(r.id for r in records)
+            continue
+        records.sort(key=lambda r: r.ts)
+        start = int((records[0].ts - MATCH_BEFORE_SEC) * 1000)
+        try:
+            rows = await adapter.income(symbol=symbol, income_type="COMMISSION", start_time=start, limit=1000)
+        except ExchangeError as exc:
+            logger.info("комиссии %s %s не получены: %s", ex, symbol, exc)
+            failed.update(r.id for r in records)
+            continue
+        matched = assign(
+            [r.ts for r in records],
+            [(i.time / 1000, i.asset, i.amount) for i in rows if i.income_type == "COMMISSION"],
+        )
+        for index, by_asset in matched.items():
+            found.setdefault(records[index].id, {})[ex] = by_asset
+
+    written = 0
+    for r in pending:
+        if r.id in failed:
+            continue
+        legs = found.get(r.id, {})
+        complete = len(legs) == len({r.long_exchange, r.short_exchange})
+        if not complete and now - r.ts < GIVE_UP_SEC:
+            continue   # биржа ещё не показала начисление — попробуем позже
+        total = Decimal(0)
+        priced = True
+        for ex, by_asset in legs.items():
+            for asset, amount in by_asset.items():
+                rate = await asset_price(ex, asset, "USDT")
+                if rate is None:
+                    priced = False
+                else:
+                    total += amount * rate
+        r.commissions = legs
+        r.commission_usdt = total if priced and legs else (None if legs else Decimal(0))
+        r.enriched = True
+        append(r)
+        written += 1
+    return written

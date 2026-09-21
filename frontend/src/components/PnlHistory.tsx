@@ -238,6 +238,7 @@ export function PnlHistory({ exchangeA, exchangeB, symbol }: Props) {
                   <th className="font-normal py-1">продажа</th>
                   <th className="font-normal py-1 text-right">спред</th>
                   <th className="font-normal py-1 text-right">нетто</th>
+                  <th className="font-normal py-1 text-right">комиссии</th>
                   <th className="font-normal py-1">задача</th>
                 </tr>
               </thead>
@@ -262,6 +263,16 @@ export function PnlHistory({ exchangeA, exchangeB, symbol }: Props) {
                     </td>
                     <td className={`py-1 text-right ${signColor(r.spreadPct)}`}>{pct(r.spreadPct, 3)}</td>
                     <td className={`py-1 text-right font-medium ${signColor(r.netPct)}`}>{pct(r.netPct, 3)}</td>
+                    <td className="py-1 text-right whitespace-nowrap" title={commissionTitle(r)}>
+                      {!r.commissionsReady ? (
+                        <span className="text-text-faint">…</span>
+                      ) : r.commissionUsdt === null ? (
+                        <span className="text-text-faint">нет курса</span>
+                      ) : (
+                        <span className="text-down">{n(r.commissionUsdt, 4)} USDT</span>
+                      )}
+                      {r.commissionsReady && <CommissionLegs r={r} />}
+                    </td>
                     <td
                       className="py-1 text-text-faint"
                       title={r.backfilled ? "восстановлено из журнала событий и сделок биржи" : undefined}
@@ -308,4 +319,28 @@ function Money({
 
 function sign(value: string | null | undefined): string {
   return value && parseFloat(value) >= 0 ? "+" : "";
+}
+
+// Разбивка комиссии по ногам под суммой: по какой бирже сколько списано
+function CommissionLegs({ r }: { r: FillEntry }) {
+  const legs = Object.entries(r.commissions);
+  if (legs.length === 0) return null;
+  return (
+    <div className="text-[10px] text-text-faint">
+      {legs
+        .map(([ex, byAsset]) =>
+          `${exLabel(ex)} ${Object.entries(byAsset).map(([a, v]) => `${n(v, 4)}${a === "USDT" ? "" : " " + a}`).join(" + ")}`
+        )
+        .join(" · ")}
+    </div>
+  );
+}
+
+function commissionTitle(r: FillEntry): string {
+  if (!r.commissionsReady) return "биржа ещё не показала начисления — подбираются в фоне";
+  if (Object.keys(r.commissions).length === 0) return "начислений комиссии по этой порции не нашлось";
+  const foreign = Object.values(r.commissions).some((m) => Object.keys(m).some((a) => a !== "USDT"));
+  return foreign
+    ? "фактические комиссии по данным бирж; токен биржи пересчитан в USDT по текущему курсу"
+    : "фактические комиссии по данным бирж";
 }

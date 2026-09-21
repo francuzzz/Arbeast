@@ -170,6 +170,8 @@ async def fills(symbol: str | None = None, origin: str | None = None, limit: int
     rows = await asyncio.to_thread(
         fills_journal.read, current(), symbol.upper() if symbol else None, origin, max(1, min(limit, 2000))
     )
+    # Комиссии порций подбираются из истории начислений в фоне: ответ не ждёт
+    fills_journal.schedule_enrich(current())
     return [
         {
             "id": r.id,
@@ -189,6 +191,11 @@ async def fills(symbol: str | None = None, origin: str | None = None, limit: int
             "netPct": str(r.net_pct),
             "orderStyle": r.order_style,
             "backfilled": r.backfilled,
+            "commissions": {
+                ex: {asset: str(v) for asset, v in by_asset.items()} for ex, by_asset in r.commissions.items()
+            },
+            "commissionUsdt": None if r.commission_usdt is None else str(r.commission_usdt),
+            "commissionsReady": r.enriched,
         }
         for r in rows
     ]

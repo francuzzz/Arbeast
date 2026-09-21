@@ -877,6 +877,12 @@ export interface FillEntry {
   orderStyle: string;
   // Восстановлена задним числом из журнала событий и сделок биржи
   backfilled: boolean;
+  // Фактические комиссии по данным биржи: {биржа: {актив: сумма}}, со знаком минус
+  commissions: Record<string, Record<string, string>>;
+  // Все комиссии порции в USDT; чужой актив — по текущему курсу. null — курса нет
+  commissionUsdt: string | null;
+  // false — биржа ещё не показала начисления, подбираются в фоне
+  commissionsReady: boolean;
 }
 
 export interface PnlReport {
