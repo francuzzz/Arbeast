@@ -209,5 +209,11 @@ $COMPOSE ps --format '{{.Name}}\t{{.Status}}\t{{.Ports}}'
 
 # Старые релизы: текущий и два предыдущих остаются для отката
 ls -1dt "$BASE"/releases/*/ | tail -n +"$((KEEP + 1))" | xargs -r rm -rf
-docker image prune -f >/dev/null
+# Диск на машине 6.7 ГБ, и каждая сборка оставляет сотни мегабайт: старые
+# образы без контейнеров и кэш сборки. Образы, которым больше часа и которые
+# не заняты контейнером, удаляем; кэша оставляем 500 МБ — на быструю сборку
+# хватает
+docker image prune -af --filter until=1h >/dev/null 2>&1 || true
+docker builder prune -f --keep-storage 500MB >/dev/null 2>&1 || true
+echo "== диск: $(df -h / | awk 'NR==2 {print $4 " свободно из " $2}')"
 REMOTE
