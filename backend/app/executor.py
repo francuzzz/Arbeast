@@ -66,6 +66,12 @@ REST_POLL_FLOOR_SEC = 1.0
 # замером, а спред 17.09.2026 на UAIUSDT прожил меньше 100 мс. Запоминаем не
 # навсегда: плечо могут поменять руками на бирже.
 LEVERAGE_CACHE_SEC = 1800.0
+# Стакан из стрима старше этого триггер перепроверяет по REST. Тихий стакан
+# стрим отдаёт хоть минутной давности: 20.09.2026 на BTWUSDT триггер сработал
+# по цене Aster возрастом 1.7 с, ask к тому моменту ушёл, нога не исполнилась.
+TRIGGER_MAX_BOOK_AGE_MS = 500
+# Перепроверка по REST стоит веса: на стоячем спреде не чаще раза в секунду
+STALE_CONFIRM_PAUSE_SEC = 1.0
 _leverage_set: dict[tuple[str, str, str], tuple[int, float]] = {}
 
 
@@ -190,6 +196,9 @@ class SpreadJobConfig:
     # (17.09.2026, BULLAUSDT). По очереди промах ничего не стоит, но на время
     # хеджа — сотня-другая миллисекунд — позиция открыта с одной стороны.
     first_leg: str | None = None
+    # Возраст стакана, после которого сработавший триггер перепроверяется по
+    # REST. None — верить стрику любой давности
+    max_book_age_ms: int | None = TRIGGER_MAX_BOOK_AGE_MS
 
 
 @dataclass
@@ -536,6 +545,7 @@ class SpreadExecutor:
         cfg, job = self.cfg, self.job
         last_seen: Decimal | None = None
         last_note = 0.0
+        last_confirm = 0.0
 
         while not self._stop.is_set():
             if deadline and time.time() > deadline:
@@ -560,6 +570,33 @@ class SpreadExecutor:
                 job.last_metric_net_pct = metric_net
                 job.metric_label = label
                 if metric >= cfg.trigger_spread_pct:
+                    stale = self._stale_legs(quote)
+                    if stale:
+                        # Спред нарисован старым стаканом — перепроверяем его
+                        # по REST, но не чаще раза в секунду
+                        if time.time() - last_confirm < STALE_CONFIRM_PAUSE_SEC:
+                            await self._sleep(pause)
+                            continue
+                        last_confirm = time.time()
+                        quote = await quote_spread(
+                            cfg.symbol, cfg.exchange_a, cfg.exchange_b, part, cfg.depth,
+                            max_age_ms=cfg.max_book_age_ms,
+                        )
+                        self._last_quote = quote
+                        side = self._pick_side(quote.sides)
+                        fresh_metric = self._trigger_metric(side)[0] if side is not None else None
+                        if side is None or fresh_metric < cfg.trigger_spread_pct:
+                            job.note(
+                                f"{label} {metric:.4f}% был на старом стакане ({stale}); "
+                                "по свежему — "
+                                + (f"{fresh_metric:.4f}%" if fresh_metric is not None else "нет стороны")
+                                + ", ждём"
+                            )
+                            last_seen = None
+                            await self._sleep(pause)
+                            continue
+                        metric, metric_net, label = self._trigger_metric(side)
+                        job.last_metric_pct, job.last_metric_net_pct = metric, metric_net
                     if side.fillable_qty >= part:
                         job.note(
                             f"триггер: {label} {metric:.4f}% ≥ {cfg.trigger_spread_pct:.4f}%; "
@@ -586,6 +623,17 @@ class SpreadExecutor:
 
             await self._sleep(pause)
         return None
+
+    def _stale_legs(self, quote: SpreadQuote) -> str:
+        """Ноги со стаканом из стрима старше предела: «aster 1726 мс». Пусто — все свежие."""
+        limit = self.cfg.max_book_age_ms
+        if limit is None:
+            return ""
+        return ", ".join(
+            f"{leg.exchange} {leg.book_age_ms} мс"
+            for leg in (quote.a, quote.b)
+            if leg.source == "ws" and leg.book_age_ms > limit
+        )
 
     # --- постановка ордеров ---
 

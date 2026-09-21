@@ -124,10 +124,84 @@ class LegPnl:
 
 
 @dataclass
+class PairPnl:
+    """Итог по связке: обе ноги одного символа вместе.
+
+    Биржа считает реализованный PnL от средней цены входа. Если к старому
+    шорту добавить новый и тут же откупить лишнее, Binance «реализует» убыток
+    старого шорта против средней — хотя зеркальная прибыль лежит на лонге
+    другой биржи и никуда не делась. 20.09.2026 так на BTWUSDT показалось
+    −7.32 USDT при фактическом итоге связки около +0.2. Поэтому по связке
+    складываем всё: реализованное, фандинг и комиссии за период и
+    нереализованное по открытым ногам сейчас.
+    """
+
+    symbol: str
+    realized: Decimal = ZERO
+    funding: Decimal = ZERO
+    commission: Decimal = ZERO          # в валюте котировки, с пересчётом чужих активов
+    unrealized: Decimal = ZERO
+    open_legs: int = 0
+
+    @property
+    def closed_net(self) -> Decimal:
+        return self.realized + self.funding + self.commission
+
+    @property
+    def total(self) -> Decimal:
+        return self.closed_net + self.unrealized
+
+
+@dataclass
 class PnlReport:
     symbol: str | None
     since_ms: int
     legs: list[LegPnl]
+    # Открытые ноги: (биржа, символ) → нереализованный PnL сейчас. None —
+    # позиции узнать не удалось, и итога с открытыми нет.
+    open_pnl: dict[tuple[str, str], Decimal] | None = None
+
+    @property
+    def unrealized(self) -> Decimal | None:
+        if self.open_pnl is None:
+            return None
+        return sum(self.open_pnl.values(), ZERO)
+
+    @property
+    def total(self) -> Decimal | None:
+        """Итог вместе с открытыми позициями: только он и честен для связок."""
+        unrealized = self.unrealized
+        return None if unrealized is None else self.net + unrealized
+
+    @property
+    def pairs(self) -> list[PairPnl]:
+        """Разбивка по символам, худшие сверху."""
+        out: dict[str, PairPnl] = {}
+
+        def pair(symbol: str) -> PairPnl:
+            if symbol not in out:
+                out[symbol] = PairPnl(symbol)
+            return out[symbol]
+
+        for leg in self.legs:
+            for r in leg.rows:
+                if not r.symbol:
+                    continue
+                item = pair(r.symbol)
+                if r.income_type == REALIZED and r.asset == leg.quote:
+                    item.realized += r.amount
+                elif r.income_type == FUNDING and r.asset == leg.quote:
+                    item.funding += r.amount
+                elif r.income_type == COMMISSION:
+                    if r.asset == leg.quote:
+                        item.commission += r.amount
+                    elif r.asset in leg.rates:
+                        item.commission += r.amount * leg.rates[r.asset]
+        for (_, symbol), amount in (self.open_pnl or {}).items():
+            item = pair(symbol)
+            item.unrealized += amount
+            item.open_legs += 1
+        return sorted(out.values(), key=lambda x: x.total)
 
     @property
     def realized(self) -> Decimal:
@@ -223,6 +297,7 @@ async def pnl_report(
     exchange_b: str = "aster",
     hours: float = 24.0,
     since_ms: int | None = None,
+    with_open: bool = False,
 ) -> PnlReport:
     """Итог по начислениям бирж за период.
 
@@ -235,4 +310,32 @@ async def pnl_report(
         _leg_pnl(exchange_a, symbol, since_ms),
         _leg_pnl(exchange_b, symbol, since_ms),
     )
-    return PnlReport(symbol=symbol, since_ms=since_ms, legs=list(legs))
+    open_pnl = await _open_pnl((exchange_a, exchange_b), symbol) if with_open else None
+    return PnlReport(symbol=symbol, since_ms=since_ms, legs=list(legs), open_pnl=open_pnl)
+
+
+# Отчёт опрашивается раз в пять секунд, а позиции панель позиций и так
+# держит свежими: лишний вес на Binance тратить незачем
+OPEN_PNL_TTL_SEC = 10.0
+_open_cache: dict[tuple, tuple[float, dict[tuple[str, str], Decimal]]] = {}
+
+
+async def _open_pnl(exchanges: tuple[str, ...], symbol: str | None) -> dict[tuple[str, str], Decimal] | None:
+    """Нереализованный PnL открытых ног. Любая ошибка — None, а не ноль:
+    ноль выдал бы итог «с открытыми» за правду."""
+    key = (exchanges, symbol)
+    hit = _open_cache.get(key)
+    if hit and time.time() - hit[0] < OPEN_PNL_TTL_SEC:
+        return hit[1]
+    try:
+        found = await asyncio.gather(*(get_adapter(ex).positions(symbol) for ex in exchanges))
+    except ExchangeError:
+        return None
+    result = {
+        (ex, p.symbol): p.unrealized_pnl
+        for ex, rows in zip(exchanges, found)
+        for p in rows
+        if p.qty != 0
+    }
+    _open_cache[key] = (time.time(), result)
+    return result

@@ -12,7 +12,7 @@ import {
   type SpreadPosition,
   type SpreadQuote,
 } from "../lib/api";
-import { n, pct, signColor, decimalInput, exLabel } from "../lib/format";
+import { n, pct, signColor, decimalInput, exLabel, defaultFirstLeg } from "../lib/format";
 
 interface Props {
   symbol: string;
@@ -53,7 +53,10 @@ export function EntryForm({
   const [intervalSec, setIntervalSec] = useState("2");
   const [orderStyle, setOrderStyle] = useState<OrderStyle>("IOC");
   const [maxSlippagePct, setMaxSlippagePct] = useState("0.05");
-  const [firstLeg, setFirstLeg] = useState<string | null>(null);
+  const [firstLeg, setFirstLeg] = useState<string | null>(() => defaultFirstLeg(exchangeA, exchangeB));
+  // Сменили биржи — порядок ног снова по умолчанию: старая нога могла
+  // уйти из пары
+  useEffect(() => setFirstLeg(defaultFirstLeg(exchangeA, exchangeB)), [exchangeA, exchangeB]);
   const [leverage, setLeverage] = useState("3");
   const [makerExchange, setMakerExchange] = useState<string>("");
   const [makerTimeoutSec, setMakerTimeoutSec] = useState("30");

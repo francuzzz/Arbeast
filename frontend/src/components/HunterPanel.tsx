@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   api,
   ApiError,
@@ -18,7 +18,7 @@ import {
   volumeFloorUsd,
 } from "../lib/universe";
 import { usePolling } from "../hooks/usePolling";
-import { n, pct, signColor, fmtTime, exLabel, decimalInput, dur } from "../lib/format";
+import { n, pct, signColor, fmtTime, exLabel, decimalInput, dur, defaultFirstLeg } from "../lib/format";
 
 interface Props {
   exchangeA: string;
@@ -459,7 +459,10 @@ function HunterForm({ exchangeA, exchangeB }: { exchangeA: string; exchangeB: st
   const [maxLeverage, setMaxLeverage] = useState("10");
   const [maxPositions, setMaxPositions] = useState("3");
   const [orderStyle, setOrderStyle] = useState<OrderStyle>("IOC");
-  const [firstLeg, setFirstLeg] = useState<string | null>(null);
+  const [firstLeg, setFirstLeg] = useState<string | null>(() => defaultFirstLeg(exchangeA, exchangeB));
+  // Сменили биржи — порядок ног снова по умолчанию: старая нога могла
+  // уйти из пары
+  useEffect(() => setFirstLeg(defaultFirstLeg(exchangeA, exchangeB)), [exchangeA, exchangeB]);
   const [exitBuffer, setExitBuffer] = useState("0.2");
   const [maxMove, setMaxMove] = useState("3");
   const [maxSlippagePct, setMaxSlippagePct] = useState("0.05");

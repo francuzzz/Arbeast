@@ -10,6 +10,10 @@ from ..pnl import LegPnl, PnlReport, pnl_report
 router = APIRouter(prefix="/api/pnl", tags=["pnl"])
 
 
+def _opt(value) -> str | None:
+    return None if value is None else str(value)
+
+
 def _leg_json(leg: LegPnl) -> dict:
     return {
         "exchange": leg.exchange,
@@ -46,6 +50,23 @@ def _json(report: PnlReport) -> dict:
         "commissionUnpriced": {a: str(v) for a, v in report.commission_unpriced.items()},
         "rates": {a: str(v) for a, v in report.rates.items()},
         "net": str(report.net),
+        # С открытыми позициями: реализованное за период плюс нереализованное
+        # сейчас. null — позиции узнать не удалось
+        "unrealized": _opt(report.unrealized),
+        "total": _opt(report.total),
+        "pairs": [
+            {
+                "symbol": x.symbol,
+                "realized": str(x.realized),
+                "funding": str(x.funding),
+                "commission": str(x.commission),
+                "unrealized": str(x.unrealized),
+                "openLegs": x.open_legs,
+                "closedNet": str(x.closed_net),
+                "total": str(x.total),
+            }
+            for x in report.pairs
+        ],
         "trades": report.trades,
         "legs": [_leg_json(leg) for leg in report.legs],
     }
@@ -59,7 +80,7 @@ async def pnl(
     hours: float = Query(default=24.0, gt=0, le=720),
 ) -> dict:
     try:
-        report = await pnl_report(symbol.upper() if symbol else None, a, b, hours)
+        report = await pnl_report(symbol.upper() if symbol else None, a, b, hours, with_open=True)
     except ExchangeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return _json(report)

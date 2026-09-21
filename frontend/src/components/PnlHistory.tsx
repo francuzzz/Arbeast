@@ -75,13 +75,24 @@ export function PnlHistory({ jobs, exchangeA, exchangeB, symbol }: Props) {
 
       {/* Деньги по данным бирж — это и есть ответ на «сколько заработал».
           Проценты спреда ниже показывают качество входов, но не заработок. */}
-      <div className="grid grid-cols-4 gap-3 p-3 border-b border-bg-border">
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-3 p-3 border-b border-bg-border">
+        {/* Главная цифра — с открытыми позициями. Реализованный итог по одной
+            ноге обманывает: Binance считает его от средней цены входа, и
+            откуп части шорта «реализует» убыток, зеркальный прибыли лонга на
+            другой бирже (BTWUSDT 20.09.2026: −7.32 при связке около +0.2). */}
         <Money
-          label="итого"
-          value={d?.net}
+          label="итого с открытыми"
+          value={d ? d.total ?? undefined : undefined}
           big
-          hint={d ? `${d.trades} сделок` : undefined}
+          hint={
+            d
+              ? d.total === null
+                ? "позиции не получены"
+                : `закрыто ${sign(d.net)}${n(d.net, 4)} · открыто ${sign(d.unrealized)}${n(d.unrealized ?? "0", 4)}`
+              : undefined
+          }
         />
+        <Money label="закрыто за период" value={d?.net} hint={d ? `${d.trades} сделок` : undefined} />
         <Money label="реализованный PnL" value={d?.realized} />
         <Money label="фандинг" value={d?.funding} />
         <div className="rounded bg-bg-raised/50 border border-bg-border px-3 py-2">
@@ -124,6 +135,46 @@ export function PnlHistory({ jobs, exchangeA, exchangeB, symbol }: Props) {
           Не удалось узнать курс:{" "}
           {Object.entries(d.commissionUnpriced).map(([a, v]) => `${n(v, 4)} ${a}`).join(", ")} —
           этот расход в итог не вошёл.
+        </div>
+      )}
+
+      {d && d.pairs.length > 0 && (
+        <div className="px-3 py-2 border-b border-bg-border overflow-x-auto">
+          <div className="text-[11px] text-text-faint mb-1">
+            По связкам: обе ноги символа вместе. Нереализованное — по открытым позициям сейчас
+          </div>
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="text-text-faint text-left">
+                <th className="font-normal py-1">символ</th>
+                <th className="font-normal py-1 text-right">реализовано</th>
+                <th className="font-normal py-1 text-right">фандинг</th>
+                <th className="font-normal py-1 text-right">комиссии</th>
+                <th className="font-normal py-1 text-right">открыто</th>
+                <th className="font-normal py-1 text-right">итог связки</th>
+              </tr>
+            </thead>
+            <tbody>
+              {d.pairs.map((x) => (
+                <tr key={x.symbol} className="border-t border-bg-border num">
+                  <td className="py-1">
+                    {x.symbol}
+                    {x.openLegs > 0 && <span className="text-text-faint"> · открыта</span>}
+                  </td>
+                  <td className={`py-1 text-right ${signColor(x.realized)}`}>{n(x.realized, 4)}</td>
+                  <td className={`py-1 text-right ${signColor(x.funding)}`}>{n(x.funding, 4)}</td>
+                  <td className="py-1 text-right text-down">{n(x.commission, 4)}</td>
+                  <td className={`py-1 text-right ${x.openLegs ? signColor(x.unrealized) : "text-text-faint"}`}>
+                    {x.openLegs ? n(x.unrealized, 4) : "—"}
+                  </td>
+                  <td className={`py-1 text-right font-medium ${signColor(x.total)}`}>
+                    {sign(x.total)}
+                    {n(x.total, 4)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
 
@@ -223,4 +274,8 @@ function Money({
       {hint && <div className="text-[11px] text-text-faint mt-0.5">{hint}</div>}
     </div>
   );
+}
+
+function sign(value: string | null | undefined): string {
+  return value && parseFloat(value) >= 0 ? "+" : "";
 }

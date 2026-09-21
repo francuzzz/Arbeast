@@ -638,3 +638,100 @@ async def test_waiting_job_survives_a_restart_and_filling_one_does_not(tmp_path)
         ex._jobs.clear()
         ex._executors.clear()
         state.configure(None)
+
+
+def stale_aster(monkeypatch, on_confirm=None):
+    """Стрим отдаёт Aster полуторасекундной давности; перепроверка идёт по REST.
+
+    `on_confirm` вызывается перед перепроверкой: так рынок «уходит» к моменту,
+    когда мы смотрим на свежий стакан.
+    """
+    import dataclasses
+
+    from app import executor as executor_mod
+    from app.spread import quote_spread as real_quote
+
+    confirms = []
+
+    async def fake(*args, max_age_ms=None, **kwargs):
+        if max_age_ms is not None:
+            confirms.append(max_age_ms)
+            if on_confirm:
+                on_confirm()
+            return await real_quote(*args, **kwargs)
+        quote = await real_quote(*args, **kwargs)
+        return dataclasses.replace(quote, b=dataclasses.replace(quote.b, source="ws", book_age_ms=1726))
+
+    monkeypatch.setattr(executor_mod, "quote_spread", fake)
+    return confirms
+
+
+async def test_trigger_on_stale_book_is_rechecked_and_dropped(monkeypatch):
+    """BTWUSDT 20.09.2026: спред был только на старом стакане Aster.
+
+    По свежему стакану его нет — ордеров быть не должно, ни одной ноги.
+    """
+    a, b = make_pair()
+    confirms = stale_aster(monkeypatch, on_confirm=lambda: setattr(b, "price", D("100.05")))
+    job = await run(
+        SpreadJobConfig(
+            symbol="BTCUSDT",
+            total_qty=D("1.0"),
+            part_qty=D("1.0"),
+            trigger_spread_pct=D("0.5"),
+            poll_interval_sec=0.01,
+            timeout_sec=0.3,
+        )
+    )
+    assert confirms, "старый стакан должен перепроверяться по REST"
+    assert a.orders == [] and b.orders == []
+    assert job.filled_qty == 0
+    assert any("старом стакане" in line for line in job.log)
+
+
+async def test_trigger_on_stale_book_fires_when_fresh_book_agrees(monkeypatch):
+    """Тихий стакан — не повод не входить: свежий подтвердил спред, заливаемся."""
+    a, b = make_pair()
+    confirms = stale_aster(monkeypatch)
+    job = await run(
+        SpreadJobConfig(
+            symbol="BTCUSDT",
+            total_qty=D("1.0"),
+            part_qty=D("1.0"),
+            trigger_spread_pct=D("0.5"),
+            poll_interval_sec=0.01,
+        )
+    )
+    assert confirms == [500]
+    assert job.status is JobStatus.DONE
+    assert job.filled_qty == D("1.0")
+
+
+async def test_stale_confirmation_is_throttled(monkeypatch):
+    """На стоячем фантомном спреде REST дёргается не чаще раза в секунду."""
+    a, b = make_pair()
+    confirms = stale_aster(monkeypatch, on_confirm=lambda: setattr(b, "price", D("100.05")))
+
+    # Цена возвращается после каждой перепроверки: стрим опять рисует спред
+    from app import executor as executor_mod
+
+    inner = executor_mod.quote_spread
+
+    async def flapping(*args, max_age_ms=None, **kwargs):
+        if max_age_ms is None:
+            b.price = D("101.0")
+        return await inner(*args, max_age_ms=max_age_ms, **kwargs)
+
+    monkeypatch.setattr(executor_mod, "quote_spread", flapping)
+    await run(
+        SpreadJobConfig(
+            symbol="BTCUSDT",
+            total_qty=D("1.0"),
+            part_qty=D("1.0"),
+            trigger_spread_pct=D("0.5"),
+            poll_interval_sec=0.01,
+            timeout_sec=0.5,
+        )
+    )
+    assert len(confirms) == 1
+    assert a.orders == [] and b.orders == []

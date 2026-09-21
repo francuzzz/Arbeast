@@ -244,7 +244,13 @@ async def require_live_books(symbol: str, exchanges: tuple[str, ...]) -> None:
         raise NoLiveBook("spread", f"{symbol}: стакана из стрима ещё нет ({', '.join(missing)})")
 
 
-async def _leg(adapter: ExchangeAdapter, symbol: str, depth: int, allow_rest: bool = True) -> LegQuote:
+async def _leg(
+    adapter: ExchangeAdapter,
+    symbol: str,
+    depth: int,
+    allow_rest: bool = True,
+    max_age_ms: int | None = None,
+) -> LegQuote:
     market, funding, fees = await asyncio.gather(
         adapter.market(symbol),
         cached_funding(adapter, symbol),
@@ -256,6 +262,12 @@ async def _leg(adapter: ExchangeAdapter, symbol: str, depth: int, allow_rest: bo
     if stream is not None:
         await stream.watch(symbol)
         snapshot = stream.book(symbol)
+        # Тихий стакан стрим отдаёт как есть, хоть ему минута. Для решения
+        # «входить» этого мало: 20.09.2026 триггер на BTWUSDT сработал по
+        # цене Aster полуторасекундной давности, ask уже ушёл, и лишняя нога
+        # на Binance стоила откупа. С `max_age_ms` такая нога берётся по REST.
+        if snapshot is not None and max_age_ms is not None and snapshot.age_sec * 1000 > max_age_ms:
+            snapshot = None
 
     if snapshot is not None:
         # Стакан из стрима: сетевых запросов на этом пути нет вовсе.
@@ -296,18 +308,22 @@ async def quote_spread(
     qty: Decimal | None = None,
     depth: int = 20,
     allow_rest: bool = True,
+    max_age_ms: int | None = None,
 ) -> SpreadQuote:
     """Снимок спреда по паре бирж для конкретного объёма.
 
     `allow_rest=False` — только по стримам: пара без живого стакана бросает
     NoLiveBook, а не идёт за ним по REST.
+
+    `max_age_ms` — стакан из стрима старше этого берётся заново по REST.
     """
     a_adapter = get_adapter(exchange_a)
     b_adapter = get_adapter(exchange_b)
     if not allow_rest:
         await require_live_books(symbol, (exchange_a, exchange_b))
     a, b = await asyncio.gather(
-        _leg(a_adapter, symbol, depth, allow_rest), _leg(b_adapter, symbol, depth, allow_rest)
+        _leg(a_adapter, symbol, depth, allow_rest, max_age_ms),
+        _leg(b_adapter, symbol, depth, allow_rest, max_age_ms),
     )
 
     if qty is None:

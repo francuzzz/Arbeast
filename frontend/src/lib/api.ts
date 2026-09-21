@@ -868,8 +868,27 @@ export interface PnlReport {
   commissionUnpriced: Record<string, string>;
   rates: Record<string, string>;
   net: string;
+  // С открытыми позициями: реализованное за период плюс нереализованное
+  // сейчас. null — позиции узнать не удалось
+  unrealized: string | null;
+  total: string | null;
+  pairs: PnlPair[];
   trades: number;
   legs: PnlLeg[];
+}
+
+// Итог по связке: обе ноги символа вместе, вместе с открытыми позициями.
+// Биржа считает реализованное от средней цены входа, и по одной ноге связка
+// может выглядеть убыточной, когда зеркальная прибыль лежит на другой
+export interface PnlPair {
+  symbol: string;
+  realized: string;
+  funding: string;
+  commission: string;
+  unrealized: string;
+  openLegs: number;
+  closedNet: string;
+  total: string;
 }
 
 export interface DataDirState {
