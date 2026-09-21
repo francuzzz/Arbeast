@@ -60,6 +60,8 @@ from .base import (
 from .rest import RestAdapter, dec, decimals
 
 MAINNET = "https://api.gateio.ws/api/v4"
+# Ставки комиссий меняются с уровнем аккаунта, не чаще раза в сутки
+FEES_TTL_SEC = 3600.0
 TESTNET = "https://api-testnet.gateapi.io/api/v4"
 TEXT_PREFIX = "t-"
 TIF = {"GTC": "gtc", "IOC": "ioc", "FOK": "fok", "GTX": "poc"}
@@ -89,7 +91,10 @@ class GateFutures(RestAdapter):
         self._prefix = urllib.parse.urlparse(base).path
         self._contracts: dict[str, dict[str, Any]] = {}
         self._contracts_at = 0.0
-        self._fees: Fees | None = None
+        # Ставки по контрактам: символ → (maker, taker). {} — не получены,
+        # пробуем снова через FEES_TTL_SEC
+        self._fees: dict[str, tuple[Decimal, Decimal]] | None = None
+        self._fees_at = 0.0
 
     def _signature(self, method: str, path: str, query: str, body: str, timestamp: str) -> str:
         hashed = hashlib.sha512(body.encode()).hexdigest()
@@ -299,16 +304,30 @@ class GateFutures(RestAdapter):
         return {"USDT": dec(data.get("available"))}
 
     async def fees(self, symbol: str) -> Fees:
-        if self._fees is None:
+        """Ставки по контракту из /futures/usdt/fee.
+
+        /wallet/fee требует у ключа права на кошелёк, а торговому ключу оно
+        ни к чему: 21.09.2026 боевой ключ получил 403, и расчёты шли по
+        запасной ставке taker 0.04% вместо настоящих 0.048%. Фьючерсный
+        эндпоинт отдаёт ставки по каждому контракту с одним правом на фьючерсы.
+        """
+        if self._fees is None or time.time() - self._fees_at > FEES_TTL_SEC:
             try:
-                data = await self._request("GET", "/wallet/fee", {"settle": "usdt"}, signed=True)
-                self._fees = Fees(
-                    symbol="*", maker=dec(data["futures_maker_fee"]), taker=dec(data["futures_taker_fee"])
-                )
-            except (ExchangeError, KeyError):
-                maker, taker = DEFAULT_FEES
-                return Fees(symbol=symbol, maker=maker, taker=taker, estimated=True)
-        return Fees(symbol=symbol, maker=self._fees.maker, taker=self._fees.taker)
+                data = await self._request("GET", "/futures/usdt/fee", signed=True)
+                self._fees = {
+                    from_gate(contract): (dec(item["maker_fee"]), dec(item["taker_fee"]))
+                    for contract, item in (data or {}).items()
+                    if item.get("maker_fee") and item.get("taker_fee")
+                }
+                self._fees_at = time.time()
+            except (ExchangeError, KeyError, TypeError, AttributeError):
+                # Не спрашиваем на каждом расчёте: расчёт идёт по запасной ставке
+                self._fees, self._fees_at = {}, time.time()
+        rates = (self._fees or {}).get(symbol)
+        if rates is None:
+            maker, taker = DEFAULT_FEES
+            return Fees(symbol=symbol, maker=maker, taker=taker, estimated=True)
+        return Fees(symbol=symbol, maker=rates[0], taker=rates[1])
 
     async def positions(self, symbol: str | None = None) -> list[Position]:
         if symbol:

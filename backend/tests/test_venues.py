@@ -315,3 +315,41 @@ async def test_gate_lost_order_is_found_by_its_text_or_known_absent():
     found = await gate.find_order("BTCUSDT", "as-found-1l")
     assert found.status == "FILLED" and found.filled_qty == D("0.0010") and found.side == "BUY"
     assert await gate.find_order("BTCUSDT", "as-missing-1l") is None
+
+
+async def test_gate_fees_come_per_contract_without_wallet_permission():
+    """21.09.2026: у боевого ключа нет права на кошелёк, /wallet/fee отвечал 403,
+    и расчёт шёл по запасной ставке taker 0.04% вместо настоящих 0.048%.
+    Ставки берутся из /futures/usdt/fee — ему хватает права на фьючерсы."""
+    calls = []
+
+    def handler(method, path, params, body):
+        calls.append(path)
+        if path.endswith("/futures/usdt/fee"):
+            return 200, {"BTC_USDT": {"taker_fee": "0.00048", "maker_fee": "0.00020", "rpi_maker_fee": ""}}
+        if path.endswith("/wallet/fee"):
+            return 403, {"label": "FORBIDDEN", "message": "Request API key does not have wallet permission"}
+        raise AssertionError((method, path))
+
+    gate = GateFutures(testnet=False, api_key="KEY", api_secret="SECRET")
+    recording(gate, handler)
+    fees = await gate.fees("BTCUSDT")
+    assert (fees.maker, fees.taker, fees.estimated) == (D("0.00020"), D("0.00048"), False)
+    # Контракта нет в ответе — честно помечаем ставку как запасную
+    assert (await gate.fees("NOPEUSDT")).estimated
+    assert not any(p.endswith("/wallet/fee") for p in calls)
+    assert sum(p.endswith("/futures/usdt/fee") for p in calls) == 1, "ставки кэшируются"
+
+
+async def test_gate_fee_failure_is_not_retried_on_every_quote():
+    calls = []
+
+    def handler(method, path, params, body):
+        calls.append(path)
+        return 403, {"label": "FORBIDDEN", "message": "no"}
+
+    gate = GateFutures(testnet=False, api_key="KEY", api_secret="SECRET")
+    recording(gate, handler)
+    for _ in range(3):
+        assert (await gate.fees("BTCUSDT")).estimated
+    assert len(calls) == 1
