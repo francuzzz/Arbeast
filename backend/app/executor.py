@@ -30,6 +30,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Literal
 
+from . import fills as fills_journal
 from . import state, tradelog
 from .config import get_settings
 from .exchanges import ExchangeAdapter, ExchangeError, Order, get_adapter, get_stream
@@ -199,6 +200,9 @@ class SpreadJobConfig:
     # Возраст стакана, после которого сработавший триггер перепроверяется по
     # REST. None — верить стрику любой давности
     max_book_age_ms: int | None = TRIGGER_MAX_BOOK_AGE_MS
+    # Кто завёл задачу: manual, hunter или guard. Нужно журналу порций —
+    # ручные заливы в истории смотрят отдельно от охотника
+    origin: str = "manual"
 
 
 @dataclass
@@ -389,6 +393,7 @@ class SpreadExecutor:
             else:
                 fill = await self._fill_part(side, part, index, step)
             job.fills.append(fill)
+            self._journal_fill(fill)
             part_filled = min(fill.buy_qty, fill.sell_qty)
             job.filled_qty += part_filled
 
@@ -623,6 +628,32 @@ class SpreadExecutor:
 
             await self._sleep(pause)
         return None
+
+    def _journal_fill(self, fill: PartFill) -> None:
+        """Порция с исполнением хоть на одной ноге — в журнал на диске."""
+        if fill.buy_qty <= 0 and fill.sell_qty <= 0:
+            return
+        cfg = self.cfg
+        fills_journal.append(
+            fills_journal.FillRecord(
+                id=f"{self.job.id}-{fill.index}",
+                job_id=self.job.id,
+                network=self.job.network,
+                origin=cfg.origin,
+                symbol=cfg.symbol,
+                ts=fill.ts,
+                reduce_only=cfg.reduce_only,
+                long_exchange=fill.long_exchange,
+                short_exchange=fill.short_exchange,
+                buy_qty=fill.buy_qty,
+                buy_price=fill.buy_price,
+                sell_qty=fill.sell_qty,
+                sell_price=fill.sell_price,
+                spread_pct=fill.realized_spread_pct,
+                fee_pct=fill.fee_pct,
+                order_style=cfg.order_style,
+            )
+        )
 
     def _stale_legs(self, quote: SpreadQuote) -> str:
         """Ноги со стаканом из стрима старше предела: «aster 1726 мс». Пусто — все свежие."""

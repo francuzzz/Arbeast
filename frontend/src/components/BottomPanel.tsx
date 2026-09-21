@@ -110,7 +110,7 @@ export function BottomPanel({
           </>
         )}
         {tab === "pnl" && (
-          <PnlHistory jobs={jobs} exchangeA={exchangeA} exchangeB={exchangeB} symbol={symbol} />
+          <PnlHistory exchangeA={exchangeA} exchangeB={exchangeB} symbol={symbol} />
         )}
         {tab === "balances" && <BalancesPanel exchangeA={exchangeA} exchangeB={exchangeB} />}
       </div>

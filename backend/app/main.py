@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import activation, state, storage, tradelog
+from . import fills as fills_journal
 from .auth import require_token
 from .config import get_settings
 from .exchanges import close_all, get_adapter, list_adapters
@@ -118,6 +119,8 @@ if data_dir.writable:
     # Все записи охотника, задач и сторожей — в файл, общий для сетей: сеть
     # стоит в каждой строке
     tradelog.configure(Path(data_dir.path) / "trade.log")
+    # Порции с ценами каждой ноги — тоже общий файл, сеть в каждой строке
+    fills_journal.configure(Path(data_dir.path) / "fills.jsonl")
 configure_guard_store(guards_path(current_network()))
 activation.configure(get_settings().role, data_dir.path if data_dir.writable else None)
 if data_dir.writable:

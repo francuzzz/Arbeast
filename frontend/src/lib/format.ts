@@ -49,6 +49,17 @@ export function fmtTime(tsMs: number): string {
   return d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+// Дата и время с секундами: журнал входов тянется на дни, одного времени мало
+export function fmtDateTime(tsMs: number): string {
+  if (!tsMs) return "—";
+  const d = new Date(tsMs);
+  return (
+    d.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" }) +
+    " " +
+    d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+  );
+}
+
 export function countdown(tsMs: number): string {
   if (!tsMs) return "—";
   const diff = tsMs - Date.now();

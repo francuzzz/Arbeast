@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { api, type Job, type PnlReport } from "../lib/api";
+import { api, type FillEntry, type PnlReport } from "../lib/api";
 import { usePolling } from "../hooks/usePolling";
-import { n, pct, signColor, fmtTime, exLabel } from "../lib/format";
+import { n, pct, signColor, fmtDateTime, exLabel, price } from "../lib/format";
 
 const PERIODS: { hours: number; label: string }[] = [
   { hours: 1, label: "час" },
@@ -9,14 +9,22 @@ const PERIODS: { hours: number; label: string }[] = [
   { hours: 168, label: "неделя" },
 ];
 
+const ORIGINS: { id: string; label: string }[] = [
+  { id: "manual", label: "ручные" },
+  { id: "hunter", label: "охотник" },
+  { id: "guard", label: "сторож" },
+  { id: "", label: "все" },
+];
+
+const ORIGIN_LABEL: Record<string, string> = { manual: "ручной", hunter: "охотник", guard: "сторож" };
+
 interface Props {
-  jobs: Job[];
   exchangeA: string;
   exchangeB: string;
   symbol: string;
 }
 
-export function PnlHistory({ jobs, exchangeA, exchangeB, symbol }: Props) {
+export function PnlHistory({ exchangeA, exchangeB, symbol }: Props) {
   const [hours, setHours] = useState(24);
   const [onlySymbol, setOnlySymbol] = useState(false);
 
@@ -32,17 +40,19 @@ export function PnlHistory({ jobs, exchangeA, exchangeB, symbol }: Props) {
     [hours, onlySymbol, symbol, exchangeA, exchangeB]
   );
 
-  const fills = jobs
-    .flatMap((job) =>
-      job.fills.map((f) => ({
-        jobId: job.id,
-        symbol: job.symbol,
-        orderStyle: job.orderStyle,
-        reduceOnly: job.reduceOnly,
-        ...f,
-      }))
-    )
-    .sort((a, b) => b.ts - a.ts);
+  // Порции берём из журнала на диске, а не из задач в памяти: задачи
+  // стираются выкладкой, а по ценам ног ручного залива считают вход
+  const [origin, setOrigin] = useState<string>("manual");
+  const entries = usePolling<FillEntry[]>(
+    () =>
+      api.fills({
+        symbol: onlySymbol ? symbol : undefined,
+        origin: origin || undefined,
+        limit: 300,
+      }),
+    5000,
+    [origin, onlySymbol, symbol]
+  );
 
   const d = report.data;
 
@@ -195,57 +205,77 @@ export function PnlHistory({ jobs, exchangeA, exchangeB, symbol }: Props) {
         ))}
       </div>
 
-      {fills.length === 0 ? (
-        <div className="p-6 text-sm text-text-faint text-center">Порций пока не было</div>
-      ) : (
-        <div className="p-3">
-          <div className="text-[11px] text-text-faint mb-2">
-            Порции текущей сессии — качество входов, не заработок
-          </div>
-          <table className="w-full text-xs">
-            <thead>
-              <tr className="text-text-faint text-left">
-                <th className="font-normal py-1">время</th>
-                <th className="font-normal py-1">символ</th>
-                <th className="font-normal py-1">что</th>
-                <th className="font-normal py-1">режим</th>
-                <th className="font-normal py-1">buy</th>
-                <th className="font-normal py-1">sell</th>
-                <th className="font-normal py-1 text-right">спред</th>
-                <th className="font-normal py-1 text-right">комиссии</th>
-                <th className="font-normal py-1 text-right">нетто</th>
-              </tr>
-            </thead>
-            <tbody>
-              {fills.map((r) => (
-                <tr key={`${r.jobId}-${r.index}`} className="border-t border-bg-border num">
-                  <td className="py-1">{fmtTime(r.ts * 1000)}</td>
-                  <td className="py-1">{r.symbol}</td>
-                  <td className="py-1">
-                    <span className={r.reduceOnly ? "text-down" : "text-up"}>
-                      {r.reduceOnly ? "выход" : "залив"}
-                    </span>
-                  </td>
-                  <td className="py-1 text-text-dim">{r.orderStyle}</td>
-                  <td className="py-1">
-                    {exLabel(r.longExchange)} {n(r.buyQty, 4)}@{n(r.buyPrice, 4)}
-                  </td>
-                  <td className="py-1">
-                    {exLabel(r.shortExchange)} {n(r.sellQty, 4)}@{n(r.sellPrice, 4)}
-                  </td>
-                  <td className={`py-1 text-right ${signColor(r.realizedSpreadPct)}`}>
-                    {pct(r.realizedSpreadPct, 3)}
-                  </td>
-                  <td className="py-1 text-right text-text-faint">{pct(r.feePct, 2)}</td>
-                  <td className={`py-1 text-right font-medium ${signColor(r.realizedNetSpreadPct)}`}>
-                    {pct(r.realizedNetSpreadPct, 3)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+      <div className="p-3">
+        <div className="flex items-center gap-3 mb-2 text-[11px] text-text-faint flex-wrap">
+          <span>Входы по порциям — цена каждой ноги, из журнала на диске</span>
+          {ORIGINS.map((o) => (
+            <button
+              key={o.id}
+              onClick={() => setOrigin(o.id)}
+              className={`px-2 py-0.5 rounded border ${
+                origin === o.id
+                  ? "border-accent text-accent"
+                  : "border-bg-border text-text-dim hover:text-text"
+              }`}
+            >
+              {o.label}
+            </button>
+          ))}
         </div>
-      )}
+        {!entries.data ? (
+          <div className="p-4 text-sm text-text-faint text-center">{entries.error ?? "…"}</div>
+        ) : entries.data.length === 0 ? (
+          <div className="p-4 text-sm text-text-faint text-center">Входов пока не было</div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-text-faint text-left">
+                  <th className="font-normal py-1">дата и время</th>
+                  <th className="font-normal py-1">символ</th>
+                  <th className="font-normal py-1">что</th>
+                  <th className="font-normal py-1">покупка</th>
+                  <th className="font-normal py-1">продажа</th>
+                  <th className="font-normal py-1 text-right">спред</th>
+                  <th className="font-normal py-1 text-right">нетто</th>
+                  <th className="font-normal py-1">задача</th>
+                </tr>
+              </thead>
+              <tbody>
+                {entries.data.map((r) => (
+                  <tr key={r.id} className="border-t border-bg-border num">
+                    <td className="py-1 whitespace-nowrap">{fmtDateTime(r.ts * 1000)}</td>
+                    <td className="py-1">{r.symbol}</td>
+                    <td className="py-1 whitespace-nowrap">
+                      <span className={r.reduceOnly ? "text-down" : "text-up"}>
+                        {r.reduceOnly ? "выход" : "залив"}
+                      </span>
+                      <span className="text-text-faint"> · {ORIGIN_LABEL[r.origin] ?? r.origin}</span>
+                    </td>
+                    <td className="py-1 whitespace-nowrap">
+                      <span className="text-text-dim">{exLabel(r.longExchange)}</span> {n(r.buyQty, 4)} @{" "}
+                      <span className="text-up">{price(r.buyPrice)}</span>
+                    </td>
+                    <td className="py-1 whitespace-nowrap">
+                      <span className="text-text-dim">{exLabel(r.shortExchange)}</span> {n(r.sellQty, 4)} @{" "}
+                      <span className="text-down">{price(r.sellPrice)}</span>
+                    </td>
+                    <td className={`py-1 text-right ${signColor(r.spreadPct)}`}>{pct(r.spreadPct, 3)}</td>
+                    <td className={`py-1 text-right font-medium ${signColor(r.netPct)}`}>{pct(r.netPct, 3)}</td>
+                    <td
+                      className="py-1 text-text-faint"
+                      title={r.backfilled ? "восстановлено из журнала событий и сделок биржи" : undefined}
+                    >
+                      {r.jobId.slice(0, 8)}
+                      {r.backfilled && " · восст."}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

@@ -154,3 +154,41 @@ async def stop(job_id: str) -> dict:
     if not stop_job(job_id):
         raise HTTPException(status_code=404, detail="задача не найдена")
     return {"stopped": job_id}
+
+
+@router.get("/fills")
+async def fills(symbol: str | None = None, origin: str | None = None, limit: int = 300) -> list[dict]:
+    """Исполненные порции из журнала на диске: цены обеих ног по каждому входу.
+
+    Переживает перезапуск и выкладку — в отличие от порций в самих задачах.
+    """
+    import asyncio
+
+    from .. import fills as fills_journal
+    from ..network import current
+
+    rows = await asyncio.to_thread(
+        fills_journal.read, current(), symbol.upper() if symbol else None, origin, max(1, min(limit, 2000))
+    )
+    return [
+        {
+            "id": r.id,
+            "jobId": r.job_id,
+            "origin": r.origin,
+            "symbol": r.symbol,
+            "ts": r.ts,
+            "reduceOnly": r.reduce_only,
+            "longExchange": r.long_exchange,
+            "shortExchange": r.short_exchange,
+            "buyQty": str(r.buy_qty),
+            "buyPrice": str(r.buy_price),
+            "sellQty": str(r.sell_qty),
+            "sellPrice": str(r.sell_price),
+            "spreadPct": str(r.spread_pct),
+            "feePct": str(r.fee_pct),
+            "netPct": str(r.net_pct),
+            "orderStyle": r.order_style,
+            "backfilled": r.backfilled,
+        }
+        for r in rows
+    ]

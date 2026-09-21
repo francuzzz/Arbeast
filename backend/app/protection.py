@@ -399,6 +399,7 @@ class GuardWatcher:
             part = cfg.part_qty or qty
             job = start_job(
                 SpreadJobConfig(
+                    origin="guard",
                     symbol=cfg.symbol,
                     total_qty=qty,
                     part_qty=min(part, qty),

@@ -928,6 +928,7 @@ class HunterLoop:
 
         job = start_job(
             SpreadJobConfig(
+                origin="hunter",
                 symbol=row.symbol,
                 total_qty=qty,
                 part_qty=qty / parts,

@@ -735,3 +735,55 @@ async def test_stale_confirmation_is_throttled(monkeypatch):
     )
     assert len(confirms) == 1
     assert a.orders == [] and b.orders == []
+
+
+async def test_each_fill_is_journaled_with_both_leg_prices(tmp_path):
+    """Цены обеих ног по каждой порции — на диске: задача в памяти стирается
+    выкладкой, а по ним считают вход и среднюю ручного залива."""
+    from app import fills
+
+    fills.configure(tmp_path / "fills.jsonl")
+    try:
+        make_pair()
+        job = await run(
+            SpreadJobConfig(
+                symbol="BTCUSDT",
+                total_qty=D("1.0"),
+                part_qty=D("0.5"),
+                trigger_spread_pct=D("0.5"),
+                interval_sec=0,
+                poll_interval_sec=0.01,
+            )
+        )
+        rows = fills.read(job.network)
+        assert len(rows) == 2
+        first = rows[-1]
+        assert first.origin == "manual" and not first.reduce_only
+        assert (first.long_exchange, first.short_exchange) == ("binance", "aster")
+        assert first.buy_qty == D("0.5") and first.sell_qty == D("0.5")
+        assert first.buy_price > 0 and first.sell_price > first.buy_price
+        assert first.ts > 0
+        assert fills.read(job.network, origin="hunter") == []
+        assert fills.read("testnet" if job.network == "mainnet" else "mainnet") == []
+    finally:
+        fills.configure(None)
+
+
+def test_journal_skips_broken_lines_and_keeps_the_latest_copy(tmp_path):
+    from app import fills
+
+    path = tmp_path / "fills.jsonl"
+    fills.configure(path)
+    try:
+        base = dict(job_id="j", network="mainnet", origin="manual", symbol="BTWUSDT", reduce_only=False,
+                    long_exchange="aster", short_exchange="binance", buy_qty=D(100), sell_qty=D(100),
+                    spread_pct=D("0.2"), fee_pct=D("0.18"))
+        fills.append(fills.FillRecord(id="j-1", ts=1.0, buy_price=D("0.5"), sell_price=D("0.51"),
+                                      backfilled=True, **base))
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write('{"id": "обрыв\n')
+        fills.append(fills.FillRecord(id="j-1", ts=1.0, buy_price=D("0.5727300"), sell_price=D("0.5741000"), **base))
+        [row] = fills.read("mainnet")
+        assert row.buy_price == D("0.5727300") and not row.backfilled
+    finally:
+        fills.configure(None)

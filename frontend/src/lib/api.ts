@@ -857,6 +857,28 @@ export interface PnlLeg {
   rows: { ts: number; exchange: string; symbol: string; type: string; amount: string; asset: string }[];
 }
 
+// Исполненная порция из журнала на диске: цены обеих ног по каждому входу
+export interface FillEntry {
+  id: string;
+  jobId: string;
+  origin: "manual" | "hunter" | "guard" | string;
+  symbol: string;
+  ts: number;
+  reduceOnly: boolean;
+  longExchange: string;
+  shortExchange: string;
+  buyQty: string;
+  buyPrice: string;
+  sellQty: string;
+  sellPrice: string;
+  spreadPct: string;
+  feePct: string;
+  netPct: string;
+  orderStyle: string;
+  // Восстановлена задним числом из журнала событий и сделок биржи
+  backfilled: boolean;
+}
+
 export interface PnlReport {
   symbol: string | null;
   sinceMs: number;
@@ -944,6 +966,13 @@ export const api = {
   stopGuard: (id: string) =>
     request<{ stopped: string }>(`/protection/guards/${id}/stop`, { method: "POST" }),
 
+  fills: (params: { symbol?: string; origin?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params.symbol) q.set("symbol", params.symbol);
+    if (params.origin) q.set("origin", params.origin);
+    if (params.limit) q.set("limit", String(params.limit));
+    return request<FillEntry[]>(`/executor/fills?${q.toString()}`);
+  },
   pnl: (params: { symbol?: string; a: string; b: string; hours: number }) => {
     const q = new URLSearchParams({ a: params.a, b: params.b, hours: String(params.hours) });
     if (params.symbol) q.set("symbol", params.symbol);
