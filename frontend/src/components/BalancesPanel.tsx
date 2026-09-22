@@ -1,7 +1,8 @@
-import { api, type CapitalReport, type VenueCapital } from "../lib/api";
+import { api, type CapitalReport, type IncomeReport, type VenueCapital } from "../lib/api";
 import { usePolling } from "../hooks/usePolling";
 import { n, exLabel, signColor } from "../lib/format";
 import { CapitalChart } from "./CapitalChart";
+import { IncomePanel, yieldOf } from "./IncomePanel";
 
 // Капитал по всем биржам с ключами — независимо от верхнего переключателя пары.
 //
@@ -44,6 +45,8 @@ function signed(v: string | null | undefined, digits = 2): string {
 
 export function BalancesPanel() {
   const cap = usePolling<CapitalReport>(() => api.capital(), 5000, []);
+  // Начисления бирж меняются раз в выплату, бэкенд и так кэширует на 5 минут
+  const income = usePolling<IncomeReport>(() => api.income(), 60000, []);
   const d = cap.data;
 
   if (!d) {
@@ -52,8 +55,15 @@ export function BalancesPanel() {
 
   return (
     <div className="flex flex-col">
-      <Summary d={d} />
+      <Summary d={d} income={income.data} />
       {(d.warnings.length > 0 || d.transfers.length > 0) && <Advice d={d} />}
+      {income.data ? (
+        <IncomePanel income={income.data} equity={parseFloat(d.equity)} />
+      ) : (
+        <div className="px-3 py-3 border-b border-bg-border text-xs text-text-faint">
+          {income.error ?? "загрузка начислений за 30 дней…"}
+        </div>
+      )}
       <CapitalChart />
       <div className="grid gap-3 p-3 [grid-template-columns:repeat(auto-fill,minmax(260px,1fr))]">
         {d.venues.map((v) => (
@@ -65,8 +75,12 @@ export function BalancesPanel() {
 }
 
 /** Капитал — одна главная цифра, рядом то, из чего он сложен и во что вложен. */
-function Summary({ d }: { d: CapitalReport }) {
+function Summary({ d, income }: { d: CapitalReport; income: IncomeReport | null }) {
   const leverage = num(d.leverage);
+  const equity = parseFloat(d.equity);
+  const week = income?.windows["7d"];
+  const funding = week ? yieldOf(week.funding, week.days, equity) : null;
+  const net = week ? yieldOf(week.net, week.days, equity) : null;
   return (
     <div className="px-3 py-3 border-b border-bg-border flex items-end gap-x-8 gap-y-3 flex-wrap">
       <div>
@@ -97,6 +111,19 @@ function Summary({ d }: { d: CapitalReport }) {
         hint="номинал ног / капитал"
       />
       <Stat label="свободно" value={`${n(d.available, 2)} USDT`} hint={`занято ${n(d.used, 2)} USDT`} />
+      {/* Фарм фандинга: сколько он принёс и сколько это к капиталу */}
+      <Stat
+        label="фандинг за 7 дней"
+        value={week ? `${signed(week.funding)} USDT` : "…"}
+        tone={week ? signColor(week.funding) : undefined}
+        hint={funding?.apr != null ? `${funding.apr >= 0 ? "+" : ""}${funding.apr.toFixed(1)}% годовых к капиталу` : undefined}
+      />
+      <Stat
+        label="PnL к капиталу, 7 дней"
+        value={net?.pct != null ? `${net.pct >= 0 ? "+" : ""}${net.pct.toFixed(2)}%` : "…"}
+        tone={week ? signColor(week.net) : undefined}
+        hint={week ? `${signed(week.net)} USDT: фандинг, закрытый PnL, комиссии` : undefined}
+      />
     </div>
   );
 }

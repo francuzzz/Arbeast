@@ -67,6 +67,34 @@ async def capital_history(hours: float = 24 * 7) -> dict:
     return {"stepSec": SNAPSHOT_SEC, "points": with_result(snaps)}
 
 
+@router.get("/income")
+async def income() -> dict:
+    """Фандинг, закрытый PnL и комиссии по всем биржам: окна, дни, монеты."""
+    from ..income_stats import WINDOWS, income_report
+
+    rep = await income_report()
+
+    def totals(t) -> dict:
+        return {
+            "funding": str(t.funding),
+            "realized": str(t.realized),
+            "commission": str(t.commission),
+            "net": str(t.net),
+        }
+
+    return {
+        "windows": {w: {"days": WINDOWS[w], **totals(t)} for w, t in rep.windows.items()},
+        "byExchange": {ex: totals(t) for ex, t in rep.by_exchange.items()},
+        "bySymbol": sorted(
+            ({"symbol": s, **{w: str(v) for w, v in by_w.items()}} for s, by_w in rep.by_symbol.items()),
+            key=lambda row: -abs(float(row["30d"])),
+        ),
+        "daily": [{"day": day, **totals(t)} for day, t in sorted(rep.daily.items())],
+        "errors": rep.errors,
+        "truncated": rep.truncated,
+    }
+
+
 @router.get("/{exchange}/balance")
 async def balance(exchange: str) -> dict:
     try:

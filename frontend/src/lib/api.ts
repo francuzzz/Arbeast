@@ -939,6 +939,24 @@ export interface CapitalHistory {
   points: CapitalPoint[];
 }
 
+export interface IncomeTotals {
+  funding: string;
+  realized: string;
+  // Со знаком минус; токен биржи пересчитан в USDT по текущему курсу
+  commission: string;
+  net: string;
+}
+
+// Доходность по начислениям бирж за 30 дней: окна, дни, монеты
+export interface IncomeReport {
+  windows: Record<"24h" | "7d" | "30d", IncomeTotals & { days: number }>;
+  byExchange: Record<string, IncomeTotals>;
+  bySymbol: { symbol: string; "24h": string; "7d": string; "30d": string }[];
+  daily: (IncomeTotals & { day: number })[];
+  errors: Record<string, string>;
+  truncated: string[];
+}
+
 export interface PnlReport {
   symbol: string | null;
   sinceMs: number;
@@ -1034,6 +1052,7 @@ export const api = {
     return request<FillEntry[]>(`/executor/fills?${q.toString()}`);
   },
   capital: () => request<CapitalReport>("/account/capital"),
+  income: () => request<IncomeReport>("/account/income"),
   capitalHistory: (hours: number) => request<CapitalHistory>(`/account/capital/history?hours=${hours}`),
   pnl: (params: { symbol?: string; a: string; b: string; hours: number }) => {
     const q = new URLSearchParams({ a: params.a, b: params.b, hours: String(params.hours) });
