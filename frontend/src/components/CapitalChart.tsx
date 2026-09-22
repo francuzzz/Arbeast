@@ -118,6 +118,8 @@ export function CapitalChart() {
           <div className="h-56">
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={data} margin={{ top: 6, right: 12, bottom: 0, left: 0 }}>
+                {/* Прямые между снимками: сглаживание дорисовывало изгибы, которых
+                    не было, а на узкой шкале они выглядели как колебания */}
                 <CartesianGrid stroke={C.grid} vertical={false} />
                 <XAxis
                   dataKey="ts"
@@ -147,7 +149,7 @@ export function CapitalChart() {
                 {mode === "total" ? (
                   <>
                     <Line
-                      type="monotone"
+                      type="linear"
                       dataKey="equity"
                       stroke={SERIES.equity}
                       strokeWidth={2}
@@ -158,7 +160,7 @@ export function CapitalChart() {
                     {/* Пунктир: без переводов линии совпадают, и сплошная закрыла
                         бы капитал целиком. Пунктир — ещё и второй признак, кроме цвета */}
                     <Line
-                      type="monotone"
+                      type="linear"
                       dataKey="result"
                       stroke={SERIES.result}
                       strokeDasharray="6 4"
@@ -172,7 +174,7 @@ export function CapitalChart() {
                   venues.map((v) => (
                     <Line
                       key={v}
-                      type="monotone"
+                      type="linear"
                       dataKey={`v_${v}`}
                       name={exLabel(v)}
                       stroke={VENUE_COLOR[v] ?? C.axis}

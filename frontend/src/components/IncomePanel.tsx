@@ -38,7 +38,7 @@ export function IncomePanel({
     { key: "funding", label: "фандинг" },
     { key: "realized", label: "закрытый PnL" },
     { key: "commission", label: "комиссии" },
-    { key: "net", label: "итого" },
+    { key: "net", label: "итого закрытое" },
   ];
   const windows = (["24h", "7d", "30d"] as const).map((w) => ({ w, t: income.windows[w] }));
 
@@ -90,24 +90,17 @@ export function IncomePanel({
                 </td>
               </tr>
               <tr className="border-t border-bg-border num">
-                <td className="py-1 text-text-dim font-sans" title="итого окна / текущий капитал">
-                  к капиталу
+                <td
+                  className="py-1 text-text-dim font-sans"
+                  title="итого с открытыми / текущий капитал. Годовые по закрытому итогу не показываем: частичный откуп у связки рисует «убыток», которого нет"
+                >
+                  к капиталу, с открытыми
                 </td>
-                {windows.map(({ w, t }) => (
-                  <td key={w} className={`py-1 text-right ${signColor(t.net)}`}>
-                    {pctSigned(yieldOf(t.net, t.days, equity).pct, 3)}
-                  </td>
-                ))}
-              </tr>
-              <tr className="border-t border-bg-border num">
-                <td className="py-1 text-text-dim font-sans" title="итого окна, растянутое на год">
-                  годовых
+                <td className="py-1 text-right text-text-faint">—</td>
+                <td className="py-1 text-right text-text-faint">—</td>
+                <td className={`py-1 text-right ${signColor(f(income.windows["30d"].net) + unrealized)}`}>
+                  {pctSigned(yieldOf(f(income.windows["30d"].net) + unrealized, 30, equity).pct, 2)}
                 </td>
-                {windows.map(({ w, t }) => (
-                  <td key={w} className={`py-1 text-right ${signColor(t.net)}`}>
-                    {pctSigned(yieldOf(t.net, t.days, equity).apr, 1)}
-                  </td>
-                ))}
               </tr>
               <tr className="border-t border-bg-border num">
                 <td className="py-1 text-text-dim font-sans" title="только фандинг, растянутый на год">
