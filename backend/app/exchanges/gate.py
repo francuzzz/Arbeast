@@ -41,6 +41,7 @@ from decimal import Decimal
 from typing import Any
 
 from .base import (
+    AccountSummary,
     DEFAULT_FEES,
     MUTATING_METHODS,
     ExchangeError,
@@ -302,6 +303,19 @@ class GateFutures(RestAdapter):
     async def balance(self) -> dict[str, Decimal]:
         data = await self._request("GET", "/futures/usdt/accounts", signed=True)
         return {"USDT": dec(data.get("available"))}
+
+    async def account_summary(self) -> AccountSummary:
+        # total — кошелёк без нереализованного PnL. Занятую маржу Gate отдаёт
+        # по-разному для изолированных и кросс-позиций, поэтому она считается
+        # как капитал минус свободное
+        data = await self._request("GET", "/futures/usdt/accounts", signed=True)
+        return AccountSummary(
+            exchange=self.name,
+            wallet=dec(data.get("total")),
+            unrealized=dec(data.get("unrealised_pnl")),
+            available=dec(data.get("available")),
+            maintenance_margin=dec(data.get("maintenance_margin")),
+        )
 
     async def fees(self, symbol: str) -> Fees:
         """Ставки по контракту из /futures/usdt/fee.

@@ -9,6 +9,50 @@ from ..exchanges import ExchangeError, get_adapter
 router = APIRouter(prefix="/api/account", tags=["account"])
 
 
+def _dec(value) -> str | None:
+    return None if value is None else str(value)
+
+
+@router.get("/capital")
+async def capital() -> dict:
+    """Капитал по всем биржам с ключами — независимо от выбранной пары."""
+    from ..capital import capital as collect
+
+    cap = await collect()
+    return {
+        "wallet": str(cap.wallet),
+        "unrealized": str(cap.unrealized),
+        "equity": str(cap.equity),
+        "available": str(cap.available),
+        "used": str(cap.used),
+        "notional": str(cap.notional),
+        "leverage": _dec(cap.leverage),
+        "venues": [
+            {
+                "exchange": v.exchange,
+                "error": v.error,
+                "wallet": _dec(v.account and v.account.wallet),
+                "unrealized": _dec(v.account and v.account.unrealized),
+                "equity": _dec(v.account and v.account.equity),
+                "available": _dec(v.account and v.account.available),
+                "used": _dec(v.account and v.account.used),
+                "maintenanceMargin": _dec(v.account and v.account.maintenance_margin),
+                "maintenanceRatioPct": _dec(v.account and v.account.maintenance_ratio),
+                "freePct": _dec(v.free_pct),
+                "notional": str(v.notional),
+                "leverage": _dec(v.leverage),
+                "positions": v.positions,
+            }
+            for v in cap.venues
+        ],
+        "warnings": cap.warnings,
+        "transfers": [
+            {"from": t.source, "to": t.target, "amount": str(t.amount), "reason": t.reason}
+            for t in cap.transfers
+        ],
+    }
+
+
 @router.get("/{exchange}/balance")
 async def balance(exchange: str) -> dict:
     try:

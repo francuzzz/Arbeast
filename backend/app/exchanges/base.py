@@ -173,6 +173,22 @@ FUNDING_PAGE_PAUSE_SEC = 0.7
 KLINE_PAGE_PAUSE_SEC = 0.3
 
 
+def parse_account(exchange: str, data: dict[str, Any]) -> "AccountSummary":
+    """Сводка из `GET /fapi/v3/account` — формат у Binance и Aster общий."""
+
+    def num(key: str) -> Decimal:
+        return Decimal(str(data.get(key) or "0"))
+
+    return AccountSummary(
+        exchange=exchange,
+        wallet=num("totalWalletBalance"),
+        unrealized=num("totalUnrealizedProfit"),
+        available=num("availableBalance"),
+        initial_margin=num("totalPositionInitialMargin") + num("totalOpenOrderInitialMargin"),
+        maintenance_margin=num("totalMaintMargin"),
+    )
+
+
 def parse_balances(data: Any) -> dict[str, Decimal]:
     """Доступная маржа по активам из ответа `GET /fapi/v3/balance`.
 
@@ -221,6 +237,41 @@ class Order:
     filled_qty: Decimal
     avg_price: Decimal
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True)
+class AccountSummary:
+    """Счёт фьючерсов в USDT: сколько денег и сколько из них занято.
+
+    Одного «доступно» мало: у связки прибыль копится на одной бирже, а убыток
+    съедает маржу на другой. 22.09.2026 по BTWUSDT на Binance было свободно
+    10 USDT из 69 при целой связке — прибыль лежала на Aster.
+    """
+
+    exchange: str
+    wallet: Decimal                 # кошелёк без нереализованного PnL
+    unrealized: Decimal             # нереализованный PnL открытых позиций
+    available: Decimal              # свободная маржа под новые позиции
+    initial_margin: Decimal | None = None      # занято под позиции и ордера
+    maintenance_margin: Decimal | None = None  # ниже этого капитала — ликвидация
+
+    @property
+    def equity(self) -> Decimal:
+        """Капитал: кошелёк плюс нереализованный PnL."""
+        return self.wallet + self.unrealized
+
+    @property
+    def used(self) -> Decimal:
+        if self.initial_margin is not None:
+            return self.initial_margin
+        return max(self.equity - self.available, Decimal(0))
+
+    @property
+    def maintenance_ratio(self) -> Decimal | None:
+        """Доля капитала, которую съела поддерживающая маржа. 100% — ликвидация."""
+        if self.maintenance_margin is None or self.equity <= 0:
+            return None
+        return self.maintenance_margin / self.equity * Decimal(100)
 
 
 @dataclass(frozen=True)
@@ -399,6 +450,12 @@ class ExchangeAdapter(ABC):
 
     @abstractmethod
     async def balance(self) -> dict[str, Decimal]: ...
+
+    async def account_summary(self) -> AccountSummary:
+        """Сводка счёта. По умолчанию — из одного «доступно»: у биржи без
+        сводного эндпоинта капитал и занятая маржа неизвестны."""
+        available = (await self.balance()).get("USDT", Decimal(0))
+        return AccountSummary(exchange=self.name, wallet=available, unrealized=Decimal(0), available=available)
 
     @abstractmethod
     async def positions(self, symbol: str | None = None) -> list[Position]: ...

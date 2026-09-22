@@ -37,6 +37,7 @@ from decimal import Decimal
 from typing import Any
 
 from .base import (
+    AccountSummary,
     DEFAULT_FEES,
     MUTATING_METHODS,
     ExchangeError,
@@ -319,6 +320,31 @@ class BybitFutures(RestAdapter):
                 available = coin.get("availableToWithdraw") or coin.get("walletBalance")
             return {"USDT": dec(available)}
         raise last or ExchangeError(self.name, "баланс не получен")
+
+    async def account_summary(self) -> AccountSummary:
+        await self.balance()   # заодно выясняет тип счёта
+        result = await self._request(
+            "GET", "/v5/account/wallet-balance", {"accountType": self._account_type, "coin": "USDT"}, signed=True
+        )
+        wallet = (result.get("list") or [{}])[0]
+        if self._account_type == "UNIFIED":
+            return AccountSummary(
+                exchange=self.name,
+                wallet=dec(wallet.get("totalWalletBalance")),
+                unrealized=dec(wallet.get("totalPerpUPL")),
+                available=dec(wallet.get("totalAvailableBalance")),
+                initial_margin=dec(wallet.get("totalInitialMargin")),
+                maintenance_margin=dec(wallet.get("totalMaintenanceMargin")),
+            )
+        coin = next((c for c in wallet.get("coin", []) if c.get("coin") == "USDT"), {})
+        return AccountSummary(
+            exchange=self.name,
+            wallet=dec(coin.get("walletBalance")),
+            unrealized=dec(coin.get("unrealisedPnl")),
+            available=dec(coin.get("availableToWithdraw") or coin.get("walletBalance")),
+            initial_margin=dec(coin.get("totalPositionIM")) + dec(coin.get("totalOrderIM")),
+            maintenance_margin=dec(coin.get("totalPositionMM")),
+        )
 
     async def fees(self, symbol: str) -> Fees:
         if symbol in self._fees:

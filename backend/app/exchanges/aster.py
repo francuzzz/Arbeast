@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 
 from .base import (
+    AccountSummary,
     ExchangeAdapter,
     DEFAULT_FEES,
     ExchangeError,
@@ -34,6 +35,7 @@ from .base import (
     Side,
     Ticker,
     TimeInForce,
+    parse_account,
     parse_balances,
     parse_markets,
     valid_depth,
@@ -253,6 +255,9 @@ class AsterFutures(ExchangeAdapter):
 
     async def balance(self) -> dict[str, Decimal]:
         return parse_balances(await self._request("GET", "/fapi/v3/balance", signed=True))
+
+    async def account_summary(self) -> AccountSummary:
+        return parse_account(self.name, await self._request("GET", "/fapi/v3/account", signed=True))
 
     async def positions(self, symbol: str | None = None) -> list[Position]:
         data = await self._request(

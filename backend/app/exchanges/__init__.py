@@ -1,5 +1,6 @@
 from .aster import AsterFutures
 from .base import (
+    AccountSummary,
     ExchangeAdapter,
     ExchangeError,
     Fees,
@@ -23,6 +24,7 @@ from .registry import (
 from .stream import BookSnapshot, MarketStream
 
 __all__ = [
+    "AccountSummary",
     "AsterFutures",
     "BinanceFutures",
     "ExchangeAdapter",

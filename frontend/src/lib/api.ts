@@ -885,6 +885,40 @@ export interface FillEntry {
   commissionsReady: boolean;
 }
 
+// Капитал по всем биржам с ключами — независимо от выбранной пары
+export interface VenueCapital {
+  exchange: string;
+  error: string | null;
+  wallet: string | null;
+  unrealized: string | null;
+  // Капитал: кошелёк плюс нереализованный PnL
+  equity: string | null;
+  available: string | null;
+  used: string | null;
+  maintenanceMargin: string | null;
+  // Доля капитала, съеденная поддерживающей маржой; 100% — ликвидация
+  maintenanceRatioPct: string | null;
+  freePct: string | null;
+  // Номинал позиций биржи: сумма |qty|·mark
+  notional: string;
+  leverage: string | null;
+  positions: number;
+}
+
+export interface CapitalReport {
+  wallet: string;
+  unrealized: string;
+  equity: string;
+  available: string;
+  used: string;
+  // Номинал всех ног: у связки обе ноги, поэтому вдвое больше её размера
+  notional: string;
+  leverage: string | null;
+  venues: VenueCapital[];
+  warnings: string[];
+  transfers: { from: string; to: string; amount: string; reason: string }[];
+}
+
 export interface PnlReport {
   symbol: string | null;
   sinceMs: number;
@@ -979,6 +1013,7 @@ export const api = {
     if (params.limit) q.set("limit", String(params.limit));
     return request<FillEntry[]>(`/executor/fills?${q.toString()}`);
   },
+  capital: () => request<CapitalReport>("/account/capital"),
   pnl: (params: { symbol?: string; a: string; b: string; hours: number }) => {
     const q = new URLSearchParams({ a: params.a, b: params.b, hours: String(params.hours) });
     if (params.symbol) q.set("symbol", params.symbol);
