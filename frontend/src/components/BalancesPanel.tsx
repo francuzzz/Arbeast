@@ -182,14 +182,17 @@ function VenueCard({ v }: { v: VenueCapital }) {
         >
           <div className={`h-full rounded-full ${style.fill}`} style={{ width: `${usedPct}%` }} />
         </div>
-        <div className="flex justify-between text-[11px] mt-1">
+        <div className="flex justify-between gap-2 text-[11px] mt-1 whitespace-nowrap">
           <span className="text-text-faint">занято {usedPct.toFixed(0)}%</span>
           <span className={style.text}>
-            {style.label} {n(v.available, 2)} USDT{freePct !== null ? ` · ${freePct.toFixed(0)}%` : ""}
+            {style.label}
+            {freePct !== null ? ` · ${freePct.toFixed(0)}%` : ""}
           </span>
         </div>
 
         <dl className="mt-3 grid grid-cols-[1fr_auto] gap-y-1 text-xs">
+          <dt className="text-text-faint">свободно</dt>
+          <dd className={`num text-right ${style.text}`}>{n(v.available ?? "0", 2)}</dd>
           <dt className="text-text-faint">кошелёк</dt>
           <dd className="num text-right">{n(v.wallet ?? "0", 2)}</dd>
           <dt className="text-text-faint">нереализованный PnL</dt>
