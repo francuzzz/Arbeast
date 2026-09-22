@@ -19,7 +19,9 @@ import time
 from pathlib import Path
 
 MAX_BYTES = 5 * 1024 * 1024
-BACKUP_COUNT = 10
+# Текущий файл и два архива — около 15 МБ: на неделю разборов хватает, а диск
+# на прод-машине маленький
+BACKUP_COUNT = 2
 
 _logger = logging.getLogger("arbeast.trade")
 _logger.setLevel(logging.INFO)

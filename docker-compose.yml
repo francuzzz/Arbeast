@@ -12,7 +12,17 @@
 # data/active-role. По нему после перезагрузки машины экземпляр понимает,
 # включаться ему или ждать.
 
+# Логи контейнеров Docker по умолчанию не ограничены и растут вечно. Диск на
+# прод-машине 6.7 ГБ, поэтому держим минимум: два файла по 2 МБ. Важное —
+# сделки, ордера, сторожа — пишется в data/trade.log, а не сюда
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "2m"
+    max-file: "2"
+
 x-backend: &backend
+  logging: *logging
   build:
     context: ./backend
     args:
@@ -73,6 +83,7 @@ services:
     profiles: ["standby"]
 
   web:
+    logging: *logging
     build:
       context: ./frontend
       args:
