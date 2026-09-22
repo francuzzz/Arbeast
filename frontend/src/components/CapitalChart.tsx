@@ -56,6 +56,13 @@ export function CapitalChart() {
   );
   const data = points.map((p) => ({ ...p, ...Object.fromEntries(venues.map((v) => [`v_${v}`, p.venues[v]])) }));
   const span = points.length > 1 ? points[points.length - 1].ts - points[0].ts : 0;
+  // Знаков на оси — по размаху значений: на узком диапазоне целые давали
+  // одинаковые подписи «386, 386, 386»
+  const values = data.flatMap((p) =>
+    mode === "total" ? [p.equity, p.result] : venues.map((v) => p.venues[v]).filter((x) => x !== undefined)
+  );
+  const range = values.length ? Math.max(...values) - Math.min(...values) : 0;
+  const axisDigits = range < 5 ? 2 : range < 50 ? 1 : 0;
 
   const first = points[0];
   const last = points[points.length - 1];
@@ -90,7 +97,9 @@ export function CapitalChart() {
       {points.length < 2 ? (
         <div className="h-56 flex items-center justify-center text-xs text-text-faint text-center px-6">
           {hist.error ??
-            (points.length === 1
+            (!hist.data
+              ? "загрузка истории…"
+              : points.length === 1
               ? "Первый снимок есть — следующие будут каждые 15 минут, график появится со второго"
               : "Снимков пока нет — первый снимается при запуске, дальше каждые 15 минут")}
         </div>
@@ -101,7 +110,7 @@ export function CapitalChart() {
               mode === "total"
                 ? [
                     { color: SERIES.equity, label: "капитал" },
-                    { color: SERIES.result, label: "без переводов — только торговля" },
+                    { color: SERIES.result, label: "без переводов — только торговля", dashed: true },
                   ]
                 : venues.map((v) => ({ color: VENUE_COLOR[v] ?? C.axis, label: exLabel(v) }))
             }
@@ -127,7 +136,7 @@ export function CapitalChart() {
                   axisLine={false}
                   width={52}
                   domain={["auto", "auto"]}
-                  tickFormatter={(v: number) => v.toFixed(0)}
+                  tickFormatter={(v: number) => v.toFixed(axisDigits)}
                 />
                 <Tooltip
                   cursor={{ stroke: C.axis, strokeWidth: 1 }}
@@ -146,10 +155,13 @@ export function CapitalChart() {
                       isAnimationActive={false}
                       activeDot={{ r: 4, stroke: C.surface, strokeWidth: 2 }}
                     />
+                    {/* Пунктир: без переводов линии совпадают, и сплошная закрыла
+                        бы капитал целиком. Пунктир — ещё и второй признак, кроме цвета */}
                     <Line
                       type="monotone"
                       dataKey="result"
                       stroke={SERIES.result}
+                      strokeDasharray="6 4"
                       strokeWidth={2}
                       dot={false}
                       isAnimationActive={false}
@@ -199,12 +211,14 @@ function Toggle({ on, onClick, children }: { on: boolean; onClick: () => void; c
   );
 }
 
-function Legend({ items }: { items: { color: string; label: string }[] }) {
+function Legend({ items }: { items: { color: string; label: string; dashed?: boolean }[] }) {
   return (
     <div className="flex gap-4 flex-wrap text-[11px] text-text-dim mb-1">
       {items.map((i) => (
         <span key={i.label} className="flex items-center gap-1.5">
-          <span className="inline-block w-3 h-0.5 rounded" style={{ background: i.color }} />
+          <svg width="16" height="4" aria-hidden>
+            <line x1="0" y1="2" x2="16" y2="2" stroke={i.color} strokeWidth="2" strokeDasharray={i.dashed ? "4 3" : undefined} />
+          </svg>
           {i.label}
         </span>
       ))}
