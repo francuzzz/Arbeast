@@ -74,3 +74,25 @@ async def test_close_is_not_blocked_but_warned():
     resp = await start("gate", "aster", reduce_only=True)
     assert resp.status_code == 200
     assert any("другая связка" in line for line in resp.json()["log"])
+
+
+async def test_positions_are_collected_from_all_exchanges_whatever_pair_is_selected():
+    """UAIUSDT 22.09.2026: связка Gate⇄Aster при выбранной паре Binance⇄Aster
+    показывалась голой ногой Aster с перекосом −100. Позиции собираются со
+    всех бирж с ключами, и связка идёт со своими двумя биржами."""
+    from app.positions import all_spread_positions
+
+    exchanges(gate="1", aster="-1")
+    [pos] = await all_spread_positions(with_funding_history=False)
+    assert {leg.exchange for leg in pos.legs} == {"gate", "aster"}
+    assert pos.net_delta == 0
+
+
+async def test_a_lonely_leg_is_shown_with_its_imbalance():
+    """Нога без пары не прячется: видна с перекосом во весь объём."""
+    from app.positions import all_spread_positions
+
+    exchanges(aster="-1")
+    [pos] = await all_spread_positions(with_funding_history=False)
+    assert "aster" in {leg.exchange for leg in pos.legs}
+    assert pos.net_delta == D("-1")

@@ -1066,8 +1066,8 @@ export const api = {
       method: "POST",
     }),
 
-  positionList: (params: { a: string; b: string }) =>
-    request<PositionList>(`/position/list?a=${params.a}&b=${params.b}`),
+  positionList: (params: { a?: string; b?: string } = {}) =>
+    request<PositionList>(params.a && params.b ? `/position/list?a=${params.a}&b=${params.b}` : `/position/list`),
   spreadPosition: (params: { symbol: string; a: string; b: string }) =>
     request<SpreadPosition>(
       `/position/spread?symbol=${params.symbol}&a=${params.a}&b=${params.b}`

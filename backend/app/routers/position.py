@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from ..exchanges import ExchangeError
 from ..positions import (
+    all_spread_positions,
     CloseEstimate,
     LegPosition,
     SpreadPosition,
@@ -89,14 +90,14 @@ def _json(pos: SpreadPosition) -> dict:
 
 
 @router.get("/list")
-async def positions(a: str = "binance", b: str = "aster") -> dict:
+async def positions(a: str | None = None, b: str | None = None) -> dict:
     """Все открытые парные позиции сразу, со сводкой.
 
-    Панель раньше показывала только выбранный символ, и было не видно, сколько
-    позиций открыто всего.
+    Без a и b — по всем биржам с ключами, каждая связка со своими биржами:
+    верхний переключатель пары на то, что лежит на счетах, не влияет.
     """
     try:
-        found = await spread_positions(a, b)
+        found = await (spread_positions(a, b) if a and b else all_spread_positions())
     except ExchangeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 

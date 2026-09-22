@@ -4,27 +4,14 @@ import { usePolling } from "../hooks/usePolling";
 import { n, pct, price, signColor, countdown, exLabel, decimalInput } from "../lib/format";
 
 interface Props {
-  exchangeA: string;
-  exchangeB: string;
-  tradeable: boolean;
   onSymbol: (symbol: string) => void;
 }
 
-export function PositionsPanel({ exchangeA, exchangeB, tradeable, onSymbol }: Props) {
-  const list = usePolling<PositionList>(
-    () => api.positionList({ a: exchangeA, b: exchangeB }),
-    3000,
-    [exchangeA, exchangeB],
-    tradeable
-  );
-
-  if (!tradeable) {
-    return (
-      <div className="p-6 text-sm text-text-faint text-center">
-        Выбрана площадка без торгового API — позиций у неё не бывает.
-      </div>
-    );
-  }
+// Позиции — со всех бирж с ключами, каждая связка со своими биржами. Верхний
+// переключатель пары выбирает, чем торговать, а не что показывать: связка
+// Gate⇄Aster при выбранной Binance⇄Aster выглядела голой ногой Aster.
+export function PositionsPanel({ onSymbol }: Props) {
+  const list = usePolling<PositionList>(() => api.positionList(), 3000, []);
 
   const data = list.data;
   if (!data) {
@@ -126,8 +113,13 @@ function PositionRow({
     }
     setBusy(mode);
     try {
+      // Биржи — из ног самой связки: без них бэкенд подставил бы пару по
+      // умолчанию и закрывал бы не те ноги
+      const [legA, legB] = position.legs.map((l) => l.exchange);
       const job = await api.startJob({
         symbol: position.symbol,
+        exchangeA: legA,
+        exchangeB: legB,
         totalQty: qty,
         partQty: qty,
         reduceOnly: true,

@@ -358,6 +358,54 @@ async def spread_positions(
     return sorted(positions, key=lambda p: p.notional, reverse=True)
 
 
+async def all_spread_positions(with_funding_history: bool = True) -> list[SpreadPosition]:
+    """Все связки на всех биржах с ключами, независимо от выбранной пары.
+
+    Панель позиций спрашивала только пару из верхнего переключателя, и связка
+    Gate⇄Aster при выбранной Binance⇄Aster выглядела голой ногой Aster с
+    перекосом во весь объём. Здесь каждая монета собирается со своими
+    биржами: где по ней есть позиция, те и ноги. Нога одна — вторая берётся
+    по умолчанию, и позиция честно показывается с перекосом. Больше двух —
+    берутся две самые крупные, остальные позиции по монете в сводку не
+    попадают (такой залив теперь отклоняется, см. shared_leg_problem).
+    """
+    from .exchanges import list_adapters
+
+    names = [n for n in list_adapters() if get_adapter(n).has_credentials and not get_adapter(n).read_only]
+    if not names:
+        return []
+
+    async def one(name: str) -> list[Position]:
+        try:
+            return [p for p in await get_adapter(name).positions() if p.qty != 0]
+        except ExchangeError:
+            return []
+
+    found = await asyncio.gather(*(one(n) for n in names))
+    by_symbol: dict[str, dict[str, Decimal]] = {}
+    for name, rows in zip(names, found):
+        for pos in rows:
+            by_symbol.setdefault(pos.symbol, {})[name] = pos.qty
+
+    def pair_for(legs: dict[str, Decimal]) -> tuple[str, str]:
+        held = sorted(legs, key=lambda n: abs(legs[n]), reverse=True)[:2]
+        if len(held) == 1:
+            partner = next((n for n in names if n != held[0]), held[0])
+            held.append(partner)
+        a, b = sorted(held, key=names.index)
+        return a, b
+
+    results = await asyncio.gather(
+        *(
+            spread_position(sym, *pair_for(legs), with_funding_history=with_funding_history)
+            for sym, legs in by_symbol.items()
+        ),
+        return_exceptions=True,
+    )
+    positions = [p for p in results if isinstance(p, SpreadPosition) and p.is_open]
+    return sorted(positions, key=lambda p: p.notional, reverse=True)
+
+
 # Журнал кругов читается с диска, а панель позиций спрашивает раз в пару
 # секунд — кэш на минуту
 ENTRY_TTL_SEC = 60.0

@@ -96,12 +96,7 @@ export function BottomPanel({
         )}
         {tab === "basis" && <BasisPanel />}
         {tab === "positions" && (
-          <PositionsPanel
-            exchangeA={exchangeA}
-            exchangeB={exchangeB}
-            tradeable={tradeable}
-            onSymbol={onPickSymbol}
-          />
+          <PositionsPanel onSymbol={onPickSymbol} />
         )}
         {tab === "jobs" && (
           <>
