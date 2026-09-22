@@ -1133,7 +1133,7 @@ class SpreadExecutor:
                 job.note(
                     "позиции до задачи: "
                     + ", ".join(f"{ex} {q}" for ex, q in self._baseline.items())
-                    + " — сверка их не трогает"
+                    + " — перекос сверка считает от них"
                 )
             return
         raise ExchangeError(
