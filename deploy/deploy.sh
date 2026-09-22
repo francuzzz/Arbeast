@@ -123,8 +123,22 @@ docker rm -f arbeast-backend-1 >/dev/null 2>&1 || true
 if grep -q backend-b "$UPSTREAM"; then OLD=backend-b; NEW=backend-a; else OLD=backend-a; NEW=backend-b; fi
 RUNNING="$($COMPOSE ps --status running --format '{{.Service}}' | tr '\n' ' ')"
 
+# Ревизия уходит в метку образа: по ней после перезапуска видно, что работает
+# именно выложенный код
+export ARBEAST_REVISION="$(cat REVISION)"
+
 echo "== сборка"
-$COMPOSE --profile standby build 2>&1 | grep -E 'Built|rror' || true
+# Вывод сборки — целиком в файл. Раньше он фильтровался до «Built|rror», а
+# сборка с ошибкой (ERROR заглавными) проходила молча: 22.09.2026 прод
+# перезапустился из вчерашнего образа при отчёте об успехе. Ошибка сборки
+# останавливает выкладку до перезапуска — прод остаётся на прежней версии.
+BUILD_LOG="$RELEASE/build.log"
+if ! $COMPOSE --profile standby build </dev/null >"$BUILD_LOG" 2>&1; then
+  echo "!! сборка не прошла — выкладка остановлена, работает прежняя версия" >&2
+  tail -25 "$BUILD_LOG" >&2
+  exit 1
+fi
+grep -E ' Built$' "$BUILD_LOG" || true
 
 # Передача работы держит два бэкенда одновременно. Если памяти на второй нет,
 # машина уходит в своп, и «выкладка без простоя» оборачивается получасовой
@@ -213,15 +227,18 @@ done
 echo "== health: $(curl -fsS -m 5 http://127.0.0.1:4460/api/health || echo 'не ответил')"
 echo "== работает: $(curl -fsS -m 5 -H "X-Arbeast-Token: $TOKEN" http://127.0.0.1:4460/api/admin/state || echo 'не ответил')"
 echo "== ревизия: $(cat REVISION)"
-# Работает ли бэкенд на только что собранном образе, а не на прежнем
+# Работает ли выложенный код: ревизия в метке образа каждого контейнера.
+# Сравнивать образ контейнера с тегом нельзя — если сборка не прошла, тег
+# тоже старый, и проверка проходит
 ACTIVE="$(grep -o 'backend-[ab]' "$UPSTREAM" | head -1)"
-RUN_IMAGE="$(docker inspect "arbeast-$ACTIVE-1" --format '{{.Image}}' 2>/dev/null || true)"
-BUILT_IMAGE="$(docker image inspect "arbeast-$ACTIVE" --format '{{.Id}}' 2>/dev/null || true)"
-if [ -n "$RUN_IMAGE" ] && [ "$RUN_IMAGE" = "$BUILT_IMAGE" ]; then
-  echo "== образ $ACTIVE: свежий"
-else
-  echo "!! $ACTIVE работает НЕ на свежем образе — новая версия не запущена" >&2
-fi
+for SVC in "$ACTIVE" web; do
+  RUNNING_REV="$(docker inspect "arbeast-$SVC-1" --format '{{index .Config.Labels "org.arbeast.revision"}}' 2>/dev/null || true)"
+  if [ "$RUNNING_REV" = "$ARBEAST_REVISION" ]; then
+    echo "== $SVC работает на $RUNNING_REV"
+  else
+    echo "!! $SVC работает на «${RUNNING_REV:-неизвестно}», а выложена $ARBEAST_REVISION — новая версия НЕ запущена" >&2
+  fi
+done
 $COMPOSE ps --format '{{.Name}}\t{{.Status}}\t{{.Ports}}'
 
 # Старые релизы: текущий и два предыдущих остаются для отката

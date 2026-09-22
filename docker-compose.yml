@@ -13,7 +13,10 @@
 # включаться ему или ждать.
 
 x-backend: &backend
-  build: ./backend
+  build:
+    context: ./backend
+    args:
+      REVISION: ${ARBEAST_REVISION:-dev}
   # Потолок памяти. Без него разросшийся процесс утягивал в своп всю машину:
   # 19.09.2026 в Токио бэкенд набрал 2.9 ГБ, хост ушёл в 92% ожидания диска,
   # сторожа отвечали по сорок секунд, и ядро в итоге убило процесс. С потолком
@@ -70,7 +73,10 @@ services:
     profiles: ["standby"]
 
   web:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        REVISION: ${ARBEAST_REVISION:-dev}
     volumes:
       # Адрес активного бэкенда: файл переписывает выкладка, nginx перечитывает
       # конфигурацию без разрыва соединений
