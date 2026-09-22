@@ -25,7 +25,15 @@ export function yieldOf(amount: string | number, days: number, equity: number) {
   return { pct, apr: (pct * 365) / days };
 }
 
-export function IncomePanel({ income, equity }: { income: IncomeReport; equity: number }) {
+export function IncomePanel({
+  income,
+  equity,
+  unrealized,
+}: {
+  income: IncomeReport;
+  equity: number;
+  unrealized: number;
+}) {
   const rows: { key: keyof IncomeTotals; label: string }[] = [
     { key: "funding", label: "фандинг" },
     { key: "realized", label: "закрытый PnL" },
@@ -64,6 +72,23 @@ export function IncomePanel({ income, equity }: { income: IncomeReport; equity: 
                   ))}
                 </tr>
               ))}
+              {/* Для связок честна только сумма с открытыми: Binance «реализует»
+                  убыток шорта от средней цены, а зеркальная прибыль лежит
+                  нереализованной на другой ноге. Точна, пока открытые связки
+                  открыты внутри окна, — поэтому только для 30 дней */}
+              <tr className="border-t border-bg-border num font-medium">
+                <td
+                  className="py-1 text-text-dim font-sans"
+                  title="итого за 30 дней плюс нереализованный PnL открытых позиций сейчас"
+                >
+                  итого с открытыми
+                </td>
+                <td className="py-1 text-right text-text-faint">—</td>
+                <td className="py-1 text-right text-text-faint">—</td>
+                <td className={`py-1 text-right ${signColor(f(income.windows["30d"].net) + unrealized)}`}>
+                  {signed(f(income.windows["30d"].net) + unrealized)}
+                </td>
+              </tr>
               <tr className="border-t border-bg-border num">
                 <td className="py-1 text-text-dim font-sans" title="итого окна / текущий капитал">
                   к капиталу
@@ -97,8 +122,9 @@ export function IncomePanel({ income, equity }: { income: IncomeReport; equity: 
             </tbody>
           </table>
           <div className="text-[10px] text-text-faint mt-1 leading-relaxed">
-            По истории начислений бирж, к текущему капиталу. Нереализованный PnL сюда не входит: у
-            связки он почти нулевой, а прошлые его значения биржи не хранят.
+            По истории начислений бирж, к текущему капиталу. Закрытый PnL у связок обманчив: при
+            частичном откупе биржа считает его от средней цены, и зеркальная прибыль остаётся
+            нереализованной на другой ноге — поэтому смотрите «итого с открытыми».
             {Object.keys(income.errors).length > 0 && (
               <span className="text-down">
                 {" "}Не получено: {Object.keys(income.errors).map(exLabel).join(", ")}.

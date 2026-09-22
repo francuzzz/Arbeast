@@ -58,7 +58,7 @@ export function BalancesPanel() {
       <Summary d={d} income={income.data} />
       {(d.warnings.length > 0 || d.transfers.length > 0) && <Advice d={d} />}
       {income.data ? (
-        <IncomePanel income={income.data} equity={parseFloat(d.equity)} />
+        <IncomePanel income={income.data} equity={parseFloat(d.equity)} unrealized={parseFloat(d.unrealized)} />
       ) : (
         <div className="px-3 py-3 border-b border-bg-border text-xs text-text-faint">
           {income.error ?? "загрузка начислений за 30 дней…"}
@@ -79,8 +79,13 @@ function Summary({ d, income }: { d: CapitalReport; income: IncomeReport | null 
   const leverage = num(d.leverage);
   const equity = parseFloat(d.equity);
   const week = income?.windows["7d"];
+  const month = income?.windows["30d"];
   const funding = week ? yieldOf(week.funding, week.days, equity) : null;
-  const net = week ? yieldOf(week.net, week.days, equity) : null;
+  // С открытыми: начисления за 30 дней плюс нереализованный PnL сейчас. Без
+  // него связка выглядела бы убыточной — Binance «реализует» убыток шорта от
+  // средней цены, а зеркальная прибыль лежит нереализованной на другой ноге
+  const withOpen = month ? parseFloat(month.net) + parseFloat(d.unrealized) : null;
+  const total = withOpen !== null ? yieldOf(withOpen, month!.days, equity) : null;
   return (
     <div className="px-3 py-3 border-b border-bg-border flex items-end gap-x-8 gap-y-3 flex-wrap">
       <div>
@@ -119,10 +124,10 @@ function Summary({ d, income }: { d: CapitalReport; income: IncomeReport | null 
         hint={funding?.apr != null ? `${funding.apr >= 0 ? "+" : ""}${funding.apr.toFixed(1)}% годовых к капиталу` : undefined}
       />
       <Stat
-        label="PnL к капиталу, 7 дней"
-        value={net?.pct != null ? `${net.pct >= 0 ? "+" : ""}${net.pct.toFixed(2)}%` : "…"}
-        tone={week ? signColor(week.net) : undefined}
-        hint={week ? `${signed(week.net)} USDT: фандинг, закрытый PnL, комиссии` : undefined}
+        label="PnL к капиталу, 30 дней"
+        value={total?.pct != null ? `${total.pct >= 0 ? "+" : ""}${total.pct.toFixed(2)}%` : "…"}
+        tone={withOpen !== null ? signColor(withOpen) : undefined}
+        hint={withOpen !== null ? `${signed(String(withOpen))} USDT с открытыми связками` : undefined}
       />
     </div>
   );
