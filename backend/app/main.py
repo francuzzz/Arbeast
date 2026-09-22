@@ -85,12 +85,19 @@ async def take_over() -> None:
     basis_collector.start()
     # Свечи за 30 дней — чтобы статистика пар была сразу, а не через месяц
     history_collector.start()
+    # Снимки счетов всех бирж — для графика капитала
+    from .capital_history import collector as capital_collector
+
+    capital_collector.start()
     logger.warning("экземпляр %s принял работу", activation.role())
 
 
 async def stand_down() -> None:
     """Отдать работу: остановить всё, что торгует и пишет на диск."""
     activation.mark_standby()
+    from .capital_history import collector as capital_collector
+
+    await capital_collector.stop()
     await history_collector.stop()
     await basis_collector.stop()
     await funding_collector.stop()

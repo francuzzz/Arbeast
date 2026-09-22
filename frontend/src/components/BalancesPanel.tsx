@@ -1,6 +1,7 @@
 import { api, type CapitalReport, type VenueCapital } from "../lib/api";
 import { usePolling } from "../hooks/usePolling";
 import { n, exLabel, signColor } from "../lib/format";
+import { CapitalChart } from "./CapitalChart";
 
 // Капитал по всем биржам с ключами — независимо от верхнего переключателя пары.
 //
@@ -53,6 +54,7 @@ export function BalancesPanel() {
     <div className="flex flex-col">
       <Summary d={d} />
       {(d.warnings.length > 0 || d.transfers.length > 0) && <Advice d={d} />}
+      <CapitalChart />
       <div className="grid gap-3 p-3 [grid-template-columns:repeat(auto-fill,minmax(260px,1fr))]">
         {d.venues.map((v) => (
           <VenueCard key={v.exchange} v={v} />

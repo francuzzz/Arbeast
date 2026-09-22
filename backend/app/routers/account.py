@@ -53,6 +53,20 @@ async def capital() -> dict:
     }
 
 
+@router.get("/capital/history")
+async def capital_history(hours: float = 24 * 7) -> dict:
+    """Снимки капитала за окно. hours<=0 — вся история."""
+    import asyncio
+    import time
+
+    from ..capital_history import SNAPSHOT_SEC, store_for, with_result
+    from ..network import current
+
+    since = 0 if hours <= 0 else int(time.time() - hours * 3600)
+    snaps = await asyncio.to_thread(store_for(current()).series, since)
+    return {"stepSec": SNAPSHOT_SEC, "points": with_result(snaps)}
+
+
 @router.get("/{exchange}/balance")
 async def balance(exchange: str) -> dict:
     try:

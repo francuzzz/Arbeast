@@ -919,6 +919,26 @@ export interface CapitalReport {
   transfers: { from: string; to: string; amount: string; reason: string }[];
 }
 
+// Снимок капитала раз в 15 минут
+export interface CapitalPoint {
+  ts: number;
+  equity: number;
+  // Капитал без переводов: только торговля, фандинг и комиссии
+  result: number;
+  wallet: number;
+  unrealized: number;
+  available: number;
+  notional: number;
+  // Переводы с прошлого снимка: + внесено, − выведено
+  flows: number;
+  venues: Record<string, number>;
+}
+
+export interface CapitalHistory {
+  stepSec: number;
+  points: CapitalPoint[];
+}
+
 export interface PnlReport {
   symbol: string | null;
   sinceMs: number;
@@ -1014,6 +1034,7 @@ export const api = {
     return request<FillEntry[]>(`/executor/fills?${q.toString()}`);
   },
   capital: () => request<CapitalReport>("/account/capital"),
+  capitalHistory: (hours: number) => request<CapitalHistory>(`/account/capital/history?hours=${hours}`),
   pnl: (params: { symbol?: string; a: string; b: string; hours: number }) => {
     const q = new URLSearchParams({ a: params.a, b: params.b, hours: String(params.hours) });
     if (params.symbol) q.set("symbol", params.symbol);

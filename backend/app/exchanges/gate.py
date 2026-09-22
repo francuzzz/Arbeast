@@ -66,7 +66,9 @@ FEES_TTL_SEC = 3600.0
 TESTNET = "https://api-testnet.gateapi.io/api/v4"
 TEXT_PREFIX = "t-"
 TIF = {"GTC": "gtc", "IOC": "ioc", "FOK": "fok", "GTX": "poc"}
-INCOME_TYPES = {"fund": "FUNDING_FEE", "fee": "COMMISSION", "pnl": "REALIZED_PNL"}
+# dnw — депозиты и выводы на фьючерсный счёт: нужны истории капитала, чтобы
+# отличать заработок от переводов
+INCOME_TYPES = {"fund": "FUNDING_FEE", "fee": "COMMISSION", "pnl": "REALIZED_PNL", "dnw": "TRANSFER"}
 
 HISTORY_PAGE = 1000
 HISTORY_PAUSE_SEC = 0.2
