@@ -66,7 +66,7 @@ export function SpreadTable({ quote }: { quote: SpreadQuote | null }) {
           комиссия круга <span className="num text-text">{pct(best.feePct, 2)}</span>
           {best.feesEstimated && <span className="text-accent ml-1">оценка</span>}
         </span>
-        <BundleFunding legs={legs} spreadLong={best.longExchange} />
+        <BundleFunding legs={legs} sides={quote.sides} />
         <span>
           след. фандинг через{" "}
           <span className="num text-text">{countdown(legs[0].funding.nextFundingTime)}</span>
@@ -81,8 +81,12 @@ export function SpreadTable({ quote }: { quote: SpreadQuote | null }) {
  * Ставки ног в таблице — по отдельности, и доход связки приходилось вычитать
  * в уме, да ещё приводя 4-часовые выплаты к 8-часовым. Здесь разница уже за
  * сутки: шорт получает свою ставку, лонг платит свою. Доля — от номинала
- * одной ноги, как у ставок бирж. */
-function BundleFunding({ legs, spreadLong }: { legs: SpreadQuote["legs"]["a"][]; spreadLong: string }) {
+ * одной ноги, как у ставок бирж.
+ *
+ * Рядом — во что обходится вход именно в эту сторону по ценам сейчас и за
+ * сколько дней фандинг это вернёт. Раньше было «спред против», и непонятно
+ * было, против чего — цены или фандинга. */
+function BundleFunding({ legs, sides }: { legs: SpreadQuote["legs"]["a"][]; sides: SpreadQuote["sides"] }) {
   const [a, b] = legs;
   const ra = parseFloat(a.funding.rate24hPct);
   const rb = parseFloat(b.funding.rate24hPct);
@@ -90,17 +94,36 @@ function BundleFunding({ legs, spreadLong }: { legs: SpreadQuote["legs"]["a"][];
   const [short, long] = ra >= rb ? [a, b] : [b, a];
   const day = Math.max(ra, rb) - Math.min(ra, rb);
   const apr = day * 365;
-  // Спред сейчас выгоден в ту же сторону, что и фандинг, или в обратную
-  const against = long.exchange !== spreadLong;
+  // Сторона входа, в которую платит фандинг: лонг там же, где у фандинга
+  const side = sides.find((x) => x.longExchange === long.exchange);
+  const entry = side ? parseFloat(side.spreadPct) : null;
+  const round = side ? parseFloat(side.roundNetSpreadPct) : null;
+  const payback = round !== null && round < 0 && day > 0 ? -round / day : null;
   return (
-    <span title="шорт получает свою ставку, лонг платит свою; за сутки и в годовых, от номинала одной ноги">
-      фандинг связки: шорт {exLabel(short.exchange)} / лонг {exLabel(long.exchange)}{" "}
-      <span className={`num ${signColor(day)}`}>{pct(day, 3)}</span>
-      <span className="text-text-faint">/сут</span>{" "}
-      <span className={`num ${signColor(apr)}`}>apr {n(String(apr), 1)}%</span>
-      {against && day > 0 && (
-        <span className="text-accent ml-1.5" title="по спреду сейчас выгоднее войти в обратную сторону">
-          · спред против
+    <span className="flex items-center gap-x-3 gap-y-0.5 flex-wrap">
+      <span title="шорт получает свою ставку, лонг платит свою; за сутки и в годовых, от номинала одной ноги">
+        фандинг связки: шорт {exLabel(short.exchange)} / лонг {exLabel(long.exchange)}{" "}
+        <span className={`num ${signColor(day)}`}>{pct(day, 3)}</span>
+        <span className="text-text-faint">/сут</span>{" "}
+        <span className={`num ${signColor(apr)}`}>apr {n(String(apr), 1)}%</span>
+      </span>
+      {side && entry !== null && round !== null && (
+        <span
+          className="text-text-faint"
+          title="вход в сторону фандинга по текущим ценам: спред цен, и итог круга с комиссиями и выходом"
+        >
+          вход в эту сторону: цена <span className={`num ${signColor(entry)}`}>{pct(entry, 3)}</span>, за круг{" "}
+          <span className={`num ${signColor(round)}`}>{pct(round, 3)}</span>
+          {payback !== null && (
+            <>
+              {" · "}
+              окупится фандингом за{" "}
+              <span className={`num ${payback <= 3 ? "text-up" : payback <= 10 ? "text-accent" : "text-down"}`}>
+                {payback < 1 ? `${(payback * 24).toFixed(0)} ч` : `${payback.toFixed(1)} сут`}
+              </span>
+            </>
+          )}
+          {round >= 0 && <span className="text-up"> · круг в плюсе и без фандинга</span>}
         </span>
       )}
     </span>
