@@ -109,6 +109,13 @@ class GateFutures(RestAdapter):
         params = {k: v for k, v in (params or {}).items() if v is not None}
         query = urllib.parse.urlencode(params)
         url = f"{path}?{query}" if query else path
+        # Подписывается строка запроса в исходном виде, без процентного
+        # кодирования: Gate сверяет подпись по раскодированной строке. Пока
+        # подписывалась закодированная, любой запрос с монетой-иероглифами
+        # (контракт 龙虾_USDT) получал INVALID_SIGNATURE, и начисления по ней
+        # не приходили вовсе (23.09.2026). Латинские контракты это не задевало:
+        # у них обе строки совпадают
+        signed_query = "&".join(f"{k}={v}" for k, v in params.items())
         payload = json.dumps(body, separators=(",", ":")) if body is not None else ""
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
         if signed:
@@ -117,7 +124,7 @@ class GateFutures(RestAdapter):
             headers.update({
                 "KEY": self._key,
                 "Timestamp": timestamp,
-                "SIGN": self._signature(method, path, query, payload, timestamp),
+                "SIGN": self._signature(method, path, signed_query, payload, timestamp),
             })
         resp = await self._send(method, url, None, content=payload.encode() if payload else None, headers=headers)
         try:

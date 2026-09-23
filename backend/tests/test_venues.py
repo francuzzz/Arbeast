@@ -353,3 +353,21 @@ async def test_gate_fee_failure_is_not_retried_on_every_quote():
     for _ in range(3):
         assert (await gate.fees("BTCUSDT")).estimated
     assert len(calls) == 1
+
+
+async def test_gate_signs_the_query_unencoded_for_non_latin_contracts():
+    """23.09.2026: запросы по 龙虾_USDT получали INVALID_SIGNATURE — подписывалась
+    строка с процентным кодированием, а Gate сверяет по раскодированной."""
+
+    def handler(method, path, params, body):
+        assert params["contract"] == "龙虾_USDT"
+        return 200, []
+
+    gate = GateFutures(testnet=False, api_key="KEY", api_secret="SECRET")
+    seen = recording(gate, handler)
+    await gate.income(symbol="龙虾USDT", income_type="FUNDING_FEE", start_time=1_790_089_800_000, limit=20)
+    req = seen[-1]
+    assert "%E9%BE%99" in str(req.url), "в сеть уходит закодированная строка"
+    signed = "contract=龙虾_USDT&type=fund&from=1790089800&limit=20"
+    expected = gate._signature("GET", "/futures/usdt/account_book", signed, "", req.headers["Timestamp"])
+    assert req.headers["SIGN"] == expected
