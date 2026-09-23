@@ -73,6 +73,8 @@ LEVERAGE_CACHE_SEC = 1800.0
 TRIGGER_MAX_BOOK_AGE_MS = 500
 # Перепроверка по REST стоит веса: на стоячем спреде не чаще раза в секунду
 STALE_CONFIRM_PAUSE_SEC = 1.0
+# Строки «ждём» пишутся в trade.log не чаще раза в столько секунд
+WAIT_LOG_PERSIST_SEC = 60.0
 _leverage_set: dict[tuple[str, str, str], tuple[int, float]] = {}
 
 
@@ -261,10 +263,12 @@ class SpreadJob:
     finished_at: float | None = None
     task: asyncio.Task | None = field(default=None, repr=False)
 
-    def note(self, message: str) -> None:
+    def note(self, message: str, persist: bool = True) -> None:
+        """Запись в журнал задачи; persist=False — только в интерфейс, не на диск."""
         self.log.append(f"{time.strftime('%H:%M:%S')} {message}")
         del self.log[:-200]
-        tradelog.write("job", self.id, f"{self.config.symbol}: {message}")
+        if persist:
+            tradelog.write("job", self.id, f"{self.config.symbol}: {message}")
 
     @property
     def avg_buy_price(self) -> Decimal:
@@ -558,6 +562,7 @@ class SpreadExecutor:
         cfg, job = self.cfg, self.job
         last_seen: Decimal | None = None
         last_note = 0.0
+        last_saved = 0.0
         last_confirm = 0.0
 
         while not self._stop.is_set():
@@ -624,14 +629,22 @@ class SpreadExecutor:
                     time.time() - last_note > 1.0
                     and (last_seen is None or abs(metric - last_seen) > Decimal("0.005"))
                 ):
-                    # На частом опросе лог захлебнётся — пишем не чаще раза в секунду.
+                    # На частом опросе лог захлебнётся — в интерфейс пишем не
+                    # чаще раза в секунду, а на диск — раз в минуту. Строки
+                    # «ждём» от одной задачи съедали весь trade.log за сутки, и
+                    # 23.09.2026 запись о входе по 龙虾USDT уже была стёрта
+                    # ротацией, когда понадобился разбор
+                    persist = time.time() - last_saved >= WAIT_LOG_PERSIST_SEC
                     job.note(
                         f"ждём: {label} {metric:.4f}% "
                         f"(нетто {metric_net:.4f}%) < "
                         f"триггера {cfg.trigger_spread_pct}%"
-                        + (f"; {self._describe_books(quote)}{self._flush_marks()}" if self._marks else "")
+                        + (f"; {self._describe_books(quote)}{self._flush_marks()}" if self._marks else ""),
+                        persist=persist,
                     )
                     last_note = time.time()
+                    if persist:
+                        last_saved = last_note
                 last_seen = metric
 
             await self._sleep(pause)
@@ -854,7 +867,7 @@ class SpreadExecutor:
                     f"{order.order_id} — в отчёте расчётная цена"
                 )
 
-        residual, buy_adj, sell_adj = await self._rebalance(long_ad, short_ad, buy, sell, step)
+        residual, buy_adj, sell_adj, fix_price = await self._rebalance(long_ad, short_ad, buy, sell, step)
 
         return PartFill(
             index=index,
@@ -862,9 +875,9 @@ class SpreadExecutor:
             direction=side.direction,
             long_exchange=side.long_exchange,
             short_exchange=side.short_exchange,
-            buy_price=buy.avg_price or side.buy_price,
+            buy_price=self._leg_price(buy, buy_adj, fix_price, side.buy_price),
             buy_qty=buy.filled_qty + buy_adj,
-            sell_price=sell.avg_price or side.sell_price,
+            sell_price=self._leg_price(sell, sell_adj, fix_price, side.sell_price),
             sell_qty=sell.filled_qty + sell_adj,
             spread_pct=side.spread_pct,
             residual_delta=residual,
@@ -923,7 +936,7 @@ class SpreadExecutor:
             )
             second = empty
         buy, sell = (first, second) if first_is_long else (second, first)
-        residual, buy_adj, sell_adj = await self._rebalance(long_ad, short_ad, buy, sell, step)
+        residual, buy_adj, sell_adj, fix_price = await self._rebalance(long_ad, short_ad, buy, sell, step)
 
         return PartFill(
             index=index,
@@ -931,9 +944,9 @@ class SpreadExecutor:
             direction=side.direction,
             long_exchange=side.long_exchange,
             short_exchange=side.short_exchange,
-            buy_price=buy.avg_price or side.buy_price,
+            buy_price=self._leg_price(buy, buy_adj, fix_price, side.buy_price),
             buy_qty=buy.filled_qty + buy_adj,
-            sell_price=sell.avg_price or side.sell_price,
+            sell_price=self._leg_price(sell, sell_adj, fix_price, side.sell_price),
             sell_qty=sell.filled_qty + sell_adj,
             spread_pct=side.spread_pct,
             residual_delta=residual,
@@ -1033,6 +1046,25 @@ class SpreadExecutor:
                 f"{fix.filled_qty} из {order.filled_qty}"
             )
 
+    def _leg_price(self, order: Order, adjustment: Decimal, fix_price: Decimal, quote: Decimal) -> Decimal:
+        """Фактическая цена ноги порции с учётом компенсации.
+
+        Дозакрытие (поправка > 0) — средневзвешенная по ордеру и добору. Срез на
+        входе (поправка < 0) — чистая стоимость оставшегося объёма. Котировка —
+        только если биржа не отдала ни одной цены, и это пишется в журнал.
+        """
+        base_qty, base_px = order.filled_qty, order.avg_price
+        if adjustment != 0 and fix_price > 0:
+            total = base_qty + adjustment
+            if total > 0:
+                return (base_qty * base_px + adjustment * fix_price) / total
+            return base_px or fix_price
+        if base_px > 0:
+            return base_px
+        if base_qty > 0 or adjustment != 0:
+            self.job.note(f"!! {order.exchange}: цены исполнения нет — в журнале котировка {quote}")
+        return quote
+
     async def _rebalance(
         self,
         long_ad: ExchangeAdapter,
@@ -1040,16 +1072,19 @@ class SpreadExecutor:
         buy: Order,
         sell: Order,
         step: Decimal,
-    ) -> tuple[Decimal, Decimal, Decimal]:
+    ) -> tuple[Decimal, Decimal, Decimal, Decimal]:
         """Устраняет перекос между ногами порции.
 
         Возвращает (оставшийся перекос, поправку к купленному, поправку к
-        проданному). Поправки — фактически исполненный объём компенсации: на
-        входе срезанное вычитается из учёта, на выходе дозакрытое прибавляется.
+        проданному, цену исполнения компенсации). Поправки — фактически
+        исполненный объём компенсации: на входе срезанное вычитается из учёта,
+        на выходе дозакрытое прибавляется. Цена нужна, чтобы порция записала
+        фактическую цену ноги, а не котировку: 23.09.2026 выход по 龙虾USDT
+        записался «по 0.1994», хотя дозакрыт рынком по 0.20064.
         """
         delta = buy.filled_qty - sell.filled_qty
         if abs(delta) < step:
-            return delta, ZERO, ZERO
+            return delta, ZERO, ZERO, ZERO
 
         if not self.cfg.reduce_only:
             # Вход: одна нога набрала больше — срезаем лишнее с неё.
@@ -1072,14 +1107,14 @@ class SpreadExecutor:
             self.job.note(
                 f"перекос {excess} на {adapter.name} меньше минимального ордера — оставляем"
             )
-            return delta, ZERO, ZERO
+            return delta, ZERO, ZERO, ZERO
 
         try:
             fix = await self._submit(adapter, side, want, role="f", type="MARKET", reduce_only=True)
         except ExchangeError as exc:
             self._trouble = True
             self.job.note(f"!! перекос {excess} на {adapter.name} не устранён: {exc}")
-            return delta, ZERO, ZERO
+            return delta, ZERO, ZERO, ZERO
 
         # Считаем исполненное, а не запрошенное: биржа могла залить меньше
         done = min(fix.filled_qty, want)
@@ -1094,8 +1129,9 @@ class SpreadExecutor:
             )
         else:
             action = "дозакрыт" if self.cfg.reduce_only else "срезан"
-            self.job.note(f"перекос {done} {action} на {adapter.name}")
-        return residual, buy_adj, sell_adj
+            price_note = f" по {fix.avg_price}" if fix.avg_price > 0 else ""
+            self.job.note(f"перекос {done} {action} на {adapter.name}{price_note}")
+        return residual, buy_adj, sell_adj, fix.avg_price
 
     # --- сверка по позициям ---
 

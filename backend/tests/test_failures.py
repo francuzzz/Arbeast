@@ -474,3 +474,48 @@ async def test_settle_needs_a_baseline_before_any_order(monkeypatch):
     assert job.status is JobStatus.FAILED
     assert a.orders == [] and b.orders == []
     assert "до задачи не получены" in (job.error or "")
+
+
+# --- цена ноги с учётом компенсации ---
+
+
+async def test_close_records_the_market_price_of_the_top_up_not_the_quote(monkeypatch):
+    """龙虾USDT 23.09.2026: IOC на Binance не исполнился, остаток дозакрыт рынком
+    по 0.20064, а в журнал попала котировка 0.1994 — и выход выглядел
+    прибыльнее, чем был."""
+    from app import executor
+
+    monkeypatch.setattr(executor, "SETTLE_DELAY_SEC", 0)
+    a, b = pair(a={"fill_script": [D("0")]}, a_pos="-1", b_pos="1")
+    real_place = a.place_order
+
+    async def market_moves(symbol, side, qty, type="LIMIT", **kw):
+        if type == "MARKET":
+            a.price = D("101.5")      # пока IOC промахивался, цена ушла
+        return await real_place(symbol, side, qty, type=type, **kw)
+
+    monkeypatch.setattr(a, "place_order", market_moves)
+    job = await run(entry(reduce_only=True, trigger_spread_pct=D("-1000"), total_qty=D("1"), part_qty=D("1")))
+
+    assert (a.open_position_qty, b.open_position_qty) == (D("0"), D("0"))
+    [fill] = job.fills
+    assert fill.buy_qty == D("1")
+    assert fill.buy_price == D("101.5"), "в порции цена добора, а не котировка"
+    assert any("дозакрыт на binance по 101.5" in line for line in job.log)
+
+
+def test_leg_price_blends_order_and_compensation():
+    from app.exchanges.base import Order
+    from app.executor import SpreadExecutor, SpreadJob
+
+    ex = SpreadExecutor(SpreadJob(id="p", config=entry()))
+
+    def order(filled, px):
+        return Order("binance", "BTCUSDT", "1", "", "BUY", "LIMIT", "FILLED", D(px), D(filled), D(filled), D(px))
+
+    # Дозакрытие: 60 по 100 и добор 40 по 101 — средневзвешенная
+    assert ex._leg_price(order("60", "100"), D("40"), D("101"), D("99")) == D("100.4")
+    # Срез на входе: купили 100 по 100, лишние 40 продали по 99 — чистая стоимость 60
+    assert ex._leg_price(order("100", "100"), D("-40"), D("99"), D("98")) == (D("10000") - D("3960")) / 60
+    # Без компенсации — цена ордера
+    assert ex._leg_price(order("1", "100"), D("0"), D("0"), D("98")) == D("100")
