@@ -23,6 +23,10 @@ x-logging: &logging
 
 x-backend: &backend
   logging: *logging
+  # Один образ на оба экземпляра: раньше backend-a и backend-b собирались
+  # отдельными образами с одинаковым содержимым и при распаковке занимали
+  # диск дважды — 23.09.2026 сборка упала на «no space left on device»
+  image: arbeast-backend:${ARBEAST_REVISION:-dev}
   build:
     context: ./backend
     args:

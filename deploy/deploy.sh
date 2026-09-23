@@ -127,6 +127,16 @@ RUNNING="$($COMPOSE ps --status running --format '{{.Service}}' | tr '\n' ' ')"
 # именно выложенный код
 export ARBEAST_REVISION="$(cat REVISION)"
 
+# Сборке нужно место под новые слои. Диск на машине 6.7 ГБ, и 23.09.2026
+# сборка упала на «no space left on device» — перед ней освобождаем кэш, если
+# места мало. Работающие образы это не трогает
+FREE_DISK_MB="$(df -Pm / | awk 'NR==2 {print $4}')"
+if [ "$FREE_DISK_MB" -lt 800 ]; then
+  echo "== на диске свободно ${FREE_DISK_MB} МБ — чищу кэш сборки перед сборкой"
+  docker builder prune -af >/dev/null 2>&1 || true
+  docker image prune -f >/dev/null 2>&1 || true
+fi
+
 echo "== сборка"
 # Вывод сборки — целиком в файл. Раньше он фильтровался до «Built|rror», а
 # сборка с ошибкой (ERROR заглавными) проходила молча: 22.09.2026 прод
