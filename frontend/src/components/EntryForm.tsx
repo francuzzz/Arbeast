@@ -11,6 +11,7 @@ import {
   type SpreadDirection,
   type SpreadPosition,
   type SpreadQuote,
+  type SpreadSide,
 } from "../lib/api";
 import { n, pct, signColor, decimalInput, exLabel, defaultFirstLeg } from "../lib/format";
 
@@ -95,7 +96,21 @@ export function EntryForm({
       : farmPlan.longExchange === exchangeB && farmPlan.shortExchange === exchangeA
         ? "B_LONG_A_SHORT"
         : null;
-  const planSide = planDirection ? quote?.sides.find((s) => s.direction === planDirection) ?? null : null;
+  // Направление входа без плана фарма. По умолчанию — сторона, в которую
+  // платит фандинг: без явного направления исполнитель брал сторону, выгодную
+  // по спреду сейчас, и позиция могла платить фандинг вместо того, чтобы
+  // получать. «best» — прежнее поведение, по спреду.
+  const [dirChoice, setDirChoice] = useState<"funding" | "best" | SpreadDirection>("funding");
+  useEffect(() => setDirChoice("funding"), [symbol, exchangeA, exchangeB]);
+  const fundingSide =
+    quote?.sides.reduce<SpreadSide | null>(
+      (best, x) => (best === null || parseFloat(x.funding24hPct) > parseFloat(best.funding24hPct) ? x : best),
+      null
+    ) ?? null;
+  const chosenDirection: SpreadDirection | null =
+    planDirection ??
+    (dirChoice === "best" ? null : dirChoice === "funding" ? fundingSide?.direction ?? null : dirChoice);
+  const planSide = chosenDirection ? quote?.sides.find((s) => s.direction === chosenDirection) ?? null : null;
 
   const feeHint = planSide ?? quote?.best;
   const netAtTrigger = feeHint ? Number(triggerPct) - Number(feeHint.feePct) : null;
@@ -146,7 +161,7 @@ export function EntryForm({
         partQty,
         triggerSpreadPct: triggerPct,
         // На закрытии направление определяет позиция, а не план
-        direction: mode === "open" ? planDirection : null,
+        direction: mode === "open" ? chosenDirection : null,
         intervalSec: Number(intervalSec) || 0,
         orderStyle,
         firstLeg: orderStyle === "MAKER" ? null : firstLeg,
@@ -328,6 +343,45 @@ export function EntryForm({
           </div>
         </div>
 
+        {mode === "open" && !planDirection && quote && (
+          <div>
+            <label className="text-[11px] text-text-faint uppercase tracking-wide">Направление</label>
+            <div className="grid grid-cols-2 gap-1.5 mt-1 text-xs">
+              {quote.sides.map((x) => {
+                const on = chosenDirection === x.direction;
+                const fund = parseFloat(x.funding24hPct);
+                return (
+                  <button
+                    key={x.direction}
+                    onClick={() => setDirChoice(x.direction)}
+                    className={`rounded border px-2 py-1.5 text-left ${
+                      on ? "border-accent text-accent bg-accent/10" : "border-bg-border text-text-dim hover:border-text-faint"
+                    }`}
+                  >
+                    <div>
+                      шорт {exLabel(x.shortExchange)} / лонг {exLabel(x.longExchange)}
+                    </div>
+                    <div className="text-[10px] num">
+                      <span className={signColor(fund)}>фандинг {pct(fund, 3)}/сут</span>
+                      <span className="text-text-faint"> · спред {pct(x.spreadPct, 3)}</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              onClick={() => setDirChoice(dirChoice === "best" ? "funding" : "best")}
+              className="text-[11px] text-text-faint hover:text-text-dim mt-1"
+            >
+              {dirChoice === "best"
+                ? "сейчас: любая сторона, где спред дорастёт до триггера — вернуть «по фандингу»"
+                : dirChoice === "funding"
+                  ? "выбрана сторона, в которую платит фандинг · входить в любую по спреду"
+                  : "входить в любую сторону по спреду"}
+            </button>
+          </div>
+        )}
+
         <div>
           <div className="flex items-center justify-between">
             <label className="text-[11px] text-text-faint uppercase tracking-wide">Триггер спреда</label>
@@ -358,11 +412,10 @@ export function EntryForm({
               </button>
             ))}
           </div>
-          {feeHint && (
-            <p className="text-[11px] text-text-faint mt-1">
-              комиссия круга сейчас {Number(feeHint.feePct).toFixed(3)}% — триггер ниже неё
-              будет убыточным даже при мгновенном закрытии
-            </p>
+          {mode === "open" ? (
+            <OpenTriggerAdvice side={planSide ?? quote?.best ?? null} trigger={triggerPct} anySide={!chosenDirection} />
+          ) : (
+            <CloseTriggerAdvice position={position} trigger={triggerPct} feePct={feeHint?.feePct ?? null} />
           )}
         </div>
 
@@ -559,4 +612,142 @@ function TabButton({ active, onClick, label }: { active: boolean; onClick: () =>
       {label}
     </button>
   );
+}
+
+// Больше этого срока окупаемость фандингом — уже не фарм, а ставка на спред
+const PAYBACK_WARN_DAYS = 14;
+// Триггер выше текущего спреда больше чем на столько — может не дождаться
+const FAR_TRIGGER_PP = 1;
+
+type Tone = "info" | "warn" | "bad";
+
+function Advice({ lines }: { lines: { tone: Tone; text: React.ReactNode }[] }) {
+  return (
+    <div className="mt-1.5 space-y-1 text-[11px] leading-relaxed">
+      {lines.map((l, i) => (
+        <div key={i} className="flex gap-1.5">
+          {l.tone !== "info" && (
+            <span className={l.tone === "bad" ? "text-down" : "text-accent"} aria-hidden>
+              ▲
+            </span>
+          )}
+          <span className={l.tone === "info" ? "text-text-faint" : "text-text"}>{l.text}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const fmt = (x: number, d = 3) => `${x >= 0 ? "+" : ""}${x.toFixed(d)}%`;
+
+/** Вход: что значит знак триггера для выбранной стороны и чем он кончится.
+ *
+ * Триггер открытия — спред цен в эту сторону в момент входа: «+» — продаём
+ * дороже, чем покупаем, «−» — платим за вход. Круг по такому триггеру — он
+ * минус комиссии и выход; минус круга отбивает фандинг за столько-то дней. */
+function OpenTriggerAdvice({ side, trigger, anySide }: { side: SpreadSide | null; trigger: string; anySide: boolean }) {
+  const t = parseFloat(trigger);
+  if (!side || !Number.isFinite(t)) return null;
+  const now = parseFloat(side.spreadPct);
+  const fee = parseFloat(side.feePct);
+  const exit = parseFloat(side.exitCostPct);
+  const fund = parseFloat(side.funding24hPct);
+  const round = t - fee - exit;
+  const payback = round < 0 && fund > 0 ? -round / fund : null;
+  const lines: { tone: Tone; text: React.ReactNode }[] = [];
+
+  lines.push({
+    tone: "info",
+    text: (
+      <>
+        {anySide ? "Лучшая сторона сейчас" : `Шорт ${exLabel(side.shortExchange)} / лонг ${exLabel(side.longExchange)}`}: спред{" "}
+        <b className="num">{fmt(now)}</b>. «+» — продаёте дороже, чем покупаете; «−» — платите за вход.{" "}
+        {t <= now
+          ? "Триггер уже достигнут — войдёт сразу."
+          : `Войдёт, когда спред вырастет ещё на ${(t - now).toFixed(3)} п.п.`}
+      </>
+    ),
+  });
+  lines.push({
+    tone: "info",
+    text: (
+      <>
+        При входе по {fmt(t)} за круг <b className={`num ${signColor(round)}`}>{fmt(round)}</b> (комиссии{" "}
+        {fee.toFixed(3)}%, выход {exit.toFixed(3)}%)
+        {round >= 0
+          ? " — в плюсе и без фандинга"
+          : payback !== null
+            ? `, фандинг ${fmt(fund)}/сут окупит за ${payback < 1 ? `${(payback * 24).toFixed(0)} ч` : `${payback.toFixed(1)} сут`}`
+            : ""}
+      </>
+    ),
+  });
+
+  if (fund < 0) {
+    lines.push({
+      tone: "bad",
+      text: `В эту сторону фандинг платите вы: ${fmt(fund)}/сут. Для фарма нужна обратная сторона.`,
+    });
+  }
+  if (round < 0 && fund <= 0) {
+    lines.push({ tone: "bad", text: `Круг по этому триггеру в минусе (${fmt(round)}), и фандинг его не вернёт.` });
+  } else if (payback !== null && payback > PAYBACK_WARN_DAYS) {
+    lines.push({
+      tone: "warn",
+      text: `Окупаемость ${payback.toFixed(0)} сут — больше двух недель. Поднимите триггер или выберите пару с фандингом выше.`,
+    });
+  }
+  if (t - now > FAR_TRIGGER_PP) {
+    lines.push({
+      tone: "warn",
+      text: `Триггер на ${(t - now).toFixed(2)} п.п. выше текущего спреда — может не дождаться. Для фарма обычно ставят около ${fmt(now, 2)} или ниже.`,
+    });
+  }
+  return <Advice lines={lines} />;
+}
+
+/** Закрытие: триггер — спред за круг, то есть спред входа позиции плюс спред
+ * выхода сейчас. «+» — закрыть с прибылью по цене, «−» — готовность закрыть
+ * с потерей на цене (её может покрыть набранный фандинг). */
+function CloseTriggerAdvice({
+  position,
+  trigger,
+  feePct,
+}: {
+  position: SpreadPosition | null;
+  trigger: string;
+  feePct: string | null;
+}) {
+  const t = parseFloat(trigger);
+  if (!Number.isFinite(t)) return null;
+  if (!position?.isOpen) {
+    return <Advice lines={[{ tone: "bad", text: "Открытой позиции по этой паре бирж нет — закрывать нечего." }]} />;
+  }
+  const entry = parseFloat(position.entrySpreadPct);
+  const exitNow = parseFloat(position.exitSpreadPct);
+  const roundNow = entry + exitNow;
+  const fee = feePct !== null ? parseFloat(feePct) : null;
+  const lines: { tone: Tone; text: React.ReactNode }[] = [
+    {
+      tone: "info",
+      text: (
+        <>
+          Триггер закрытия — спред <b>за круг</b>: вход позиции <b className="num">{fmt(entry)}</b> плюс выход сейчас{" "}
+          <b className="num">{fmt(exitNow)}</b> = <b className={`num ${signColor(roundNow)}`}>{fmt(roundNow)}</b>. «+» —
+          закрыть с прибылью по цене, «−» — готовы отдать на цене (фандинг набран отдельно).{" "}
+          {t <= roundNow ? "Триггер уже достигнут — закроет сразу." : `Закроет, когда круг вырастет ещё на ${(t - roundNow).toFixed(3)} п.п.`}
+        </>
+      ),
+    },
+  ];
+  if (fee !== null && t <= roundNow && roundNow - fee < 0) {
+    lines.push({
+      tone: "warn",
+      text: `Закроет сразу, и с комиссиями круг выйдет ${fmt(roundNow - fee)} на цене. Если это не намеренно — поднимите триггер.`,
+    });
+  }
+  if (t - roundNow > FAR_TRIGGER_PP) {
+    lines.push({ tone: "warn", text: `Триггер на ${(t - roundNow).toFixed(2)} п.п. выше круга сейчас — может не дождаться.` });
+  }
+  return <Advice lines={lines} />;
 }
