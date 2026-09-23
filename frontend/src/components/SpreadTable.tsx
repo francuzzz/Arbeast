@@ -61,17 +61,49 @@ export function SpreadTable({ quote }: { quote: SpreadQuote | null }) {
         </div>
       ))}
 
-      <div className="flex items-center justify-between px-3 py-1.5 text-xs bg-bg-raised/50 text-text-dim">
+      <div className="flex items-center justify-between gap-4 flex-wrap px-3 py-1.5 text-xs bg-bg-raised/50 text-text-dim">
         <span>
           комиссия круга <span className="num text-text">{pct(best.feePct, 2)}</span>
           {best.feesEstimated && <span className="text-accent ml-1">оценка</span>}
         </span>
+        <BundleFunding legs={legs} spreadLong={best.longExchange} />
         <span>
           след. фандинг через{" "}
           <span className="num text-text">{countdown(legs[0].funding.nextFundingTime)}</span>
         </span>
       </div>
     </div>
+  );
+}
+
+/** Фандинг связки: шорт там, где ставка за сутки выше, лонг — где ниже.
+ *
+ * Ставки ног в таблице — по отдельности, и доход связки приходилось вычитать
+ * в уме, да ещё приводя 4-часовые выплаты к 8-часовым. Здесь разница уже за
+ * сутки: шорт получает свою ставку, лонг платит свою. Доля — от номинала
+ * одной ноги, как у ставок бирж. */
+function BundleFunding({ legs, spreadLong }: { legs: SpreadQuote["legs"]["a"][]; spreadLong: string }) {
+  const [a, b] = legs;
+  const ra = parseFloat(a.funding.rate24hPct);
+  const rb = parseFloat(b.funding.rate24hPct);
+  if (!Number.isFinite(ra) || !Number.isFinite(rb)) return null;
+  const [short, long] = ra >= rb ? [a, b] : [b, a];
+  const day = Math.max(ra, rb) - Math.min(ra, rb);
+  const apr = day * 365;
+  // Спред сейчас выгоден в ту же сторону, что и фандинг, или в обратную
+  const against = long.exchange !== spreadLong;
+  return (
+    <span title="шорт получает свою ставку, лонг платит свою; за сутки и в годовых, от номинала одной ноги">
+      фандинг связки: шорт {exLabel(short.exchange)} / лонг {exLabel(long.exchange)}{" "}
+      <span className={`num ${signColor(day)}`}>{pct(day, 3)}</span>
+      <span className="text-text-faint">/сут</span>{" "}
+      <span className={`num ${signColor(apr)}`}>apr {n(String(apr), 1)}%</span>
+      {against && day > 0 && (
+        <span className="text-accent ml-1.5" title="по спреду сейчас выгоднее войти в обратную сторону">
+          · спред против
+        </span>
+      )}
+    </span>
   );
 }
 
