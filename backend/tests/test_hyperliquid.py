@@ -227,3 +227,37 @@ async def test_info_timeout_is_not_an_unknown_order_outcome():
     with pytest.raises(ExchangeError) as err:
         await hl.bulk_tickers()
     assert not isinstance(err.value, OutcomeUnknown)
+
+
+async def test_background_history_waits_when_its_budget_is_spent_but_the_book_does_not():
+    """24.09.2026: догрузка свечей и истории фандинга вышла за 1200 в минуту,
+    биржа ответила 429, и на паузу встали все запросы, включая ордера. Фоновая
+    история теперь ждёт в своём бюджете, а стакан проходит."""
+    import asyncio
+    import time as _time
+
+    from app.exchanges import hyperliquid as hlmod
+
+    def handler(path, body):
+        if body["type"] == "l2Book":
+            return 200, {"coin": "BTC", "levels": [[{"px": "1", "sz": "1", "n": 1}], [{"px": "2", "sz": "1", "n": 1}]]}
+        if body["type"] == "candleSnapshot":
+            return 200, []
+        return info()(path, body)
+
+    hl, seen = adapter(handler)
+    await hl._contexts(force=True)
+    hl._spent.append((_time.monotonic(), hlmod.BACKGROUND_WEIGHT_PER_MIN))
+
+    book = await asyncio.wait_for(hl.order_book("BTCUSDT", 1), timeout=1)
+    assert book.best_bid == 1
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(hl.closes_15m("BTCUSDT", 0), timeout=0.5)
+    assert not any(b["type"] == "candleSnapshot" for _, b in seen), "фоновый запрос не должен был уйти"
+
+
+def test_weight_counts_rows_like_the_exchange():
+    from app.exchanges import hyperliquid as hlmod
+
+    assert hlmod.PER_ITEM["candleSnapshot"] == 60 and hlmod.PER_ITEM["fundingHistory"] == 20
+    assert "l2Book" in hlmod.LIGHT_TYPES and "candleSnapshot" in hlmod.BACKGROUND_TYPES

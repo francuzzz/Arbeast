@@ -40,6 +40,7 @@ import asyncio
 import hashlib
 import json
 import time
+from collections import deque
 from dataclasses import replace
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import Any
@@ -74,9 +75,27 @@ TESTNET = "https://api.hyperliquid-testnet.xyz"
 BASE_FEES = (Decimal("0.00015"), Decimal("0.00045"))
 FEES_TTL_SEC = 3600.0
 META_TTL_SEC = 600.0
-# Контексты монет (фандинг, марк) — один запрос на 70 КБ; котировка и фандинг
-# часто спрашиваются подряд
-CTX_TTL_SEC = 3.0
+# Контексты монет (фандинг, марк) — один запрос на 70 КБ и 20 единиц веса;
+# сканер, анализатор и котировки спрашивают их постоянно
+CTX_TTL_SEC = 5.0
+
+# Вес запросов. Hyperliquid даёт 1200 в минуту на IP и заголовка с
+# израсходованным весом не присылает — общий предохранитель узнавал о
+# превышении только по 429 и ставил на паузу все запросы, включая ордера
+# (24.09.2026: догрузка свечей и истории фандинга вместе с анализатором
+# вышла за лимит). Поэтому вес считается здесь, по правилам биржи.
+WEIGHT_WINDOW_SEC = 60.0
+# Фоновая история не тратит больше этого в минуту, остальное — больше;
+# до 1200 остаётся запас
+BACKGROUND_WEIGHT_PER_MIN = 600
+FOREGROUND_WEIGHT_PER_MIN = 1000
+LIGHT_TYPES = frozenset({"l2Book", "allMids", "clearinghouseState", "orderStatus", "spotClearinghouseState",
+                         "exchangeStatus"})
+BACKGROUND_TYPES = frozenset({"candleSnapshot", "fundingHistory", "userFunding", "userFillsByTime",
+                              "userNonFundingLedgerUpdates"})
+# Сверх базового веса: +1 за столько строк ответа
+PER_ITEM = {"candleSnapshot": 60, "fundingHistory": 20, "userFunding": 20, "userFillsByTime": 20,
+            "userFills": 20, "userNonFundingLedgerUpdates": 20}
 # Рыночный ордер — IOC на столько дальше лучшей цены, как в SDK
 MARKET_SLIPPAGE = Decimal("0.05")
 # Минимальный номинал ордера на Hyperliquid
@@ -173,6 +192,8 @@ class HyperliquidFutures(RestAdapter):
         self._fees: tuple[float, Fees] | None = None
         self._last_nonce = 0
         self._nonce_lock = asyncio.Lock()
+        # (время, вес) запросов за последнюю минуту
+        self._spent: deque[tuple[float, int]] = deque()
 
     # --- транспорт ---
 
@@ -200,8 +221,33 @@ class HyperliquidFutures(RestAdapter):
             raise ExchangeError(self.name, message, resp.status_code)
         return data
 
+    def weight_last_min(self) -> int:
+        now = time.monotonic()
+        while self._spent and now - self._spent[0][0] > WEIGHT_WINDOW_SEC:
+            self._spent.popleft()
+        return sum(w for _, w in self._spent)
+
+    async def _reserve(self, weight: int, background: bool) -> None:
+        """Дождаться, пока запрос влезет в бюджет веса за минуту."""
+        limit = BACKGROUND_WEIGHT_PER_MIN if background else FOREGROUND_WEIGHT_PER_MIN
+        while True:
+            used = self.weight_last_min()
+            if used + weight <= limit or not self._spent:
+                self._spent.append((time.monotonic(), weight))
+                return
+            # Ждём, пока из окна выйдет самый старый запрос
+            wait = WEIGHT_WINDOW_SEC - (time.monotonic() - self._spent[0][0])
+            await asyncio.sleep(max(0.2, min(wait, 5.0)))
+
     async def _info(self, body: dict[str, Any]) -> Any:
-        return await self._post("/info", body)
+        kind = body.get("type", "")
+        await self._reserve(2 if kind in LIGHT_TYPES else 20, background=kind in BACKGROUND_TYPES)
+        data = await self._post("/info", body)
+        per_item = PER_ITEM.get(kind)
+        if per_item and isinstance(data, list) and len(data) >= per_item:
+            # Доплата за строки ответа — её тоже считает биржа
+            self._spent.append((time.monotonic(), len(data) // per_item))
+        return data
 
     async def _nonce(self) -> int:
         """Nonce строго растёт: два ордера в одну миллисекунду иначе совпали бы."""
@@ -321,7 +367,7 @@ class HyperliquidFutures(RestAdapter):
         )
 
     async def bulk_tickers(self) -> dict[str, dict[str, Any]]:
-        ctxs = await self._contexts(force=True)
+        ctxs = await self._contexts()
         out: dict[str, dict[str, Any]] = {}
         for item, ctx in zip(self._meta, ctxs):
             if item.get("isDelisted"):
