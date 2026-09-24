@@ -23,7 +23,7 @@ import { DEFAULT_MIN_VOLUME_K, volumeFloorUsd } from "../lib/universe";
  * Цвет — от красного «нет» до зелёного «входить».
  */
 
-const EXCHANGES = ["binance", "aster", "bybit", "gate"];
+const EXCHANGES = ["binance", "aster", "bybit", "gate", "hyperliquid"];
 const C = { grid: "#22262e", axis: "#5c6470", zero: "#8b93a1", line: "#f0b90b", band: "#8b93a1" };
 
 const VERDICT: Record<BasisVerdict, { label: string; hint: string }> = {

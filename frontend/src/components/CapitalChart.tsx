@@ -22,6 +22,7 @@ const VENUE_COLOR: Record<string, string> = {
   aster: "#d95926",
   bybit: "#199e70",
   gate: "#c98500",
+  hyperliquid: "#d55181",
 };
 const C = { grid: "#22262e", axis: "#5c6470", surface: "#131519" };
 

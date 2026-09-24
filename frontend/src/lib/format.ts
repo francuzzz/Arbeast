@@ -83,6 +83,7 @@ const EXCHANGE_LABELS: Record<string, string> = {
   aster: "Aster",
   bybit: "Bybit",
   gate: "Gate",
+  hyperliquid: "Hyperliquid",
 };
 
 export function exLabel(ex: string): string {
@@ -91,7 +92,7 @@ export function exLabel(ex: string): string {
 
 // Ликвидность площадок: чем выше число, тем тоньше стакан и тем чаще на нём
 // промахивается IOC.
-const THINNESS: Record<string, number> = { binance: 0, bybit: 1, gate: 2, aster: 3 };
+const THINNESS: Record<string, number> = { binance: 0, bybit: 1, hyperliquid: 1, gate: 2, aster: 3 };
 
 // Какую ногу ставить первой по умолчанию: ту, что тоньше. Промах первой ноги
 // ничего не стоит, а при постановке разом промах тонкой оставлял исполненную

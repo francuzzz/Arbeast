@@ -51,6 +51,13 @@ class Settings(BaseSettings):
     gate_api_secret: str = ""
     gate_mainnet_api_key: str = ""
     gate_mainnet_api_secret: str = ""
+    # Hyperliquid: адрес счёта (основного кошелька) и приватный ключ API-кошелька
+    # (agent wallet), которому счёт выдал право торговать. Выводить средства
+    # агент не может
+    hyperliquid_address: str = ""
+    hyperliquid_private_key: str = ""
+    hyperliquid_mainnet_address: str = ""
+    hyperliquid_mainnet_private_key: str = ""
 
     # Общий секрет для доступа к API. Пусто — API отвечает только запросам с
     # этой же машины (127.0.0.1): торговые ручки не должны оказаться открытыми

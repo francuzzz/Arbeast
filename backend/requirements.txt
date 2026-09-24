@@ -6,3 +6,5 @@ pydantic-settings==2.7.0
 python-dotenv==1.0.1
 eth-account==0.13.4
 websockets==14.1
+# Hyperliquid: действие ордера перед подписью упаковывается в msgpack
+msgpack==1.1.0

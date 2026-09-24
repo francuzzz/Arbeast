@@ -45,6 +45,9 @@ INFO_PATH = "/fapi/v1/fundingInfo"
 HISTORY_DAYS = 90
 # Пауза между запросами: около 85 в минуту, заметно ниже 500 за 5 минут Binance
 REQUEST_PAUSE_SEC = 0.7
+# Hyperliquid считает вес: история фандинга по монете стоит 20 и больше при
+# лимите 1200 в минуту
+REQUEST_PAUSE_BY_EXCHANGE = {"hyperliquid": 4.0}
 CYCLE_SEC = 600.0
 # Выплата появляется в истории не мгновенно — даём ей минуту
 FRESH_GRACE_MS = 60_000
@@ -327,7 +330,7 @@ class FundingCollector:
                     self._checked[(network, exchange, symbol)] = time.time()
                     store.extend(exchange, symbol, rows)
                     st.pairs_ready = self._ready(store, pairs)
-                    await asyncio.sleep(REQUEST_PAUSE_SEC)
+                    await asyncio.sleep(REQUEST_PAUSE_BY_EXCHANGE.get(exchange, REQUEST_PAUSE_SEC))
 
             # У каждой биржи свои лимиты — качаем их одновременно
             await asyncio.gather(*(one_exchange(ex) for ex in self.exchanges))

@@ -55,6 +55,15 @@ def _build(name: str) -> ExchangeAdapter:
             api_key=s.gate_mainnet_api_key if mainnet else s.gate_api_key,
             api_secret=s.gate_mainnet_api_secret if mainnet else s.gate_api_secret,
         )
+    if name == "hyperliquid":
+        from .hyperliquid import HyperliquidFutures
+
+        return HyperliquidFutures(
+            testnet=not mainnet,
+            timeout=s.http_timeout,
+            address=s.hyperliquid_mainnet_address if mainnet else s.hyperliquid_address,
+            private_key=s.hyperliquid_mainnet_private_key if mainnet else s.hyperliquid_private_key,
+        )
     raise ExchangeError(name, "неизвестная биржа")
 
 
@@ -87,7 +96,7 @@ def get_stream(name: str) -> MarketStream | None:
 
 
 def list_adapters() -> list[str]:
-    return ["binance", "aster", "bybit", "gate"]
+    return ["binance", "aster", "bybit", "gate", "hyperliquid"]
 
 
 async def close_all() -> None:
