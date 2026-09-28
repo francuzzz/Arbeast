@@ -38,6 +38,8 @@ from .portfolio_market import KINDS, TAKER_FEES, VENUES, PortfolioMarket, symbol
 
 ZERO = Decimal(0)
 DAY_SEC = 86_400
+# С какого срока показывать APR позиции
+MIN_APR_DAYS = 1.0
 MS = 1000
 
 
@@ -235,7 +237,9 @@ class Result:
 
     @property
     def apr_pct(self) -> Decimal | None:
-        if self.margin <= 0 or self.days <= 0:
+        # Меньше суток — не показываем: итог за час, растянутый на год, давал
+        # «+2475%» у только что внесённой позиции
+        if self.margin <= 0 or self.days < MIN_APR_DAYS:
             return None
         return self.profit / self.margin * Decimal(365) / Decimal(str(self.days)) * 100
 

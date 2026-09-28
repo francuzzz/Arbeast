@@ -212,9 +212,9 @@ function Card({ p, onEdit, onChanged }: { p: PortfolioPosition; onEdit: () => vo
               className={`rounded-lg px-3 py-1.5 text-center ${
                 apr === null ? "bg-bg-raised" : apr >= 0 ? "bg-up/15 text-up" : "bg-down/15 text-down"
               }`}
-              title="итог к марже, растянутый на год"
+              title={apr === null ? "позиции меньше суток — APR ещё не показателен" : "итог к марже, растянутый на год"}
             >
-              <div className="text-lg font-semibold num leading-tight">{pctS(apr, 1)}</div>
+              <div className="text-lg font-semibold num leading-tight">{apr === null ? "—" : pctS(apr, 1)}</div>
               <div className="text-[10px] uppercase opacity-80">APR</div>
             </div>
           </div>
@@ -462,13 +462,18 @@ function Editor({ initial, onDone }: { initial: PortfolioPosition | null; onDone
             </div>
           </div>
         ))}
-        <input
-          type="datetime-local"
-          value={openedAt}
-          onChange={(e) => setOpenedAt(e.target.value)}
-          className="rounded-full bg-bg-raised border border-bg-border px-3 py-1.5 text-sm"
-          title="время входа: с него считается фандинг и стейкинг"
-        />
+        {/* Время входа — от него считаются фандинг, стейкинг и APR. По умолчанию
+            «сейчас», и позиция 43-дневной давности вносилась часовой */}
+        <label className="flex items-center gap-2 rounded-full bg-bg-raised border border-accent/50 pl-3 pr-1 py-0.5">
+          <span className="text-[10px] uppercase text-accent">вход</span>
+          <input
+            type="datetime-local"
+            value={openedAt}
+            onChange={(e) => setOpenedAt(e.target.value)}
+            className="bg-transparent px-1 py-1 text-sm"
+            title="время входа: с него считаются фандинг, стейкинг и APR"
+          />
+        </label>
         <div className="ml-auto flex gap-2">
           <button onClick={onDone} className="rounded-full border border-bg-border px-3 py-1.5 text-xs text-text-dim">
             Отмена
@@ -536,6 +541,7 @@ function Editor({ initial, onDone }: { initial: PortfolioPosition | null; onDone
         className="rounded-lg bg-bg-raised border border-bg-border px-3 py-2 text-sm max-w-2xl"
       />
       <div className="text-[11px] text-text-faint max-w-2xl leading-relaxed">
+        Время входа — с него считаются фандинг, стейкинг и APR: для старой позиции поставьте её настоящую дату.
         Без объёма или цены входа позиция сохранится черновиком. Фандинг фьючерсных ног считается сам с момента входа по
         истории выплат площадки (у Variational истории нет — оценка по текущей ставке). Пустая комиссия — по тейкерской
         ставке площадки.

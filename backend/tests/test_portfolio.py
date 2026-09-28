@@ -150,3 +150,10 @@ def test_price_at_takes_the_last_candle_not_after():
     assert pf.price_at(closes, 1800, 9.0) == 3.0
     assert pf.price_at(closes, -1, 9.0) == 9.0
     assert pf.price_at([], 100, 9.0) == 9.0
+
+
+async def test_apr_is_hidden_for_positions_younger_than_a_day():
+    """Итог за час, растянутый на год, давал «+2475%» у только что внесённой позиции."""
+    market = FakeMarket({("binance", "spot"): "2.10", ("aster", "futures"): "2.11"})
+    res = await pf.evaluate(atom(), market, now=OPENED + 3600)
+    assert res.apr_pct is None
