@@ -16,8 +16,10 @@ import { decimalInput, exLabel, n, price, signColor } from "../lib/format";
 // Variational, биржи без ключей. Вносятся руками, а фандинг, цена, комиссии и
 // доходность считаются сами по рыночным данным боевой сети.
 
-const VENUES: PortfolioVenue[] = ["variational", "aster", "binance", "gate", "bybit", "hyperliquid"];
-const SPOT_VENUES: PortfolioVenue[] = VENUES.filter((v) => v !== "variational");
+// Порядок площадок в списке. Какие из них доступны, говорит бэкенд
+// (/portfolio/meta): Hyperliquid — только при HYPERLIQUID_ENABLED=true
+const VENUE_ORDER: PortfolioVenue[] = ["variational", "aster", "binance", "gate", "bybit", "hyperliquid"];
+const DEFAULT_VENUES: PortfolioVenue[] = VENUE_ORDER.filter((v) => v !== "hyperliquid");
 // Тейкерские ставки по умолчанию — те же, что считает бэкенд (portfolio_market.py)
 const TAKER: Record<string, number> = {
   "binance:futures": 0.0005,
@@ -349,6 +351,10 @@ function toLocalInput(ts: number) {
 }
 
 function Editor({ initial, onDone }: { initial: PortfolioPosition | null; onDone: () => void }) {
+  const meta = usePolling(() => api.portfolioMeta(), 600000, []);
+  const allowed = new Set<PortfolioVenue>(meta.data?.venues ?? DEFAULT_VENUES);
+  const VENUES = VENUE_ORDER.filter((v) => allowed.has(v));
+  const SPOT_VENUES: PortfolioVenue[] = VENUES.filter((v) => v !== "variational");
   const [base, setBase] = useState(initial?.base ?? "");
   const [openedAt, setOpenedAt] = useState(toLocalInput(initial?.openedAt ?? Date.now() / 1000));
   const [note, setNote] = useState(initial?.note ?? "");

@@ -1079,6 +1079,10 @@ export interface Health {
 }
 
 export const api = {
+  portfolioMeta: () =>
+    request<{ venues: PortfolioVenue[]; spotVenues: PortfolioVenue[]; takerFees: Record<string, string> }>(
+      "/portfolio/meta"
+    ),
   portfolioList: (status: "open" | "closed") => request<PortfolioPosition[]>(`/portfolio?status=${status}`),
   portfolioCreate: (body: PortfolioPositionInput) =>
     request<PortfolioPosition>("/portfolio", { method: "POST", body: JSON.stringify(body) }),

@@ -34,7 +34,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from .portfolio_market import KINDS, TAKER_FEES, VENUES, PortfolioMarket, symbol_of
+from .portfolio_market import KINDS, TAKER_FEES, PortfolioMarket, symbol_of, venues
 
 ZERO = Decimal(0)
 DAY_SEC = 86_400
@@ -106,7 +106,7 @@ def validate(pos: Position) -> str | None:
     if {leg.side for leg in pos.legs} != {"long", "short"}:
         return "одна нога — лонг, другая — шорт"
     for leg in pos.legs:
-        if leg.venue not in VENUES:
+        if leg.venue not in venues():
             return f"площадка {leg.venue} не поддерживается"
         if leg.kind not in KINDS:
             return f"тип ноги {leg.kind}: spot или futures"

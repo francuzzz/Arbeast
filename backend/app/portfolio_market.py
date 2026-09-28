@@ -27,7 +27,16 @@ import httpx
 
 from .exchanges import ExchangeAdapter, ExchangeError
 
-VENUES = ("binance", "aster", "gate", "bybit", "hyperliquid", "variational")
+ALL_VENUES = ("binance", "aster", "gate", "bybit", "hyperliquid", "variational")
+
+
+def venues() -> tuple[str, ...]:
+    """Площадки портфеля; Hyperliquid — только при HYPERLIQUID_ENABLED=true."""
+    from .config import get_settings
+
+    if get_settings().hyperliquid_enabled:
+        return ALL_VENUES
+    return tuple(v for v in ALL_VENUES if v != "hyperliquid")
 KINDS = ("spot", "futures")
 
 VARIATIONAL_STATS = "https://omni-client-api.prod.ap-northeast-1.variational.io/metadata/stats"
@@ -114,7 +123,7 @@ class PortfolioMarket:
                 from .exchanges.bybit import BybitFutures
 
                 self._adapters[venue] = BybitFutures(testnet=False)
-            elif venue == "hyperliquid":
+            elif venue == "hyperliquid" and "hyperliquid" in venues():
                 from .exchanges.hyperliquid import HyperliquidFutures
 
                 self._adapters[venue] = HyperliquidFutures(testnet=False)

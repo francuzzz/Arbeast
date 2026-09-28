@@ -56,6 +56,8 @@ def _build(name: str) -> ExchangeAdapter:
             api_secret=s.gate_mainnet_api_secret if mainnet else s.gate_api_secret,
         )
     if name == "hyperliquid":
+        if not s.hyperliquid_enabled:
+            raise ExchangeError(name, "Hyperliquid выключен — HYPERLIQUID_ENABLED=true в .env")
         from .hyperliquid import HyperliquidFutures
 
         return HyperliquidFutures(
@@ -96,7 +98,13 @@ def get_stream(name: str) -> MarketStream | None:
 
 
 def list_adapters() -> list[str]:
-    return ["binance", "aster", "bybit", "gate", "hyperliquid"]
+    """Биржи в работе. Hyperliquid — только при HYPERLIQUID_ENABLED=true:
+    через этот список его подхватывают сканер, анализатор, сборщики истории,
+    балансы и позиции."""
+    names = ["binance", "aster", "bybit", "gate"]
+    if get_settings().hyperliquid_enabled:
+        names.append("hyperliquid")
+    return names
 
 
 async def close_all() -> None:

@@ -125,7 +125,9 @@ export function BasisPanel() {
     <div className="flex flex-col">
       <div className="flex items-center gap-3 px-3 py-2 border-b border-bg-border text-xs flex-wrap">
         <span className="flex items-center gap-1.5" title="пары бирж только из отмеченных">
-          {EXCHANGES.map((ex) => (
+          {/* Список — от сборщика на бэкенде: выключенная биржа (Hyperliquid
+              без HYPERLIQUID_ENABLED) в нём не появляется */}
+          {(st?.exchanges ?? EXCHANGES).map((ex) => (
             <label key={ex} className="flex items-center gap-1 text-text-dim">
               <input type="checkbox" checked={exchanges.includes(ex)} onChange={() => toggle(ex)} />
               {exLabel(ex)}

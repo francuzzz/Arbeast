@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from .. import portfolio as pf
 from ..exchanges import ExchangeError
-from ..portfolio_market import KINDS, TAKER_FEES, VENUES, market, symbol_of
+from ..portfolio_market import KINDS, TAKER_FEES, market, symbol_of, venues
 
 router = APIRouter(prefix="/api/portfolio", tags=["portfolio"])
 
@@ -104,9 +104,9 @@ async def _out(pos: pf.Position) -> dict[str, Any]:
 @router.get("/meta")
 async def meta() -> dict:
     return {
-        "venues": list(VENUES),
+        "venues": list(venues()),
         "kinds": list(KINDS),
-        "spotVenues": [v for v in VENUES if v != "variational"],
+        "spotVenues": [v for v in venues() if v != "variational"],
         "takerFees": {f"{v}:{k}": str(rate) for (v, k), rate in TAKER_FEES.items()},
     }
 

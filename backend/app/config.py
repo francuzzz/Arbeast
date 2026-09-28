@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     gate_api_secret: str = ""
     gate_mainnet_api_key: str = ""
     gate_mainnet_api_secret: str = ""
+    # Hyperliquid выключен по умолчанию: пятая биржа добавила анализатору пар и
+    # фоновых запросов, а бэкенд на машине с гигабайтом упёрся в потолок памяти
+    # (28.09.2026). Включается HYPERLIQUID_ENABLED=true и перезапуском — код
+    # адаптера на месте
+    hyperliquid_enabled: bool = False
     # Hyperliquid: адрес счёта (основного кошелька) и приватный ключ API-кошелька
     # (agent wallet), которому счёт выдал право торговать. Выводить средства
     # агент не может

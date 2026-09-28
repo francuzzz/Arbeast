@@ -65,10 +65,27 @@ REV="$(git rev-parse --short HEAD)"
 RELEASE="$BASE/releases/$REV-$(date -u +%Y%m%d%H%M%S)"
 echo "== выкладываю $REV на $HOST:$RELEASE"
 
+# Где собирать образы. По умолчанию — здесь, а на сервер уезжают готовые:
+# 28.09.2026 сборка на сервере (pip install и npm ci с нуля рядом с работающим
+# бэкендом, 908 МБ памяти) за 20 минут не дошла и до середины и загнала
+# машину в своп. ARBEAST_BUILD=server — прежняя сборка на сервере.
+BUILD_MODE="${ARBEAST_BUILD:-local}"
+if [ "$BUILD_MODE" = local ]; then
+  echo "== сборка здесь"
+  SRC="$(mktemp -d)"
+  trap 'rm -rf "$SRC"' EXIT
+  git archive --format=tar HEAD | tar -x -C "$SRC"
+  docker build -q -t "arbeast-backend:$REV" --build-arg REVISION="$REV" "$SRC/backend" >/dev/null
+  docker build -q -t arbeast-web:latest --build-arg REVISION="$REV" "$SRC/frontend" >/dev/null
+  echo "== передаю образы на сервер"
+  docker save "arbeast-backend:$REV" arbeast-web:latest | gzip -1 | "${SSH[@]}" "$HOST" 'gunzip | docker load' \
+    | sed 's/^/   /'
+fi
+
 git archive --format=tar HEAD | "${SSH[@]}" "$HOST" \
   "set -e; mkdir -p '$RELEASE'; tar -x -C '$RELEASE'; echo '$REV' > '$RELEASE/REVISION'"
 
-"${SSH[@]}" "$HOST" "BASE='$BASE' RELEASE='$RELEASE' KEEP='$KEEP_RELEASES' bash -s" <<'REMOTE'
+"${SSH[@]}" "$HOST" "BASE='$BASE' RELEASE='$RELEASE' KEEP='$KEEP_RELEASES' BUILD_MODE='$BUILD_MODE' bash -s" <<'REMOTE'
 set -euo pipefail
 # Этот скрипт приходит в bash через stdin. Любая команда, читающая stdin, —
 # а docker compose exec читает его всегда, даже с -T, — проглатывает остаток
@@ -137,7 +154,16 @@ if [ "$FREE_DISK_MB" -lt 800 ]; then
   docker image prune -f >/dev/null 2>&1 || true
 fi
 
-echo "== сборка"
+if [ "$BUILD_MODE" = local ]; then
+  # Образы собраны на стороне выкладки и уже загружены — проверяем, что они здесь
+  if ! docker image inspect "arbeast-backend:$ARBEAST_REVISION" arbeast-web:latest >/dev/null 2>&1; then
+    echo "!! готовых образов $ARBEAST_REVISION на сервере нет — выкладка остановлена" >&2
+    exit 1
+  fi
+  NO_BUILD="--no-build"
+else
+NO_BUILD=""
+echo "== сборка на сервере"
 # Вывод сборки — целиком в файл. Раньше он фильтровался до «Built|rror», а
 # сборка с ошибкой (ERROR заглавными) проходила молча: 22.09.2026 прод
 # перезапустился из вчерашнего образа при отчёте об успехе. Ошибка сборки
@@ -152,6 +178,7 @@ if ! $COMPOSE build backend-a web </dev/null >"$BUILD_LOG" 2>&1; then
   exit 1
 fi
 grep -E ' Built$' "$BUILD_LOG" || true
+fi
 
 # Передача работы держит два бэкенда одновременно. Если памяти на второй нет,
 # машина уходит в своп, и «выкладка без простоя» оборачивается получасовой
@@ -174,7 +201,7 @@ fi
 if ! echo "$RUNNING" | grep -q backend; then
   # Первый запуск: некому передавать работу
   echo "== первый запуск: поднимаю $OLD"
-  $COMPOSE up -d "$OLD" web 2>&1 | grep -E 'Started|Healthy|rror' || true
+  $COMPOSE up -d $NO_BUILD "$OLD" web 2>&1 | grep -E 'Started|Healthy|rror' || true
 elif [ "$HANDOVER" != on ]; then
   echo "== перезапуск на месте: свободно ${FREE_MB} МБ, второму экземпляру нужно ${NEED_MB} МБ"
   echo "   простой на несколько секунд; сторожа и охоты поднимутся с диска"
@@ -183,12 +210,12 @@ elif [ "$HANDOVER" != on ]; then
   # --force-recreate: выкладка — это всегда новый код. 21.09.2026 compose
   # собрал свежий образ, но контейнер оставил прежним, и прод продолжал
   # работать на старой версии при отчёте об успешной выкладке
-  $COMPOSE up -d --no-deps --force-recreate "$CURRENT" </dev/null 2>&1 | grep -E 'Started|Recreated|rror' || true
-  $COMPOSE up -d --no-deps web </dev/null 2>&1 | grep -E 'Started|Recreated|rror' || true
+  $COMPOSE up -d --no-deps $NO_BUILD --force-recreate "$CURRENT" </dev/null 2>&1 | grep -E 'Started|Recreated|rror' || true
+  $COMPOSE up -d --no-deps $NO_BUILD web </dev/null 2>&1 | grep -E 'Started|Recreated|rror' || true
   $COMPOSE exec -T web nginx -s reload 2>/dev/null </dev/null || true
 else
   echo "== поднимаю запасной $NEW и прогреваю его"
-  $COMPOSE --profile standby up -d --no-deps "$NEW" 2>&1 | grep -E 'Started|Recreated|rror' || true
+  $COMPOSE --profile standby up -d --no-deps $NO_BUILD "$NEW" 2>&1 | grep -E 'Started|Recreated|rror' || true
   for _ in $(seq 1 60); do
     api "$NEW" GET /api/health >/dev/null 2>&1 && break
     sleep 1
@@ -223,7 +250,7 @@ else
   fi
 
   echo "set \$upstream http://$NEW:8000;" > "$UPSTREAM"
-  $COMPOSE up -d --no-deps web 2>&1 | grep -E 'Started|Recreated|rror' || true
+  $COMPOSE up -d --no-deps $NO_BUILD web 2>&1 | grep -E 'Started|Recreated|rror' || true
   $COMPOSE exec -T web nginx -s reload 2>/dev/null </dev/null || true
 
   echo "== останавливаю прежний $OLD"
