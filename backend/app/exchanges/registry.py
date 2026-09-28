@@ -11,11 +11,21 @@ _adapters: dict[str, ExchangeAdapter] = {}
 _streams: dict[str, MarketStream] = {}
 
 
+ALL_EXCHANGES = ("binance", "aster", "bybit", "gate", "hyperliquid")
+
+
+def is_enabled(name: str) -> bool:
+    """Включена ли биржа флагом <ИМЯ>_ENABLED в .env."""
+    return bool(getattr(get_settings(), f"{name}_enabled", False))
+
+
 def _build(name: str) -> ExchangeAdapter:
     from ..network import is_mainnet
 
     s = get_settings()
     mainnet = is_mainnet()
+    if name in ALL_EXCHANGES and not is_enabled(name):
+        raise ExchangeError(name, f"{name} выключен — {name.upper()}_ENABLED=true в .env")
     if name == "binance":
         from .binance import BinanceFutures
 
@@ -56,8 +66,6 @@ def _build(name: str) -> ExchangeAdapter:
             api_secret=s.gate_mainnet_api_secret if mainnet else s.gate_api_secret,
         )
     if name == "hyperliquid":
-        if not s.hyperliquid_enabled:
-            raise ExchangeError(name, "Hyperliquid выключен — HYPERLIQUID_ENABLED=true в .env")
         from .hyperliquid import HyperliquidFutures
 
         return HyperliquidFutures(
@@ -98,13 +106,9 @@ def get_stream(name: str) -> MarketStream | None:
 
 
 def list_adapters() -> list[str]:
-    """Биржи в работе. Hyperliquid — только при HYPERLIQUID_ENABLED=true:
-    через этот список его подхватывают сканер, анализатор, сборщики истории,
-    балансы и позиции."""
-    names = ["binance", "aster", "bybit", "gate"]
-    if get_settings().hyperliquid_enabled:
-        names.append("hyperliquid")
-    return names
+    """Биржи в работе — по флагам <ИМЯ>_ENABLED. Через этот список их
+    подхватывают сканер, анализатор, сборщики истории, балансы и позиции."""
+    return [name for name in ALL_EXCHANGES if is_enabled(name)]
 
 
 async def close_all() -> None:

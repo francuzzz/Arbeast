@@ -31,12 +31,11 @@ ALL_VENUES = ("binance", "aster", "gate", "bybit", "hyperliquid", "variational")
 
 
 def venues() -> tuple[str, ...]:
-    """Площадки портфеля; Hyperliquid — только при HYPERLIQUID_ENABLED=true."""
+    """Площадки портфеля — по тем же флагам <ИМЯ>_ENABLED, что и биржи."""
     from .config import get_settings
 
-    if get_settings().hyperliquid_enabled:
-        return ALL_VENUES
-    return tuple(v for v in ALL_VENUES if v != "hyperliquid")
+    settings = get_settings()
+    return tuple(v for v in ALL_VENUES if getattr(settings, f"{v}_enabled", False))
 KINDS = ("spot", "futures")
 
 VARIATIONAL_STATS = "https://omni-client-api.prod.ap-northeast-1.variational.io/metadata/stats"
@@ -105,7 +104,13 @@ class PortfolioMarket:
         self._cache: dict[tuple, tuple[float, Any]] = {}
         self._variational: tuple[float, dict[str, dict[str, Any]]] | None = None
 
+    @staticmethod
+    def _check(venue: str) -> None:
+        if venue not in venues():
+            raise ExchangeError(venue, f"{venue} выключен — {venue.upper()}_ENABLED=true в .env")
+
     def _adapter(self, venue: str) -> ExchangeAdapter:
+        self._check(venue)
         if venue not in self._adapters:
             if venue == "binance":
                 from .exchanges.binance import BinanceFutures
@@ -123,7 +128,7 @@ class PortfolioMarket:
                 from .exchanges.bybit import BybitFutures
 
                 self._adapters[venue] = BybitFutures(testnet=False)
-            elif venue == "hyperliquid" and "hyperliquid" in venues():
+            elif venue == "hyperliquid":
                 from .exchanges.hyperliquid import HyperliquidFutures
 
                 self._adapters[venue] = HyperliquidFutures(testnet=False)
@@ -151,6 +156,7 @@ class PortfolioMarket:
         return item
 
     async def price(self, venue: str, kind: str, symbol: str) -> Quote:
+        self._check(venue)
         async def make() -> Quote:
             if kind == "futures":
                 if venue == "variational":
@@ -188,6 +194,7 @@ class PortfolioMarket:
         return Quote(Decimal(str(data["price"])))
 
     async def funding_now(self, venue: str, symbol: str) -> FundingNow:
+        self._check(venue)
         async def make() -> FundingNow:
             if venue == "variational":
                 item = await self._variational_listing(symbol)
@@ -202,6 +209,7 @@ class PortfolioMarket:
 
     async def funding_history(self, venue: str, symbol: str, since_ms: int, until_ms: int) -> FundingSeries:
         """Выплаты фандинга в (since, until]. Без истории — оценка по текущей ставке."""
+        self._check(venue)
         if venue == "variational":
             now = await self.funding_now(venue, symbol)
             step = now.interval_hours * 3_600_000

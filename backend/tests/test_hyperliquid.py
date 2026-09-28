@@ -263,23 +263,28 @@ def test_weight_counts_rows_like_the_exchange():
     assert "l2Book" in hlmod.LIGHT_TYPES and "candleSnapshot" in hlmod.BACKGROUND_TYPES
 
 
-def test_hyperliquid_is_off_unless_enabled_in_env(monkeypatch):
-    """Выключен по умолчанию; HYPERLIQUID_ENABLED=true возвращает его везде,
-    где перечисляются биржи: сканер, анализатор, балансы, портфель."""
+def test_exchanges_are_switched_by_env_flags(monkeypatch):
+    """Флаги <ИМЯ>_ENABLED: Bybit и Hyperliquid выключены по умолчанию, остальные
+    включены; флаг возвращает биржу везде, где перечисляются биржи."""
     from app.config import get_settings
     from app.exchanges import registry
     from app.exchanges.base import ExchangeError
     from app.portfolio_market import venues
 
     settings = get_settings()
+    monkeypatch.setattr(settings, "bybit_enabled", False)
     monkeypatch.setattr(settings, "hyperliquid_enabled", False)
-    assert "hyperliquid" not in registry.list_adapters()
-    assert "hyperliquid" not in venues()
-    registry._adapters.pop("hyperliquid", None)
-    with pytest.raises(ExchangeError, match="HYPERLIQUID_ENABLED"):
-        registry.get_adapter("hyperliquid")
+    assert registry.list_adapters() == ["binance", "aster", "gate"]
+    assert set(venues()) == {"binance", "aster", "gate", "variational"}
+    for name in ("bybit", "hyperliquid"):
+        registry._adapters.pop(name, None)
+        with pytest.raises(ExchangeError, match=f"{name.upper()}_ENABLED"):
+            registry.get_adapter(name)
 
+    monkeypatch.setattr(settings, "bybit_enabled", True)
     monkeypatch.setattr(settings, "hyperliquid_enabled", True)
-    assert registry.list_adapters()[-1] == "hyperliquid"
-    assert "hyperliquid" in venues()
-    registry._adapters.pop("hyperliquid", None)
+    monkeypatch.setattr(settings, "variational_enabled", False)
+    assert registry.list_adapters() == ["binance", "aster", "bybit", "gate", "hyperliquid"]
+    assert "variational" not in venues() and "bybit" in venues()
+    for name in ("bybit", "hyperliquid"):
+        registry._adapters.pop(name, None)
