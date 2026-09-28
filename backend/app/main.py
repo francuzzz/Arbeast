@@ -27,6 +27,7 @@ from .routers import (
     executor,
     market,
     pnl,
+    portfolio,
     position,
     protection,
     scanner,
@@ -154,6 +155,7 @@ app.include_router(protection.router)
 app.include_router(scanner.router)
 app.include_router(pnl.router)
 app.include_router(hunter.router)
+app.include_router(portfolio.router)
 app.include_router(network.router)
 app.include_router(universe.router)
 app.include_router(funding.router)

@@ -84,6 +84,7 @@ const EXCHANGE_LABELS: Record<string, string> = {
   bybit: "Bybit",
   gate: "Gate",
   hyperliquid: "Hyperliquid",
+  variational: "Variational",
 };
 
 export function exLabel(ex: string): string {

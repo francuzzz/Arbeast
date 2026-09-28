@@ -957,6 +957,76 @@ export interface IncomeReport {
   truncated: string[];
 }
 
+// Портфель: позиции, внесённые руками (спот в стейкинге, Variational и т. п.)
+export type PortfolioVenue = "binance" | "aster" | "gate" | "bybit" | "hyperliquid" | "variational";
+export type LegKind = "spot" | "futures";
+
+export interface PortfolioLegInput {
+  side: "long" | "short";
+  venue: PortfolioVenue;
+  kind: LegKind;
+  qty: string | null;
+  openPrice: string | null;
+  leverage: string | null;
+  // $; null — по тейкерской ставке площадки
+  openFee: string | null;
+  // Годовые спота (стейкинг), %
+  yieldApr: string | null;
+  closePrice?: string | null;
+  closeFee?: string | null;
+}
+
+export interface PortfolioLeg extends PortfolioLegInput {
+  price: string | null;
+  // Цена — ориентир с другой площадки (у биржи нет такого спота)
+  priceReference: string | null;
+  notional: string | null;
+  margin: string | null;
+  pnl: string | null;
+  pnlPct: string | null;
+  funding: string | null;
+  // Истории ставок нет (Variational) — оценка по текущей ставке
+  fundingEstimated: boolean;
+  fundingPayments: number;
+  fundingRateDayPct: string | null;
+  staking: string | null;
+  fees: string | null;
+  feesEstimated: boolean;
+  error: string | null;
+}
+
+export interface PortfolioPositionInput {
+  base: string;
+  openedAt: number;
+  note: string;
+  legs: PortfolioLegInput[];
+}
+
+export interface PortfolioPosition {
+  id: string;
+  base: string;
+  symbol: string;
+  openedAt: number;
+  closedAt: number | null;
+  status: "open" | "closed";
+  draft: boolean;
+  note: string;
+  days: number;
+  legs: PortfolioLeg[];
+  pnl: string;
+  funding: string;
+  staking: string;
+  fees: string;
+  margin: string;
+  profit: string;
+  aprPct: string | null;
+  // Фандинг и стейкинг за сутки по текущим ставкам — к марже, в годовых
+  incomeAprNowPct: string | null;
+  entrySpreadPct: string | null;
+  spreadNowPct: string | null;
+  delta: string | null;
+}
+
 export interface PnlReport {
   symbol: string | null;
   sinceMs: number;
@@ -1009,6 +1079,20 @@ export interface Health {
 }
 
 export const api = {
+  portfolioList: (status: "open" | "closed") => request<PortfolioPosition[]>(`/portfolio?status=${status}`),
+  portfolioCreate: (body: PortfolioPositionInput) =>
+    request<PortfolioPosition>("/portfolio", { method: "POST", body: JSON.stringify(body) }),
+  portfolioUpdate: (id: string, body: PortfolioPositionInput) =>
+    request<PortfolioPosition>(`/portfolio/${id}`, { method: "PUT", body: JSON.stringify(body) }),
+  portfolioDelete: (id: string) => request<{ deleted: string }>(`/portfolio/${id}`, { method: "DELETE" }),
+  portfolioDuplicate: (id: string) => request<PortfolioPosition>(`/portfolio/${id}/duplicate`, { method: "POST" }),
+  portfolioClose: (id: string, legs?: { closePrice?: string; closeFee?: string }[]) =>
+    request<PortfolioPosition>(`/portfolio/${id}/close`, { method: "POST", body: JSON.stringify({ legs }) }),
+  portfolioReopen: (id: string) => request<PortfolioPosition>(`/portfolio/${id}/reopen`, { method: "POST" }),
+  portfolioPrice: (base: string, venue: string, kind: string) =>
+    request<{ price: string; reference: string | null }>(
+      `/portfolio/price?${new URLSearchParams({ base, venue, kind }).toString()}`
+    ),
   health: () => request<Health>("/health"),
   exchanges: () => request<ExchangeInfo[]>("/market/exchanges"),
   network: () => request<NetworkState>("/network"),

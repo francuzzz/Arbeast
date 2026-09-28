@@ -9,8 +9,9 @@ import { ScannerPanel } from "./ScannerPanel";
 import { HunterPanel } from "./HunterPanel";
 import { FundingPanel } from "./FundingPanel";
 import { BasisPanel } from "./BasisPanel";
+import { PortfolioPanel } from "./PortfolioPanel";
 
-type Tab = "scanner" | "hunter" | "funding" | "basis" | "positions" | "jobs" | "pnl" | "balances";
+type Tab = "scanner" | "hunter" | "funding" | "basis" | "positions" | "portfolio" | "jobs" | "pnl" | "balances";
 
 const TABS: { id: Tab; label: string; badge?: (jobs: Job[], guards: Guard[]) => number }[] = [
   { id: "scanner", label: "Сканер" },
@@ -18,6 +19,7 @@ const TABS: { id: Tab; label: string; badge?: (jobs: Job[], guards: Guard[]) => 
   { id: "funding", label: "Фандинг" },
   { id: "basis", label: "Анализатор" },
   { id: "positions", label: "Позиции" },
+  { id: "portfolio", label: "Портфель" },
   {
     id: "jobs",
     label: "Активные триггеры",
@@ -108,6 +110,7 @@ export function BottomPanel({
           <PnlHistory exchangeA={exchangeA} exchangeB={exchangeB} symbol={symbol} />
         )}
         {tab === "balances" && <BalancesPanel />}
+        {tab === "portfolio" && <PortfolioPanel />}
       </div>
     </div>
   );
