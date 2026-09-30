@@ -6,6 +6,7 @@ import {
   type ExchangeInfo,
   type FundingFarmRow,
   type Guard,
+  type CapitalReport,
   type Job,
   type OrderStyle,
   type SpreadDirection,
@@ -14,6 +15,7 @@ import {
   type SpreadSide,
 } from "../lib/api";
 import { n, pct, signColor, decimalInput, exLabel, defaultFirstLeg } from "../lib/format";
+import { usePolling } from "../hooks/usePolling";
 
 interface Props {
   symbol: string;
@@ -428,6 +430,14 @@ export function EntryForm({
             className="w-full bg-bg-raised border border-bg-border rounded px-2 py-1.5 num mt-1"
             inputMode="decimal"
           />
+          <QtyHint
+            qty={totalQty}
+            parts={parts}
+            quote={quote}
+            leverage={leverage}
+            opening={mode === "open"}
+            exchanges={[exchangeA, exchangeB]}
+          />
         </div>
 
         <div className="grid grid-cols-2 gap-2">
@@ -750,4 +760,77 @@ function CloseTriggerAdvice({
     lines.push({ tone: "warn", text: `Триггер на ${(t - roundNow).toFixed(2)} п.п. выше круга сейчас — может не дождаться.` });
   }
   return <Advice lines={lines} />;
+}
+
+
+/** Сколько это в деньгах: номинал ноги, маржа при выбранном плече и хватит ли
+ * свободной маржи на каждой бирже. Количество задаётся в монетах, а думают о
+ * позиции в USDT — без подсказки 1000 монет по 0.07 и по 7 выглядят одинаково. */
+function QtyHint({
+  qty,
+  parts,
+  quote,
+  leverage,
+  opening,
+  exchanges,
+}: {
+  qty: string;
+  parts: string;
+  quote: SpreadQuote | null;
+  leverage: string;
+  opening: boolean;
+  exchanges: string[];
+}) {
+  // Свободная маржа меняется медленно, а капитал бэкенд и так кэширует
+  const cap = usePolling<CapitalReport>(() => api.capital(), 15000, []);
+  const amount = parseFloat(qty);
+  if (!quote || !Number.isFinite(amount) || amount <= 0) return null;
+  const marks = [quote.legs.a.markPrice, quote.legs.b.markPrice].map(parseFloat).filter((x) => x > 0);
+  if (marks.length === 0) return null;
+  const price = marks.reduce((s, x) => s + x, 0) / marks.length;
+  const notional = amount * price;
+  const lev = parseFloat(leverage) || 1;
+  const margin = notional / lev;
+  const count = parseInt(parts, 10);
+  const short = opening
+    ? exchanges
+        .map((ex) => ({ ex, free: cap.data?.venues.find((v) => v.exchange === ex)?.available }))
+        .filter((x) => x.free != null && parseFloat(x.free) < margin)
+    : [];
+
+  return (
+    <div className="text-[11px] text-text-faint mt-1 leading-relaxed num">
+      <div>
+        нога ≈ <span className="text-text">{n(String(notional), 2)} USDT</span>
+        {count > 1 && <> · часть ≈ {n(String(notional / count), 2)}</>}
+        <span> по {n(String(price), price < 1 ? 6 : price < 100 ? 4 : 2)}</span>
+      </div>
+      {opening && (
+        <div>
+          маржа при {lev}× ≈ <span className="text-text">{n(String(margin), 2)} USDT</span> на ногу · обе ≈{" "}
+          {n(String(margin * 2), 2)}
+        </div>
+      )}
+      {opening && cap.data && (
+        <div>
+          свободно:{" "}
+          {exchanges.map((ex, i) => {
+            const free = cap.data!.venues.find((v) => v.exchange === ex)?.available;
+            const lack = free != null && parseFloat(free) < margin;
+            return (
+              <span key={ex}>
+                {i > 0 && " · "}
+                {exLabel(ex)} <span className={lack ? "text-down" : "text-text-dim"}>{free == null ? "—" : n(free, 2)}</span>
+              </span>
+            );
+          })}
+          {short.length > 0 && (
+            <div className="text-down">
+              не хватит маржи на {short.map((x) => exLabel(x.ex)).join(" и ")} — уменьшите объём или поднимите плечо
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
