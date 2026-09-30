@@ -12,7 +12,9 @@ import {
   Metric,
   SectionTitle,
   TotalsLine,
+  CARD_ACTIONS,
   age,
+  qtyLabel,
   num,
   pctS,
   plainUsd,
@@ -162,15 +164,15 @@ function ExchangeCard({ f, onSymbol }: { f: Figures; onSymbol: (s: string) => vo
   return (
     <div className="rounded-xl border border-bg-border bg-bg-raised/30">
       <div className="flex items-center gap-4 px-4 py-3 flex-wrap cursor-pointer" onClick={() => setOpen(!open)}>
-        <div className="w-[150px] shrink-0">
+        <div className="w-[170px] shrink-0">
           <div className="flex items-center gap-1.5">
             <span className="font-semibold">{f.base}</span>
             <Badge tone="up">OPEN</Badge>
             <Badge tone="dim">API</Badge>
           </div>
-          <div className="flex items-center gap-2 mt-0.5 text-[11px] text-text-faint">
+          <div className="flex items-center gap-2 mt-0.5 text-[11px] text-text-faint whitespace-nowrap">
             <span className="num">
-              # {n(qty, 4)} {f.base}
+              # {qtyLabel(qty)} {f.base}
             </span>
             {f.days !== null ? (
               <span title={new Date(p.fundingSinceMs).toLocaleString("ru-RU")}>◷ {age(f.days)}</span>
@@ -209,7 +211,7 @@ function ExchangeCard({ f, onSymbol }: { f: Figures; onSymbol: (s: string) => vo
           <AprBox apr={f.apr} hint="итог к марже, растянутый на год" />
         </div>
 
-        <div className="flex items-center gap-1 text-xs" onClick={(e) => e.stopPropagation()}>
+        <div className={CARD_ACTIONS} onClick={(e) => e.stopPropagation()}>
           <IconBtn title="показать пару в терминале" onClick={() => onSymbol(p.symbol)}>
             <Icon d="M3 17l6-6 4 4 8-8M15 7h6v6" />
           </IconBtn>

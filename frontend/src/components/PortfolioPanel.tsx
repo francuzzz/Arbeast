@@ -21,7 +21,9 @@ import {
   Metric,
   SectionTitle,
   TotalsLine,
+  CARD_ACTIONS,
   age,
+  qtyLabel,
   num,
   pctS,
   plainUsd,
@@ -172,16 +174,16 @@ function Card({ p, onEdit, onChanged }: { p: PortfolioPosition; onEdit: () => vo
   return (
     <div className="rounded-xl border border-bg-border bg-bg-raised/30">
       <div className="flex items-center gap-4 px-4 py-3 flex-wrap cursor-pointer" onClick={() => setOpen(!open)}>
-        <div className="w-[150px] shrink-0">
+        <div className="w-[170px] shrink-0">
           <div className="flex items-center gap-1.5">
             <span className="font-semibold">{p.base}</span>
             <Badge tone={p.status === "open" ? "up" : "dim"}>{p.status === "open" ? "OPEN" : "CLOSED"}</Badge>
             {p.draft && <Badge tone="accent">ЧЕРНОВИК</Badge>}
           </div>
-          <div className="flex items-center gap-2 mt-0.5 text-[11px] text-text-faint">
+          <div className="flex items-center gap-2 mt-0.5 text-[11px] text-text-faint whitespace-nowrap">
             {qty && (
               <span className="num">
-                # {n(qty, 4)} {p.base}
+                # {qtyLabel(qty)} {p.base}
               </span>
             )}
             <span title={new Date(p.openedAt * 1000).toLocaleString("ru-RU")}>◷ {age(p.days)}</span>
@@ -218,7 +220,7 @@ function Card({ p, onEdit, onChanged }: { p: PortfolioPosition; onEdit: () => vo
           </div>
         )}
 
-        <div className={`flex items-center gap-1 text-xs ${p.draft ? "ml-auto" : ""}`} onClick={(e) => e.stopPropagation()}>
+        <div className={`${CARD_ACTIONS} ${p.draft ? "ml-auto" : ""}`} onClick={(e) => e.stopPropagation()}>
           <IconBtn title="изменить" onClick={onEdit} disabled={busy}>
             <Icon d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4" />
           </IconBtn>

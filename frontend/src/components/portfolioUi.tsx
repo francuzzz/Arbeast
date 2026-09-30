@@ -1,4 +1,4 @@
-import { signColor } from "../lib/format";
+import { n, signColor } from "../lib/format";
 
 // Общие кусочки карточек портфеля: у биржевых и ручных позиций один вид
 
@@ -15,6 +15,9 @@ export const pctS = (v: string | number | null | undefined, digits = 2) => {
   const x = typeof v === "number" ? v : num(v);
   return x === null || !Number.isFinite(x) ? "—" : `${x >= 0 ? "+" : ""}${x.toFixed(digits)}%`;
 };
+// Объём без хвоста нулей: «1,200» вместо «1,200.0000» — иначе строка под
+// монетой не влезает в колонку
+export const qtyLabel = (v: string) => n(v, Number.isInteger(parseFloat(v)) ? 0 : 4);
 export const age = (days: number) => (days < 1 ? `${Math.max(1, Math.round(days * 24))}ч` : `${Math.floor(days)}д`);
 
 export function SectionTitle({ title, hint, children }: { title: string; hint: string; children?: React.ReactNode }) {
@@ -73,7 +76,7 @@ export function Badge({ tone, children }: { tone: "up" | "dim" | "accent"; child
 
 export function Metric({ label, value, tone, hint }: { label: string; value: string; tone?: string; hint?: string }) {
   return (
-    <div className="text-right" title={hint}>
+    <div className="text-right w-[84px]" title={hint}>
       <div className="text-[10px] text-text-faint uppercase">{label}</div>
       <div className={`num ${tone ?? "text-text"}`}>{value}</div>
     </div>
@@ -124,11 +127,15 @@ export function Icon({ d }: { d: string }) {
   );
 }
 
+// Кнопки карточки — блок одной ширины у биржевых и ручных позиций: иначе
+// метрики и APR слева от него съезжают от карточки к карточке
+export const CARD_ACTIONS = "w-[250px] shrink-0 flex items-center justify-end gap-1 text-xs";
+
 /** Плашка APR справа в карточке: итог к марже, растянутый на год. */
 export function AprBox({ apr, hint }: { apr: number | null; hint: string }) {
   return (
     <div
-      className={`rounded-lg px-3 py-1.5 text-center ${
+      className={`w-[92px] rounded-lg px-3 py-1.5 text-center ${
         apr === null ? "bg-bg-raised" : apr >= 0 ? "bg-up/15 text-up" : "bg-down/15 text-down"
       }`}
       title={apr === null ? "позиции меньше суток или вход неизвестен — APR ещё не показателен" : hint}
