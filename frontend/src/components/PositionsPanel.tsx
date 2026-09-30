@@ -22,7 +22,7 @@ export function PositionsPanel({ onSymbol }: Props) {
     );
   }
   if (data.count === 0) {
-    return <div className="p-6 text-sm text-text-faint text-center">Нет открытых позиций</div>;
+    return <div className="px-3 py-3 text-xs text-text-faint">Открытых позиций на биржах нет</div>;
   }
 
   return (

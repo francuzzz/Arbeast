@@ -1,6 +1,5 @@
 import { useState } from "react";
 import type { FundingFarmRow, Guard, Job } from "../lib/api";
-import { PositionsPanel } from "./PositionsPanel";
 import { JobsPanel } from "./JobsPanel";
 import { GuardsPanel } from "./GuardsPanel";
 import { PnlHistory } from "./PnlHistory";
@@ -11,14 +10,13 @@ import { FundingPanel } from "./FundingPanel";
 import { BasisPanel } from "./BasisPanel";
 import { PortfolioPanel } from "./PortfolioPanel";
 
-type Tab = "scanner" | "hunter" | "funding" | "basis" | "positions" | "portfolio" | "jobs" | "pnl" | "balances";
+type Tab = "scanner" | "hunter" | "funding" | "basis" | "portfolio" | "jobs" | "pnl" | "balances";
 
 const TABS: { id: Tab; label: string; badge?: (jobs: Job[], guards: Guard[]) => number }[] = [
   { id: "scanner", label: "Сканер" },
   { id: "hunter", label: "Охотник" },
   { id: "funding", label: "Фандинг" },
   { id: "basis", label: "Анализатор" },
-  { id: "positions", label: "Позиции" },
   { id: "portfolio", label: "Портфель" },
   {
     id: "jobs",
@@ -97,9 +95,6 @@ export function BottomPanel({
           <FundingPanel exchangeA={exchangeA} exchangeB={exchangeB} onOpenFarm={onOpenFarm} />
         )}
         {tab === "basis" && <BasisPanel />}
-        {tab === "positions" && (
-          <PositionsPanel onSymbol={onPickSymbol} />
-        )}
         {tab === "jobs" && (
           <>
             <GuardsPanel guards={guards} onChanged={onJobsChanged} />
@@ -110,7 +105,7 @@ export function BottomPanel({
           <PnlHistory exchangeA={exchangeA} exchangeB={exchangeB} symbol={symbol} />
         )}
         {tab === "balances" && <BalancesPanel />}
-        {tab === "portfolio" && <PortfolioPanel />}
+        {tab === "portfolio" && <PortfolioPanel onSymbol={onPickSymbol} />}
       </div>
     </div>
   );

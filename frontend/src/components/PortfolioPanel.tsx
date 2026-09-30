@@ -10,11 +10,15 @@ import {
   type PortfolioVenue,
 } from "../lib/api";
 import { usePolling } from "../hooks/usePolling";
+import { PositionsPanel } from "./PositionsPanel";
 import { decimalInput, exLabel, n, price, signColor } from "../lib/format";
 
-// Портфель: позиции, которые не подключить по API, — спот в стейкинге,
-// Variational, биржи без ключей. Вносятся руками, а фандинг, цена, комиссии и
-// доходность считаются сами по рыночным данным боевой сети.
+// Портфель — все позиции в одном месте:
+// * с бирж — связки, открытые заливом (и всё, что видно по ключам): их
+//   состав и PnL приходят с бирж, закрываются отсюда же;
+// * ручные — то, что не подключить по API, — спот в стейкинге, Variational,
+//   биржи без ключей. Вносятся руками, а фандинг, цена, комиссии и
+//   доходность считаются сами по рыночным данным боевой сети.
 
 // Порядок площадок в списке. Какие из них доступны, говорит бэкенд
 // (/portfolio/meta): Hyperliquid — только при HYPERLIQUID_ENABLED=true
@@ -49,7 +53,7 @@ const pctS = (v: string | number | null | undefined, digits = 2) => {
 };
 const age = (days: number) => (days < 1 ? `${Math.max(1, Math.round(days * 24))}ч` : `${Math.floor(days)}д`);
 
-export function PortfolioPanel() {
+export function PortfolioPanel({ onSymbol }: { onSymbol: (symbol: string) => void }) {
   const [status, setStatus] = useState<"open" | "closed">("open");
   const [editing, setEditing] = useState<PortfolioPosition | "new" | null>(null);
   // Счётчик версий: после действия список перечитывается сразу, а не через 15 с
@@ -73,13 +77,32 @@ export function PortfolioPanel() {
             </button>
           ))}
         </div>
-        <Totals rows={rows} status={status} />
+        {status === "closed" && (
+          <span className="text-[11px] text-text-faint">
+            закрытые связки с бирж — во вкладке «История PnL»
+          </span>
+        )}
         <button
           onClick={() => setEditing("new")}
           className="ml-auto rounded-full bg-accent/15 border border-accent/40 text-accent px-3 py-1.5 text-xs hover:bg-accent/25"
         >
-          + Добавить позицию
+          + Ручная позиция
         </button>
+      </div>
+
+      {/* Закрытые связки с бирж живут в «Истории PnL», поэтому здесь
+          биржевой раздел только у открытых */}
+      {status === "open" && (
+        <>
+          <SectionTitle title="С бирж" hint="залив и всё, что видно по ключам" />
+          <PositionsPanel onSymbol={onSymbol} />
+        </>
+      )}
+
+      <div className="px-3 py-1.5 border-y border-bg-border bg-bg-raised/40 flex items-center gap-x-4 gap-y-1 flex-wrap">
+        <span className="text-[11px] uppercase tracking-wide text-text-dim font-medium">Ручные</span>
+        <span className="text-[11px] text-text-faint">спот, стейкинг, Variational</span>
+        <Totals rows={rows} status={status} />
       </div>
 
       {editing && (
@@ -107,6 +130,15 @@ export function PortfolioPanel() {
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+function SectionTitle({ title, hint }: { title: string; hint: string }) {
+  return (
+    <div className="px-3 py-1.5 border-b border-bg-border bg-bg-raised/40 flex items-baseline gap-2">
+      <span className="text-[11px] uppercase tracking-wide text-text-dim font-medium">{title}</span>
+      <span className="text-[11px] text-text-faint">{hint}</span>
     </div>
   );
 }
