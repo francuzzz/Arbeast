@@ -1,123 +1,145 @@
 import { useState } from "react";
-import { api, ApiError, type PositionList, type SpreadPosition } from "../lib/api";
+import { api, ApiError, type PositionLeg, type PositionList, type SpreadPosition } from "../lib/api";
 import { usePolling } from "../hooks/usePolling";
-import { n, pct, price, signColor, countdown, exLabel, decimalInput } from "../lib/format";
+import { countdown, decimalInput, exLabel, n, price, signColor } from "../lib/format";
+import {
+  AprBox,
+  Badge,
+  FundingEffectLine,
+  Icon,
+  IconBtn,
+  Line,
+  Metric,
+  SectionTitle,
+  TotalsLine,
+  age,
+  num,
+  pctS,
+  plainUsd,
+  usd,
+} from "./portfolioUi";
 
 interface Props {
   onSymbol: (symbol: string) => void;
 }
 
-// Позиции — со всех бирж с ключами, каждая связка со своими биржами. Верхний
-// переключатель пары выбирает, чем торговать, а не что показывать: связка
-// Gate⇄Aster при выбранной Binance⇄Aster выглядела голой ногой Aster.
+const DAY_MS = 86_400_000;
+
+// Позиции с бирж — со всех бирж с ключами, каждая связка со своими биржами.
+// Верхний переключатель пары выбирает, чем торговать, а не что показывать.
+// Вид — как у ручных позиций портфеля: те же карточки, итог и APR, плюс
+// то, что знает только биржа, — стоимость выхода по стакану и закрытие.
 export function PositionsPanel({ onSymbol }: Props) {
   const list = usePolling<PositionList>(() => api.positionList(), 3000, []);
-
   const data = list.data;
-  if (!data) {
-    return (
-      <div className="p-4 text-sm text-text-faint">
-        {list.error ?? "загрузка позиций…"}
-      </div>
-    );
-  }
-  if (data.count === 0) {
-    return <div className="px-3 py-3 text-xs text-text-faint">Открытых позиций на биржах нет</div>;
-  }
+  const rows = (data?.positions ?? []).map(figures);
 
   return (
-    <div className="flex flex-col">
-      <Verdict data={data} />
-
-      <div className="divide-y divide-bg-border">
-        {data.positions.map((p) => (
-          <PositionRow key={p.symbol} position={p} onSymbol={onSymbol} />
-        ))}
-      </div>
-    </div>
-  );
-}
-
-/** Прямой ответ на вопрос «в плюсе ли я».
- *
- * Биржа показывает нереализованный PnL по марк-цене — как будто весь объём
- * можно продать по ней. На тонком стакане это неправда, поэтому решающая
- * цифра здесь одна: сколько останется, если закрыть прямо сейчас.
- */
-function Verdict({ data }: { data: PositionList }) {
-  const closeNow = parseFloat(data.totalCloseNow);
-  const paper = parseFloat(data.totalPnl);
-  const good = closeNow >= 0;
-
-  return (
-    <div className="px-3 py-2.5 border-b border-bg-border flex items-center gap-5 flex-wrap">
-      <div>
-        <div className="text-[11px] text-text-faint uppercase tracking-wide">
-          если закрыть сейчас
-        </div>
-        <div className={`num text-xl ${good ? "text-up" : "text-down"}`}>
-          {good ? "+" : ""}
-          {n(data.totalCloseNow, 2)} USDT
-        </div>
-        <div className={`text-[11px] ${good ? "text-up" : "text-down"}`}>
-          {good ? "вы в плюсе" : "вы в минусе"}
-        </div>
-      </div>
-
-      <div className="text-xs leading-relaxed">
-        <div>
-          <span className="text-text-faint">на бумаге (как у биржи) </span>
-          <span className={`num ${signColor(data.totalPnl)}`}>
-            {paper >= 0 ? "+" : ""}
-            {n(data.totalPnl, 2)} USDT
-          </span>
-        </div>
-        <div className="text-text-faint">
-          позиций <span className="num text-text">{data.count}</span> · номинал{" "}
-          <span className="num text-text">{n(data.totalNotional, 2)} USDT</span>
-        </div>
-      </div>
-
-      {Math.abs(paper - closeNow) > 0.01 && (
-        <div className="text-[11px] text-text-faint max-w-md leading-relaxed">
-          Разница <span className="num text-accent">{n(paper - closeNow, 2)} USDT</span> — это
-          стоимость выхода: проход по стакану плюс комиссии. Биржа её не показывает, потому
-          что считает по марк-цене.
+    <>
+      <SectionTitle title="С бирж" hint="залив и всё, что видно по ключам">
+        {rows.length > 0 && <ExchangeTotals rows={rows} />}
+      </SectionTitle>
+      {!data ? (
+        <div className="px-3 py-3 text-xs text-text-faint">{list.error ?? "загрузка позиций…"}</div>
+      ) : rows.length === 0 ? (
+        <div className="px-3 py-3 text-xs text-text-faint">Открытых позиций на биржах нет</div>
+      ) : (
+        <div className="p-3 flex flex-col gap-2">
+          {rows.map((f) => (
+            <ExchangeCard key={f.p.symbol} f={f} onSymbol={onSymbol} />
+          ))}
         </div>
       )}
-    </div>
+    </>
   );
 }
 
-function PositionRow({
-  position,
-  onSymbol,
-}: {
-  position: SpreadPosition;
-  onSymbol: (s: string) => void;
-}) {
+/** Цифры карточки в тех же понятиях, что у ручной позиции. */
+interface Figures {
+  p: SpreadPosition;
+  legs: PositionLeg[];
+  base: string;
+  margin: number;
+  // Цена, если закрыть сейчас по стакану: проскальзывание и комиссии выхода уже внутри
+  closeNow: number | null;
+  entryFees: number;
+  funding: number;
+  profit: number | null;
+  days: number | null;
+  apr: number | null;
+  incomeAprNow: number | null;
+}
+
+function figures(p: SpreadPosition): Figures {
+  const legs = p.legs.filter((l) => l.side !== "FLAT");
+  const margin = legs.reduce((s, l) => {
+    const lev = num(l.leverage) || 1;
+    return s + (Math.abs(num(l.qty) ?? 0) * (num(l.entryPrice) ?? 0)) / lev;
+  }, 0);
+  const closeNow = p.close ? num(p.close.netPnl) : null;
+  const entryFees = num(p.entryFees) ?? 0;
+  const funding = num(p.fundingPnl) ?? 0;
+  const profit = closeNow === null ? null : closeNow + funding - entryFees;
+  const days = p.fundingFromEntry ? (Date.now() - p.fundingSinceMs) / DAY_MS : null;
+  const apr =
+    profit !== null && days !== null && days >= 1 && margin > 0 ? (profit / margin) * (365 / days) * 100 : null;
+  const perDay = num(p.funding24hForecast);
+  const incomeAprNow = margin > 0 && perDay !== null ? ((perDay * 365) / margin) * 100 : null;
+  return {
+    p,
+    legs,
+    base: p.symbol.replace(/USDT$/, ""),
+    margin,
+    closeNow,
+    entryFees,
+    funding,
+    profit,
+    days,
+    apr,
+    incomeAprNow,
+  };
+}
+
+function ExchangeTotals({ rows }: { rows: Figures[] }) {
+  const margin = rows.reduce((s, r) => s + r.margin, 0);
+  const nowApr = margin > 0 ? rows.reduce((s, r) => s + (r.incomeAprNow ?? 0) * r.margin, 0) / margin : null;
+  return (
+    <TotalsLine
+      count={rows.length}
+      margin={margin}
+      incomeLabel="фандинг"
+      income={rows.reduce((s, r) => s + r.funding, 0)}
+      profit={rows.reduce((s, r) => s + (r.profit ?? 0), 0)}
+      nowApr={nowApr}
+    />
+  );
+}
+
+function ExchangeCard({ f, onSymbol }: { f: Figures; onSymbol: (s: string) => void }) {
+  const { p } = f;
+  const [open, setOpen] = useState(false);
+  const [waiting, setWaiting] = useState(false);
   const [exitSpread, setExitSpread] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [started, setStarted] = useState<string | null>(null);
-
-  const close = position.close;
-  const qty = close?.qty ?? "0";
-  const netDelta = parseFloat(position.netDelta);
+  const qty = p.close?.qty ?? f.legs[0]?.qty ?? "0";
+  const roundNow = (num(p.entrySpreadPct) ?? 0) + (num(p.exitSpreadPct) ?? 0);
 
   async function closePosition(mode: "market" | "spread") {
     setError(null);
     if (mode === "spread" && !exitSpread.trim()) {
-      setError("укажите спред выхода");
+      setError("укажите спред за круг");
       return;
     }
+    if (mode === "market" && !window.confirm(`Закрыть ${p.symbol} по рынку, обе ноги?`)) return;
     setBusy(mode);
     try {
       // Биржи — из ног самой связки: без них бэкенд подставил бы пару по
       // умолчанию и закрывал бы не те ноги
-      const [legA, legB] = position.legs.map((l) => l.exchange);
+      const [legA, legB] = p.legs.map((l) => l.exchange);
       const job = await api.startJob({
-        symbol: position.symbol,
+        symbol: p.symbol,
         exchangeA: legA,
         exchangeB: legB,
         totalQty: qty,
@@ -129,6 +151,7 @@ function PositionRow({
         orderStyle: mode === "market" ? "MARKET" : "IOC",
       });
       setStarted(job.id.slice(0, 8));
+      setWaiting(false);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : "не удалось запустить закрытие");
     } finally {
@@ -137,146 +160,201 @@ function PositionRow({
   }
 
   return (
-    <div className="px-3 py-2.5">
-      <div className="flex items-center gap-3 flex-wrap">
-        <button
-          onClick={() => onSymbol(position.symbol)}
-          className="text-sm font-medium hover:text-accent"
-          title="показать эту пару в терминале"
-        >
-          {position.symbol}
-        </button>
-
-        {position.legs
-          .filter((l) => l.side !== "FLAT")
-          .map((l) => (
-            <span
-              key={l.exchange}
-              className="text-xs"
-              title={`средняя цена входа ${l.entryPrice} — биржа пересчитывает её при доливе; сейчас ${l.markPrice}; номинал ${l.notional} USDT`}
-            >
-              <span className="text-text-dim capitalize">{exLabel(l.exchange)} </span>
-              <span className={l.side === "LONG" ? "text-up" : "text-down"}>{l.side}</span>{" "}
-              <span className="num">{n(l.qty, 4)}</span>
-              <span className="text-text-faint"> вход </span>
-              <span className="num">{price(l.entryPrice)}</span>
-              <span className="text-text-faint num"> → {price(l.markPrice)}</span>
-              <span className="text-text-faint num"> · {n(l.notional, 2)} USDT</span>
+    <div className="rounded-xl border border-bg-border bg-bg-raised/30">
+      <div className="flex items-center gap-4 px-4 py-3 flex-wrap cursor-pointer" onClick={() => setOpen(!open)}>
+        <div className="w-[150px] shrink-0">
+          <div className="flex items-center gap-1.5">
+            <span className="font-semibold">{f.base}</span>
+            <Badge tone="up">OPEN</Badge>
+            <Badge tone="dim">API</Badge>
+          </div>
+          <div className="flex items-center gap-2 mt-0.5 text-[11px] text-text-faint">
+            <span className="num">
+              # {n(qty, 4)} {f.base}
             </span>
+            {f.days !== null ? (
+              <span title={new Date(p.fundingSinceMs).toLocaleString("ru-RU")}>◷ {age(f.days)}</span>
+            ) : (
+              <span title="позицию открывали не через терминал — время входа неизвестно">◷ ?</span>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-[200px_130px_100px] gap-x-4 gap-y-1 text-xs items-center">
+          <span className="text-[10px] text-text-faint uppercase">нога</span>
+          <span className="text-[10px] text-text-faint uppercase text-right">PnL</span>
+          <span className="text-[10px] text-text-faint uppercase text-right">фандинг</span>
+          {f.legs.map((l) => (
+            <LegRow key={l.exchange} l={l} fromEntry={p.fundingFromEntry} />
           ))}
+        </div>
 
-        {Math.abs(netDelta) > 0 && (
-          <span className="text-[11px] text-accent bg-accent/10 rounded px-1.5 py-0.5">
-            дельта {position.netDelta}
-          </span>
-        )}
-
-        <span className="ml-auto text-xs flex items-center gap-3">
-          <span>
-            <span className="text-text-faint">вход </span>
-            <span className={`num ${signColor(position.entrySpreadPct)}`}>
-              {pct(position.entrySpreadPct, 3)}
-            </span>
-          </span>
-          <span title="по марк-цене, как показывает биржа">
-            <span className="text-text-faint">на бумаге </span>
-            <span className={`num ${signColor(close?.markPnl ?? "0")}`}>
-              {close ? n(close.markPnl, 2) : "—"}
-            </span>
-          </span>
-          <span>
-            <span className="text-text-faint">закрыть сейчас </span>
-            <span className={`num font-medium ${signColor(close?.netPnl ?? "0")}`}>
-              {close ? `${parseFloat(close.netPnl) >= 0 ? "+" : ""}${n(close.netPnl, 2)}` : "—"} USDT
-            </span>
-          </span>
-          <span
-            title={
-              (position.fundingFromEntry
-                ? `накоплено с входа (${new Date(position.fundingSinceMs).toLocaleString("ru-RU")})`
-                : "накоплено за последние 7 дней: время входа неизвестно, позицию открывали не мы") +
-              "\n" +
-              position.legs
-                .filter((l) => l.side !== "FLAT")
-                .map((l) => `${exLabel(l.exchange)}: ${n(l.fundingPaid, 4)} USDT`)
-                .join("\n")
+        <div className="ml-auto flex items-center gap-5 text-xs">
+          <Metric
+            label="доход сейчас"
+            value={pctS(f.incomeAprNow, 2)}
+            tone={signColor(f.incomeAprNow ?? 0)}
+            hint={`фандинг за сутки по текущим ставкам (${usd(p.funding24hForecast, 3)}) — к марже, в годовых`}
+          />
+          <Metric label="маржа" value={plainUsd(String(f.margin))} hint="номинал входа / плечо, обе ноги" />
+          <Metric
+            label="итог"
+            value={usd(f.profit)}
+            tone={signColor(f.profit ?? 0)}
+            hint={
+              "если закрыть сейчас по стакану (проскальзывание и комиссии выхода внутри)" +
+              ` + фандинг ${p.fundingFromEntry ? "с входа" : "за 7 дней"} − комиссии входа`
             }
-          >
-            <span className="text-text-faint">фандинг </span>
-            <span className={`num font-medium ${signColor(position.fundingPnl)}`}>
-              {parseFloat(position.fundingPnl) >= 0 ? "+" : ""}
-              {n(position.fundingPnl, 3)}
+          />
+          <AprBox apr={f.apr} hint="итог к марже, растянутый на год" />
+        </div>
+
+        <div className="flex items-center gap-1 text-xs" onClick={(e) => e.stopPropagation()}>
+          <IconBtn title="показать пару в терминале" onClick={() => onSymbol(p.symbol)}>
+            <Icon d="M3 17l6-6 4 4 8-8M15 7h6v6" />
+          </IconBtn>
+          <IconBtn title="закрыть, когда спред за круг наберёт заданное" onClick={() => setWaiting(!waiting)} disabled={busy !== null}>
+            <span className="flex items-center gap-1">
+              <Icon d="M12 7v5l3 3M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z" /> по спреду
             </span>
-            <span className="text-text-faint">
-              {" "}
-              {position.fundingFromEntry ? "с входа" : "за 7 дн"} · прогноз{" "}
+          </IconBtn>
+          <IconBtn title="закрыть обе ноги по рынку" onClick={() => closePosition("market")} disabled={busy !== null}>
+            <span className="flex items-center gap-1 text-down">
+              <Icon d="M6 6l12 12M18 6L6 18" /> {busy === "market" ? "закрываю…" : "по рынку"}
             </span>
-            <span className={`num ${signColor(position.funding24hForecast)}`}>
-              {n(position.funding24hForecast, 3)}/сут
-            </span>
-            <span className="text-text-faint"> · {countdown(position.nextFundingTime)}</span>
-          </span>
-        </span>
+          </IconBtn>
+        </div>
       </div>
 
-      {close && parseFloat(close.slippageCost) > 0.01 && (
-        <div className="text-[11px] mt-1.5 text-text-faint">
-          стоимость выхода: проскальзывание{" "}
-          <span className={`num ${close.slippageDominates ? "text-down" : "text-text-dim"}`}>
-            {n(close.slippageCost, 2)}
-          </span>{" "}
-          + комиссии <span className="num text-text-dim">{n(close.feeCost, 2)}</span> USDT
-          {close.slippageDominates && (
-            <span className="text-down">
-              {" "}
-              — позиция крупнее стакана, выход дороже комиссий
-            </span>
-          )}
+      {waiting && (
+        <div className="px-4 pb-3 flex items-center gap-2 flex-wrap text-xs" onClick={(e) => e.stopPropagation()}>
+          <span className="text-text-faint">закрыть при спреде за круг</span>
+          <input
+            value={exitSpread}
+            onChange={(e) => setExitSpread(decimalInput(e.target.value))}
+            placeholder="0.30"
+            className="w-20 bg-bg-raised border border-bg-border rounded-full px-3 py-1 num"
+            inputMode="decimal"
+            autoFocus
+          />
+          <span className="text-text-faint">%</span>
+          <button
+            onClick={() => closePosition("spread")}
+            disabled={busy !== null}
+            className="rounded-full bg-accent/15 border border-accent/40 text-accent px-3 py-1 hover:bg-accent/25 disabled:opacity-50"
+          >
+            {busy === "spread" ? "ставлю…" : "Ждать спред"}
+          </button>
+          {/* Спред за круг = спред входа плюс спред закрытия: подсказываем базу */}
+          <span className="text-[11px] text-text-faint">
+            вход был {pctS(p.entrySpreadPct, 3)}, сейчас за круг <span className="num">{pctS(roundNow, 3)}</span>
+          </span>
         </div>
       )}
 
-      <div className="flex items-center gap-2 mt-2 flex-wrap">
-        <button
-          onClick={() => closePosition("market")}
-          disabled={busy !== null}
-          className="text-xs px-3 py-1 rounded border border-down/40 text-down hover:bg-down/10 disabled:opacity-50"
-        >
-          {busy === "market" ? "закрываю…" : "Закрыть по рынку"}
-        </button>
+      {(started || error) && (
+        <div className="px-4 pb-2 text-xs">
+          {started && <span className="text-up">задача закрытия {started} запущена — ход во вкладке «Активные триггеры»</span>}
+          {error && <span className="text-down">{error}</span>}
+        </div>
+      )}
+      {open && <Details f={f} roundNow={roundNow} />}
+    </div>
+  );
+}
 
-        <span className="text-text-faint text-xs">или при спреде за круг</span>
-        <input
-          value={exitSpread}
-          onChange={(e) => setExitSpread(decimalInput(e.target.value))}
-          placeholder="0.30"
-          className="w-20 bg-bg-raised border border-bg-border rounded px-2 py-1 num text-xs"
-          inputMode="decimal"
-        />
-        <span className="text-text-faint text-xs">%</span>
-        <button
-          onClick={() => closePosition("spread")}
-          disabled={busy !== null}
-          className="text-xs px-3 py-1 rounded border border-accent/40 text-accent hover:bg-accent/10 disabled:opacity-50"
-        >
-          {busy === "spread" ? "ставлю…" : "Ждать спред"}
-        </button>
+// Плечо неизвестно (0) — не пишем «0×»; маржа тогда считается без плеча
+const lev = (l: PositionLeg) => ((num(l.leverage) ?? 0) > 0 ? ` ${n(l.leverage, 0)}×` : "");
 
-        {/* Спред за круг = спред входа плюс спред закрытия; сравнивать порог
-            с обратным входом бессмысленно, поэтому подсказываем базу. */}
-        <span className="text-[11px] text-text-faint">
-          вход был {pct(position.entrySpreadPct, 3)}, сейчас за круг{" "}
-          <span className="num">
-            {pct(
-              (
-                parseFloat(position.entrySpreadPct) + parseFloat(position.exitSpreadPct)
-              ).toString(),
-              3
-            )}
-          </span>
+function LegRow({ l, fromEntry }: { l: PositionLeg; fromEntry: boolean }) {
+  const long = l.side === "LONG";
+  const margin = (Math.abs(num(l.qty) ?? 0) * (num(l.entryPrice) ?? 0)) / (num(l.leverage) || 1);
+  const pnl = num(l.unrealizedPnl);
+  return (
+    <>
+      <span className="flex items-center gap-1.5">
+        <span className={`h-2 w-2 rounded-full ${long ? "bg-up" : "bg-down"}`} aria-hidden />
+        <span className="text-text">{exLabel(l.exchange)}</span>
+        <span className="text-[10px] text-text-faint">
+          {long ? "лонг" : "шорт"} · фьюч{lev(l)}
         </span>
+      </span>
+      <span className={`num text-right ${signColor(l.unrealizedPnl)}`} title="по марк-цене, как показывает биржа">
+        {usd(l.unrealizedPnl)}{" "}
+        {pnl !== null && margin > 0 && <span className="text-[10px] opacity-80">({pctS((pnl / margin) * 100, 1)})</span>}
+      </span>
+      <span
+        className={`num text-right ${signColor(l.fundingPaid)}`}
+        title={fromEntry ? "с входа" : "за последние 7 дней: время входа неизвестно"}
+      >
+        {usd(l.fundingPaid, 3)}
+      </span>
+    </>
+  );
+}
 
-        {started && <span className="text-[11px] text-up">задача {started} запущена</span>}
-        {error && <span className="text-[11px] text-down">{error}</span>}
+function Details({ f, roundNow }: { f: Figures; roundNow: number }) {
+  const { p } = f;
+  const close = p.close;
+  const delta = num(p.netDelta);
+  return (
+    <div className="border-t border-bg-border px-4 py-3 grid gap-4 [grid-template-columns:repeat(auto-fit,minmax(260px,1fr))] text-xs">
+      {f.legs.map((l) => {
+        const rate = num(l.fundingRatePct);
+        const perDay = rate === null ? null : (rate * 24) / (l.fundingIntervalHours || 8);
+        return (
+          <div key={l.exchange}>
+            <div className="text-[11px] text-text-faint mb-1">
+              {l.side === "LONG" ? "Лонг" : "Шорт"} · {exLabel(l.exchange)} · фьючерс{lev(l)}
+            </div>
+            <Line label="вход → сейчас" value={`${price(l.entryPrice)} → ${price(l.markPrice)}`} />
+            <Line label="номинал сейчас" value={plainUsd(l.notional)} />
+            {l.liquidationPrice && (
+              <Line
+                label="ликвидация"
+                value={`${price(l.liquidationPrice)}${l.liquidationDistancePct ? ` · ${n(l.liquidationDistancePct, 1)}% до неё` : ""}`}
+              />
+            )}
+            <FundingEffectLine side={l.side === "LONG" ? "long" : "short"} ratePctDay={perDay} />
+            <Line label="следующая выплата" value={usd(l.fundingNext, 4)} tone={signColor(l.fundingNext)} />
+          </div>
+        );
+      })}
+      <div>
+        <div className="text-[11px] text-text-faint mb-1">Связка</div>
+        <Line label="спред входа" value={pctS(p.entrySpreadPct, 3)} tone={signColor(p.entrySpreadPct)} />
+        <Line label="спред за круг сейчас" value={pctS(roundNow, 3)} tone={signColor(roundNow)} />
+        <Line label="цена на бумаге" value={usd(close?.markPnl ?? p.pricePnl)} tone={signColor(close?.markPnl ?? p.pricePnl)} />
+        {close && (
+          <Line
+            label="выход по стакану"
+            value={`${usd(-(num(close.slippageCost) ?? 0))} проскальз. ${usd(-(num(close.feeCost) ?? 0))} комиссии`}
+            tone={close.slippageDominates ? "text-down" : "text-text-dim"}
+          />
+        )}
+        <Line label="если закрыть сейчас" value={usd(f.closeNow)} tone={signColor(f.closeNow ?? 0)} />
+        <Line
+          label={`фандинг ${p.fundingFromEntry ? "с входа" : "за 7 дн"}`}
+          value={usd(p.fundingPnl, 3)}
+          tone={signColor(p.fundingPnl)}
+        />
+        <Line
+          label="комиссии входа"
+          value={p.entryFees === null ? "неизвестны" : `${usd(-f.entryFees, 3)}${p.entryFeesEstimated ? " · часть по ставке" : ""}`}
+          tone="text-down"
+        />
+        <Line
+          label="фандинг прогноз"
+          value={`${usd(p.funding24hForecast, 3)}/сут · выплата через ${countdown(p.nextFundingTime)}`}
+          tone={signColor(p.funding24hForecast)}
+        />
+        {f.days !== null && <Line label="дней" value={f.days.toFixed(1)} />}
+        {close?.slippageDominates && (
+          <div className="text-down mt-1">позиция крупнее стакана: выход дороже комиссий</div>
+        )}
+        {delta !== null && delta !== 0 && (
+          <div className="text-accent mt-1">▲ ноги разного объёма: перекос {p.netDelta} {f.base}</div>
+        )}
       </div>
     </div>
   );

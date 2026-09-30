@@ -11,6 +11,22 @@ import {
 } from "../lib/api";
 import { usePolling } from "../hooks/usePolling";
 import { PositionsPanel } from "./PositionsPanel";
+import {
+  AprBox,
+  Badge,
+  FundingEffectLine,
+  Icon,
+  IconBtn,
+  Line,
+  Metric,
+  SectionTitle,
+  TotalsLine,
+  age,
+  num,
+  pctS,
+  plainUsd,
+  usd,
+} from "./portfolioUi";
 import { decimalInput, exLabel, n, price, signColor } from "../lib/format";
 
 // Портфель — все позиции в одном месте:
@@ -37,21 +53,6 @@ const TAKER: Record<string, number> = {
   "gate:spot": 0.001,
   "bybit:spot": 0.001,
 };
-
-const num = (v: string | null | undefined) => (v === null || v === undefined || v === "" ? null : parseFloat(v));
-const usd = (v: string | number | null | undefined, digits = 2) => {
-  const x = typeof v === "number" ? v : num(v);
-  return x === null || !Number.isFinite(x) ? "—" : `${x >= 0 ? "+" : "−"}$${Math.abs(x).toFixed(digits)}`;
-};
-const plainUsd = (v: string | null | undefined) => {
-  const x = num(v);
-  return x === null ? "—" : `$${x.toFixed(2)}`;
-};
-const pctS = (v: string | number | null | undefined, digits = 2) => {
-  const x = typeof v === "number" ? v : num(v);
-  return x === null || !Number.isFinite(x) ? "—" : `${x >= 0 ? "+" : ""}${x.toFixed(digits)}%`;
-};
-const age = (days: number) => (days < 1 ? `${Math.max(1, Math.round(days * 24))}ч` : `${Math.floor(days)}д`);
 
 export function PortfolioPanel({ onSymbol }: { onSymbol: (symbol: string) => void }) {
   const [status, setStatus] = useState<"open" | "closed">("open");
@@ -92,18 +93,11 @@ export function PortfolioPanel({ onSymbol }: { onSymbol: (symbol: string) => voi
 
       {/* Закрытые связки с бирж живут в «Истории PnL», поэтому здесь
           биржевой раздел только у открытых */}
-      {status === "open" && (
-        <>
-          <SectionTitle title="С бирж" hint="залив и всё, что видно по ключам" />
-          <PositionsPanel onSymbol={onSymbol} />
-        </>
-      )}
+      {status === "open" && <PositionsPanel onSymbol={onSymbol} />}
 
-      <div className="px-3 py-1.5 border-y border-bg-border bg-bg-raised/40 flex items-center gap-x-4 gap-y-1 flex-wrap">
-        <span className="text-[11px] uppercase tracking-wide text-text-dim font-medium">Ручные</span>
-        <span className="text-[11px] text-text-faint">спот, стейкинг, Variational</span>
+      <SectionTitle title="Ручные" hint="спот, стейкинг, Variational">
         <Totals rows={rows} status={status} />
-      </div>
+      </SectionTitle>
 
       {editing && (
         <Editor
@@ -116,7 +110,7 @@ export function PortfolioPanel({ onSymbol }: { onSymbol: (symbol: string) => voi
       )}
 
       {!list.data ? (
-        <div className="p-4 text-xs text-text-faint">{list.error ?? "загрузка портфеля…"}</div>
+        <div className="p-4 text-xs text-text-faint">{list.error ?? "загрузка ручных позиций…"}</div>
       ) : rows.length === 0 ? (
         <div className="p-6 text-sm text-text-faint text-center">
           {status === "open"
@@ -134,43 +128,21 @@ export function PortfolioPanel({ onSymbol }: { onSymbol: (symbol: string) => voi
   );
 }
 
-function SectionTitle({ title, hint }: { title: string; hint: string }) {
-  return (
-    <div className="px-3 py-1.5 border-b border-bg-border bg-bg-raised/40 flex items-baseline gap-2">
-      <span className="text-[11px] uppercase tracking-wide text-text-dim font-medium">{title}</span>
-      <span className="text-[11px] text-text-faint">{hint}</span>
-    </div>
-  );
-}
-
 function Totals({ rows, status }: { rows: PortfolioPosition[]; status: string }) {
   const live = rows.filter((r) => !r.draft);
   if (live.length === 0) return null;
   const sum = (f: (r: PortfolioPosition) => string | null) => live.reduce((s, r) => s + (num(f(r)) ?? 0), 0);
   const margin = sum((r) => r.margin);
-  const profit = sum((r) => r.profit);
-  const income = sum((r) => r.funding) + sum((r) => r.staking);
   const nowApr = margin > 0 ? live.reduce((s, r) => s + (num(r.incomeAprNowPct) ?? 0) * (num(r.margin) ?? 0), 0) / margin : null;
   return (
-    <div className="flex items-center gap-4 text-xs text-text-faint flex-wrap">
-      <span>
-        позиций <b className="text-text num">{live.length}</b>
-      </span>
-      <span>
-        маржа <b className="text-text num">${margin.toFixed(2)}</b>
-      </span>
-      <span>
-        фандинг и стейкинг <b className={`num ${signColor(income)}`}>{usd(income)}</b>
-      </span>
-      <span>
-        итог <b className={`num ${signColor(profit)}`}>{usd(profit)}</b>
-      </span>
-      {status === "open" && nowApr !== null && (
-        <span title="фандинг и стейкинг за сутки по текущим ставкам — к марже, в годовых">
-          доход сейчас <b className={`num ${signColor(nowApr)}`}>{pctS(nowApr, 1)}</b>
-        </span>
-      )}
-    </div>
+    <TotalsLine
+      count={live.length}
+      margin={margin}
+      incomeLabel="фандинг и стейкинг"
+      income={sum((r) => r.funding) + sum((r) => r.staking)}
+      profit={sum((r) => r.profit)}
+      nowApr={status === "open" ? nowApr : null}
+    />
   );
 }
 
@@ -200,7 +172,7 @@ function Card({ p, onEdit, onChanged }: { p: PortfolioPosition; onEdit: () => vo
   return (
     <div className="rounded-xl border border-bg-border bg-bg-raised/30">
       <div className="flex items-center gap-4 px-4 py-3 flex-wrap cursor-pointer" onClick={() => setOpen(!open)}>
-        <div className="min-w-[120px]">
+        <div className="w-[150px] shrink-0">
           <div className="flex items-center gap-1.5">
             <span className="font-semibold">{p.base}</span>
             <Badge tone={p.status === "open" ? "up" : "dim"}>{p.status === "open" ? "OPEN" : "CLOSED"}</Badge>
@@ -216,7 +188,7 @@ function Card({ p, onEdit, onChanged }: { p: PortfolioPosition; onEdit: () => vo
           </div>
         </div>
 
-        <div className="grid grid-cols-[auto_auto_auto] gap-x-5 gap-y-1 text-xs items-center">
+        <div className="grid grid-cols-[200px_130px_100px] gap-x-4 gap-y-1 text-xs items-center">
           <span className="text-[10px] text-text-faint uppercase">нога</span>
           <span className="text-[10px] text-text-faint uppercase text-right">PnL</span>
           <span className="text-[10px] text-text-faint uppercase text-right">фандинг / доход</span>
@@ -242,15 +214,7 @@ function Card({ p, onEdit, onChanged }: { p: PortfolioPosition; onEdit: () => vo
               tone={signColor(p.profit)}
               hint="цена обеих ног + фандинг + стейкинг − комиссии"
             />
-            <div
-              className={`rounded-lg px-3 py-1.5 text-center ${
-                apr === null ? "bg-bg-raised" : apr >= 0 ? "bg-up/15 text-up" : "bg-down/15 text-down"
-              }`}
-              title={apr === null ? "позиции меньше суток — APR ещё не показателен" : "итог к марже, растянутый на год"}
-            >
-              <div className="text-lg font-semibold num leading-tight">{apr === null ? "—" : pctS(apr, 1)}</div>
-              <div className="text-[10px] uppercase opacity-80">APR</div>
-            </div>
+            <AprBox apr={apr} hint="итог к марже, растянутый на год" />
           </div>
         )}
 
@@ -280,7 +244,7 @@ function Card({ p, onEdit, onChanged }: { p: PortfolioPosition; onEdit: () => vo
           )}
           <IconBtn
             title="удалить"
-            onClick={() => act(() => api.portfolioDelete(p.id), `Удалить позицию ${p.base} из портфеля?`)}
+            onClick={() => act(() => api.portfolioDelete(p.id), `Удалить ручную позицию ${p.base}?`)}
             disabled={busy}
           >
             <Icon d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" />
@@ -603,75 +567,6 @@ function Field({ label, action, children }: { label: string; action?: React.Reac
   );
 }
 
-function Badge({ tone, children }: { tone: "up" | "dim" | "accent"; children: React.ReactNode }) {
-  const cls = tone === "up" ? "text-up border-up/40 bg-up/10" : tone === "accent" ? "text-accent border-accent/40 bg-accent/10" : "text-text-dim border-bg-border";
-  return <span className={`text-[9px] font-semibold rounded-full border px-1.5 py-0.5 ${cls}`}>{children}</span>;
-}
-
-function Metric({ label, value, tone, hint }: { label: string; value: string; tone?: string; hint?: string }) {
-  return (
-    <div className="text-right" title={hint}>
-      <div className="text-[10px] text-text-faint uppercase">{label}</div>
-      <div className={`num ${tone ?? "text-text"}`}>{value}</div>
-    </div>
-  );
-}
-
-function Line({ label, value, tone }: { label: string; value: string; tone?: string }) {
-  return (
-    <div className="flex justify-between gap-3 py-0.5">
-      <span className="text-text-faint">{label}</span>
-      <span className={`num text-right ${tone ?? "text-text"}`}>{value}</span>
-    </div>
-  );
-}
-
-function IconBtn({
-  title,
-  onClick,
-  disabled,
-  children,
-}: {
-  title: string;
-  onClick: () => void;
-  disabled?: boolean;
-  children: React.ReactNode;
-}) {
-  return (
-    <button
-      title={title}
-      aria-label={title}
-      onClick={onClick}
-      disabled={disabled}
-      className="rounded px-2 py-1 text-text-dim hover:text-text hover:bg-bg-raised disabled:opacity-40"
-    >
-      {children}
-    </button>
-  );
-}
-
-// Иконки — простые SVG-контуры: символы вроде ⧉ и 🗑 в браузере без
-// эмодзи-шрифта превращались в пустые квадраты
-function Icon({ d }: { d: string }) {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
-      strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-      <path d={d} />
-    </svg>
-  );
-}
-
-/** Ставка сейчас — как она действует на ногу: лонг платит положительную
- * ставку, шорт её получает. Голая ставка «+0.077%» у лонга читалась как доход. */
 function FundingNowLine({ l }: { l: PortfolioLeg }) {
-  const rate = num(l.fundingRateDayPct);
-  if (rate === null) return <Line label="фандинг сейчас" value="—" />;
-  const effect = l.side === "long" ? -rate : rate;
-  return (
-    <Line
-      label="фандинг сейчас"
-      value={`${effect >= 0 ? "получаете" : "платите"} ${Math.abs(effect).toFixed(4)}%/сут`}
-      tone={signColor(effect)}
-    />
-  );
+  return <FundingEffectLine side={l.side} ratePctDay={num(l.fundingRateDayPct)} />;
 }

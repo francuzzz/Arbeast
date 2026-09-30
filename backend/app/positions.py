@@ -413,7 +413,9 @@ _entry_cache: tuple[float, dict[str, float]] = (0.0, {})
 
 
 def entry_time_ms(symbol: str) -> int | None:
-    """Когда открыт незакрытый круг по паре, по журналу охоты. None — неизвестно.
+    """Когда открыт незакрытый круг по паре. None — неизвестно.
+
+    Сначала журнал охоты, затем журнал порций — там и ручные заливы.
 
     Фандинг за фиксированные семь дней вводит в заблуждение: у позиции,
     открытой час назад, он показывал бы выплаты по прошлым позициям той же
@@ -422,12 +424,17 @@ def entry_time_ms(symbol: str) -> int | None:
     global _entry_cache
     now = time.time()
     if now - _entry_cache[0] > ENTRY_TTL_SEC:
+        from . import fills as fills_journal
         from . import journal
+        from .network import current
 
-        opened: dict[str, float] = {}
+        # Ручные заливы в журнал охоты не попадают — их вход по журналу порций
+        opened: dict[str, float] = fills_journal.open_since(current())
+        rounds_seen: set[str] = set()
         for r in journal.load_rounds():
-            if r.dry or r.is_closed or r.symbol in opened:
+            if r.dry or r.is_closed or r.symbol in rounds_seen:
                 continue
+            rounds_seen.add(r.symbol)
             opened[r.symbol] = r.entry_ts
         _entry_cache = (now, opened)
     ts = _entry_cache[1].get(symbol)

@@ -52,6 +52,17 @@ WS_MAINNET = "wss://fstream.binance.com/stream"
 ORDER_DOES_NOT_EXIST = -2013
 
 
+def _leverage(p: dict) -> Decimal:
+    """Плечо позиции. В /fapi/v3/positionRisk поля leverage больше нет —
+    восстанавливаем из номинала и начальной маржи."""
+    if p.get("leverage"):
+        return Decimal(p["leverage"])
+    margin = Decimal(p.get("positionInitialMargin") or p.get("initialMargin") or "0")
+    notional = abs(Decimal(p.get("notional") or "0"))
+    if margin <= 0 or notional <= 0:
+        return Decimal(0)
+    return (notional / margin).quantize(Decimal(1))
+
 class BinanceFutures(ExchangeAdapter):
     name = "binance"
 
@@ -208,7 +219,7 @@ class BinanceFutures(ExchangeAdapter):
                     entry_price=Decimal(p["entryPrice"]),
                     mark_price=Decimal(p["markPrice"]),
                     unrealized_pnl=Decimal(p["unRealizedProfit"]),
-                    leverage=Decimal(p.get("leverage", "0")),
+                    leverage=_leverage(p),
                     raw=p,
                 )
             )

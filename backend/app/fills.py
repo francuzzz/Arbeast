@@ -132,6 +132,49 @@ def read(network: str, symbol: str | None = None, origin: str | None = None,
     return out
 
 
+def open_since(network: str) -> dict[str, float]:
+    """Начало незакрытой серии заливов по каждой паре — время входа позиции.
+
+    Идём по порциям от старых к новым: заливы прибавляют объём, выходы
+    вычитают; когда объём возвращается к нулю, серия закрыта и следующий
+    залив начинает новую. Позицию, закрытую мимо терминала, журнал не видит —
+    тогда вход окажется раньше настоящего, поэтому журнал охоты главнее.
+    """
+    net: dict[str, Decimal] = {}
+    since: dict[str, float] = {}
+    for r in sorted(read(network, limit=100_000), key=lambda r: r.ts):
+        qty = min(r.buy_qty, r.sell_qty)
+        if r.reduce_only:
+            net[r.symbol] = net.get(r.symbol, Decimal(0)) - qty
+            if net[r.symbol] <= qty * Decimal("0.001"):
+                net.pop(r.symbol, None)
+                since.pop(r.symbol, None)
+        else:
+            if r.symbol not in since:
+                since[r.symbol] = r.ts
+            net[r.symbol] = net.get(r.symbol, Decimal(0)) + qty
+    return since
+
+
+def entry_fees(network: str, symbol: str, since_ts: float) -> tuple[Decimal, bool]:
+    """Комиссии входа открытой позиции, USDT (положительное число) и признак оценки.
+
+    Складываются заливы по паре с момента входа. У порции без подобранных
+    комиссий — оценка: половина тейкерской ставки круга (fee_pct — вход и
+    выход обеих ног) от номинала порции.
+    """
+    total, estimated = Decimal(0), False
+    for r in read(network, symbol, limit=2000):
+        if r.reduce_only or r.ts < since_ts:
+            continue
+        if r.commission_usdt is not None and r.enriched:
+            total += -r.commission_usdt
+        else:
+            total += r.buy_qty * r.buy_price * r.fee_pct / Decimal(200)
+            estimated = True
+    return total, estimated
+
+
 # --- комиссии порций по данным биржи ---
 
 # Начисление комиссии относится к порции, если пришло не раньше чем за столько

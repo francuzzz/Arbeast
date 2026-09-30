@@ -94,3 +94,66 @@ async def test_enrich_waits_while_exchange_has_not_shown_commission_yet(tmp_path
     finally:
         fills.configure(None)
         reset_adapters()
+
+
+def test_entry_fees_sum_entries_since_open_and_estimate_missing(tmp_path):
+    """Комиссии входа позиции с бирж: заливы с момента входа. Выходы и
+    прошлые круги не в счёт; у порции без подобранных комиссий — оценка по
+    половине ставки круга."""
+    fills.configure(tmp_path / "fills.jsonl")
+
+    def rec(i: int, ts: float, reduce_only=False, commission=None):
+        return fills.FillRecord(
+            id=f"j-{i}", job_id="j", network="mainnet", origin="manual", symbol="ATOMUSDT",
+            ts=ts, reduce_only=reduce_only, long_exchange="binance", short_exchange="aster",
+            buy_qty=D("10"), buy_price=D("4"), sell_qty=D("10"), sell_price=D("4"),
+            spread_pct=D("0.3"), fee_pct=D("0.2"),
+            commission_usdt=commission, enriched=commission is not None,
+        )
+
+    try:
+        fills.append(rec(1, 100.0, commission=D("-1")))                  # прошлый круг
+        fills.append(rec(2, 150.0, reduce_only=True, commission=D("-1")))  # его выход
+        fills.append(rec(3, 200.0, commission=D("-0.05")))
+        fills.append(rec(4, 210.0))                                       # без комиссий: 40 × 0.1 %
+        total, estimated = fills.entry_fees("mainnet", "ATOMUSDT", 199.0)
+        assert total == D("0.09")
+        assert estimated
+        total, estimated = fills.entry_fees("mainnet", "ATOMUSDT", 205.0)
+        assert (total, estimated) == (D("0.04"), True)
+    finally:
+        fills.configure(None)
+
+
+def test_open_since_starts_after_the_last_full_exit(tmp_path):
+    """Вход ручного залива — первая порция серии, начатой после полного выхода."""
+    fills.configure(tmp_path / "fills.jsonl")
+
+    def rec(i: int, ts: float, qty: str, reduce_only=False, symbol="ATOMUSDT"):
+        return fills.FillRecord(
+            id=f"j-{i}", job_id="j", network="mainnet", origin="manual", symbol=symbol,
+            ts=ts, reduce_only=reduce_only, long_exchange="binance", short_exchange="aster",
+            buy_qty=D(qty), buy_price=D("4"), sell_qty=D(qty), sell_price=D("4"),
+            spread_pct=D("0.3"), fee_pct=D("0.2"),
+        )
+
+    try:
+        fills.append(rec(1, 100.0, "10"))
+        fills.append(rec(2, 110.0, "10", reduce_only=True))   # круг закрыт
+        fills.append(rec(3, 200.0, "10"))
+        fills.append(rec(4, 210.0, "5", reduce_only=True))    # частичный выход — вход прежний
+        fills.append(rec(5, 220.0, "10"))
+        fills.append(rec(6, 300.0, "7", symbol="EDGEUSDT"))
+        fills.append(rec(7, 310.0, "7", reduce_only=True, symbol="EDGEUSDT"))
+        assert fills.open_since("mainnet") == {"ATOMUSDT": 200.0}
+    finally:
+        fills.configure(None)
+
+
+def test_binance_leverage_comes_from_initial_margin_in_v3():
+    """/fapi/v3/positionRisk без поля leverage: 龙虾 показывал «фьюч 0×»."""
+    from app.exchanges.binance import _leverage
+
+    assert _leverage({"notional": "-69.67", "positionInitialMargin": "23.2233"}) == D(3)
+    assert _leverage({"leverage": "5"}) == D(5)
+    assert _leverage({"notional": "0", "initialMargin": "0"}) == D(0)

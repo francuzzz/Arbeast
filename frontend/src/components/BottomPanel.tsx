@@ -17,7 +17,7 @@ const TABS: { id: Tab; label: string; badge?: (jobs: Job[], guards: Guard[]) => 
   { id: "hunter", label: "Охотник" },
   { id: "funding", label: "Фандинг" },
   { id: "basis", label: "Анализатор" },
-  { id: "portfolio", label: "Портфель" },
+  { id: "portfolio", label: "Позиции" },
   {
     id: "jobs",
     label: "Активные триггеры",

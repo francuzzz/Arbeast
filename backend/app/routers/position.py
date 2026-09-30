@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from decimal import Decimal
 
 from fastapi import APIRouter, HTTPException, Query
@@ -66,7 +67,33 @@ def _close_json(close: CloseEstimate) -> dict:
     }
 
 
+# Панель опрашивает список раз в три секунды, а журнал порций читается с
+# диска целиком — кэш на полминуты
+ENTRY_FEES_TTL_SEC = 30.0
+_entry_fees_cache: dict[tuple[str, int], tuple[float, tuple[str, bool]]] = {}
+
+
+def _entry_fees(pos: SpreadPosition) -> tuple[str | None, bool]:
+    """Комиссии входа по журналу порций — только когда вход известен."""
+    if not pos.funding_from_entry:
+        return None, False
+    key = (pos.symbol, pos.since_ms)
+    hit = _entry_fees_cache.get(key)
+    if hit and time.time() - hit[0] < ENTRY_FEES_TTL_SEC:
+        return hit[1]
+    from .. import fills as fills_journal
+    from ..network import current
+
+    # since_ms — секундой раньше входа (см. spread_position)
+    total, estimated = fills_journal.entry_fees(current(), pos.symbol, pos.since_ms / 1000 - 5)
+    if len(_entry_fees_cache) > 200:
+        _entry_fees_cache.clear()
+    _entry_fees_cache[key] = (time.time(), (str(total), estimated))
+    return str(total), estimated
+
+
 def _json(pos: SpreadPosition) -> dict:
+    entry_fees, entry_fees_estimated = _entry_fees(pos)
     return {
         "symbol": pos.symbol,
         "isOpen": pos.is_open,
@@ -85,6 +112,8 @@ def _json(pos: SpreadPosition) -> dict:
         "openedAt": pos.opened_at,
         "fundingSinceMs": pos.since_ms,
         "fundingFromEntry": pos.funding_from_entry,
+        "entryFees": entry_fees,
+        "entryFeesEstimated": entry_fees_estimated,
         "close": _close_json(pos.close) if pos.close else None,
     }
 

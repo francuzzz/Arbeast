@@ -344,6 +344,9 @@ export interface SpreadPosition {
   // С какого момента посчитан fundingPnl
   fundingSinceMs: number;
   fundingFromEntry: boolean;
+  // Комиссии входа по журналу порций, USDT; null — вход неизвестен
+  entryFees: string | null;
+  entryFeesEstimated: boolean;
   nextFundingTime: number;
   entrySpreadPct: string;
   exitSpreadPct: string;
