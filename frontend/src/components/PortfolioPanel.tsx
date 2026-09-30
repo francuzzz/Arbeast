@@ -80,7 +80,7 @@ export function PortfolioPanel({ onSymbol }: { onSymbol: (symbol: string) => voi
         </div>
         {status === "closed" && (
           <span className="text-[11px] text-text-faint">
-            закрытые связки с бирж — во вкладке «История PnL»
+            закрытые связки с бирж — во вкладке «Балансы», по связкам
           </span>
         )}
         <button
@@ -91,7 +91,7 @@ export function PortfolioPanel({ onSymbol }: { onSymbol: (symbol: string) => voi
         </button>
       </div>
 
-      {/* Закрытые связки с бирж живут в «Истории PnL», поэтому здесь
+      {/* Закрытые связки с бирж живут в «Балансах» (по связкам), поэтому здесь
           биржевой раздел только у открытых */}
       {status === "open" && <PositionsPanel onSymbol={onSymbol} />}
 

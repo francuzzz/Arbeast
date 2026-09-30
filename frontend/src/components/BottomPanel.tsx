@@ -2,7 +2,6 @@ import { useState } from "react";
 import type { FundingFarmRow, Guard, Job } from "../lib/api";
 import { JobsPanel } from "./JobsPanel";
 import { GuardsPanel } from "./GuardsPanel";
-import { PnlHistory } from "./PnlHistory";
 import { BalancesPanel } from "./BalancesPanel";
 import { ScannerPanel } from "./ScannerPanel";
 import { HunterPanel } from "./HunterPanel";
@@ -10,7 +9,7 @@ import { FundingPanel } from "./FundingPanel";
 import { BasisPanel } from "./BasisPanel";
 import { PortfolioPanel } from "./PortfolioPanel";
 
-type Tab = "scanner" | "hunter" | "funding" | "basis" | "portfolio" | "jobs" | "pnl" | "balances";
+type Tab = "scanner" | "hunter" | "funding" | "basis" | "portfolio" | "jobs" | "balances";
 
 const TABS: { id: Tab; label: string; badge?: (jobs: Job[], guards: Guard[]) => number }[] = [
   { id: "scanner", label: "Сканер" },
@@ -25,7 +24,6 @@ const TABS: { id: Tab; label: string; badge?: (jobs: Job[], guards: Guard[]) => 
       jobs.filter((j) => j.status === "WAITING" || j.status === "FILLING").length +
       guards.filter((g) => g.status === "WATCHING" || g.status === "CLOSING").length,
   },
-  { id: "pnl", label: "История PnL" },
   { id: "balances", label: "Балансы" },
 ];
 
@@ -40,7 +38,6 @@ interface Props {
   onPickSymbol: (symbol: string) => void;
   // Открыть пару фарма в терминале: пара, направление и триггер входа
   onOpenFarm: (row: FundingFarmRow) => void;
-  symbol: string;
 }
 
 export function BottomPanel({
@@ -52,7 +49,6 @@ export function BottomPanel({
   exchangeB,
   onPickSymbol,
   onOpenFarm,
-  symbol,
 }: Props) {
   // Первым показываем охотника: с него начинается работа, а позиции и так
   // видны в верхней части терминала
@@ -100,9 +96,6 @@ export function BottomPanel({
             <GuardsPanel guards={guards} onChanged={onJobsChanged} />
             <JobsPanel jobs={jobs} onChanged={onJobsChanged} />
           </>
-        )}
-        {tab === "pnl" && (
-          <PnlHistory exchangeA={exchangeA} exchangeB={exchangeB} symbol={symbol} />
         )}
         {tab === "balances" && <BalancesPanel />}
         {tab === "portfolio" && <PortfolioPanel onSymbol={onPickSymbol} />}

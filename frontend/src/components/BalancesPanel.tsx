@@ -1,10 +1,14 @@
-import { api, type CapitalReport, type IncomeReport, type VenueCapital } from "../lib/api";
+import { api, type CapitalReport, type IncomeReport, type PositionList, type VenueCapital } from "../lib/api";
 import { usePolling } from "../hooks/usePolling";
 import { n, exLabel, signColor } from "../lib/format";
 import { CapitalChart } from "./CapitalChart";
 import { IncomePanel, yieldOf } from "./IncomePanel";
+import { PairsIncome } from "./PairsIncome";
+import { FillsJournal } from "./FillsJournal";
 
-// Капитал по всем биржам с ключами — независимо от верхнего переключателя пары.
+// Капитал и заработок по всем биржам с ключами — независимо от верхнего
+// переключателя пары. Здесь же бывшая «История PnL»: итоги по связкам и
+// журнал порций.
 //
 // Связка держит ноги на разных биржах: убыток одной ноги ест маржу своей биржи,
 // а прибыль другой копится на чужой. 22.09.2026 по BTWUSDT на Binance было
@@ -47,6 +51,8 @@ export function BalancesPanel() {
   const cap = usePolling<CapitalReport>(() => api.capital(), 5000, []);
   // Начисления бирж меняются раз в выплату, бэкенд и так кэширует на 5 минут
   const income = usePolling<IncomeReport>(() => api.income(), 60000, []);
+  // Нереализованное по открытым связкам — для строк «по связкам»
+  const positions = usePolling<PositionList>(() => api.positionList(), 30000, []);
   const d = cap.data;
 
   if (!d) {
@@ -65,11 +71,13 @@ export function BalancesPanel() {
         </div>
       )}
       <CapitalChart />
-      <div className="grid gap-3 p-3 [grid-template-columns:repeat(auto-fill,minmax(260px,1fr))]">
+      <div className="grid gap-3 p-3 border-b border-bg-border [grid-template-columns:repeat(auto-fill,minmax(260px,1fr))]">
         {d.venues.map((v) => (
           <VenueCard key={v.exchange} v={v} />
         ))}
       </div>
+      {income.data && <PairsIncome income={income.data} positions={positions.data} />}
+      <FillsJournal />
     </div>
   );
 }

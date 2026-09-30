@@ -61,6 +61,8 @@ class IncomeReport:
     windows: dict[str, Totals] = field(default_factory=dict)
     by_exchange: dict[str, Totals] = field(default_factory=dict)       # за 30 дней
     by_symbol: dict[str, dict[str, Decimal]] = field(default_factory=dict)  # монета → окно → фандинг
+    # Связки: монета → окно → все статьи. Обе ноги символа вместе, по всем биржам
+    pairs: dict[str, dict[str, Totals]] = field(default_factory=dict)
     daily: dict[int, Totals] = field(default_factory=dict)             # начало дня UTC, мс → итоги
     errors: dict[str, str] = field(default_factory=dict)
     truncated: list[str] = field(default_factory=list)
@@ -113,6 +115,11 @@ def build(rows_by_exchange: dict[str, list[Income]], rates: dict[str, Decimal], 
             day = r.time // DAY_MS * DAY_MS
             if day in rep.daily:
                 rep.daily[day].add(r.income_type, amount)
+            if r.symbol:
+                pair = rep.pairs.setdefault(r.symbol, {w: Totals() for w in WINDOWS})
+                for window, days in WINDOWS.items():
+                    if age_ms <= days * DAY_MS:
+                        pair[window].add(r.income_type, amount)
             if r.income_type == FUNDING and r.symbol:
                 sym = rep.by_symbol.setdefault(r.symbol, {w: ZERO for w in WINDOWS})
                 for window, days in WINDOWS.items():

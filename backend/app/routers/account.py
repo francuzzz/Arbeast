@@ -89,6 +89,10 @@ async def income() -> dict:
             ({"symbol": s, **{w: str(v) for w, v in by_w.items()}} for s, by_w in rep.by_symbol.items()),
             key=lambda row: -abs(float(row["30d"])),
         ),
+        "pairs": sorted(
+            ({"symbol": s, "windows": {w: totals(t) for w, t in by_w.items()}} for s, by_w in rep.pairs.items()),
+            key=lambda row: -abs(float(row["windows"]["30d"]["net"])),
+        ),
         "daily": [{"day": day, **totals(t)} for day, t in sorted(rep.daily.items())],
         "errors": rep.errors,
         "truncated": rep.truncated,

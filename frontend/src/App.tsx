@@ -170,7 +170,6 @@ export default function App() {
           exchangeB={exchangeB}
           onPickSymbol={setSymbol}
           onOpenFarm={openFarm}
-          symbol={symbol}
         />
       </div>
 

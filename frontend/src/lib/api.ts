@@ -955,6 +955,8 @@ export interface IncomeReport {
   windows: Record<"24h" | "7d" | "30d", IncomeTotals & { days: number }>;
   byExchange: Record<string, IncomeTotals>;
   bySymbol: { symbol: string; "24h": string; "7d": string; "30d": string }[];
+  // Связки: обе ноги символа по всем биржам, статьи по окнам
+  pairs: { symbol: string; windows: Record<"24h" | "7d" | "30d", IncomeTotals> }[];
   daily: (IncomeTotals & { day: number })[];
   errors: Record<string, string>;
   truncated: string[];

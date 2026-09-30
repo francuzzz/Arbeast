@@ -4,7 +4,8 @@ import { exLabel, n, signColor } from "../lib/format";
 
 // Доходность по начислениям бирж: фандинг, закрытый PnL, комиссии — за сутки,
 // неделю и 30 дней, к текущему капиталу и в годовых. Счёт в основном фармит
-// фандинг, поэтому он отдельной строкой и отдельным графиком по дням.
+// фандинг, поэтому он отдельной строкой и отдельным графиком по дням. Разбивка
+// по монетам — ниже, в «по связкам» (PairsIncome).
 
 // Один ряд — синий из категориальной палитры (проверена на фоне #131519)
 const C = { bar: "#3987e5", grid: "#22262e", axis: "#5c6470", zero: "#8b93a1" };
@@ -130,7 +131,6 @@ export function IncomePanel({
         </div>
 
         <FundingByDay daily={income.daily} />
-        <FundingBySymbol rows={income.bySymbol} />
       </div>
     </div>
   );
@@ -200,44 +200,6 @@ function TipRow({ label, value }: { label: string; value: string }) {
     <div className="flex justify-between gap-4">
       <span className="text-text-dim">{label}</span>
       <span className="num text-text">{signed(value, 4)} USDT</span>
-    </div>
-  );
-}
-
-function FundingBySymbol({ rows }: { rows: IncomeReport["bySymbol"] }) {
-  const top = rows.slice(0, 8);
-  return (
-    <div>
-      <div className="text-[11px] text-text-dim mb-1">фандинг по монетам</div>
-      {top.length === 0 ? (
-        <div className="text-xs text-text-faint py-4">начислений фандинга за 30 дней нет</div>
-      ) : (
-        <table className="w-full text-xs">
-          <thead>
-            <tr className="text-text-faint">
-              <th className="font-normal text-left py-1">монета</th>
-              <th className="font-normal text-right py-1">сутки</th>
-              <th className="font-normal text-right py-1">7 дней</th>
-              <th className="font-normal text-right py-1">30 дней</th>
-            </tr>
-          </thead>
-          <tbody>
-            {top.map((r) => (
-              <tr key={r.symbol} className="border-t border-bg-border num">
-                <td className="py-1 font-sans">{r.symbol}</td>
-                {(["24h", "7d", "30d"] as const).map((w) => (
-                  <td key={w} className={`py-1 text-right ${signColor(r[w])}`}>
-                    {f(r[w]) === 0 ? "—" : signed(r[w], 3)}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-      {rows.length > top.length && (
-        <div className="text-[10px] text-text-faint mt-1">ещё монет: {rows.length - top.length}</div>
-      )}
     </div>
   );
 }

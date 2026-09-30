@@ -37,6 +37,13 @@ def test_windows_days_and_symbols():
     assert rep.windows["7d"].net == D("0.08") - D("7.3") - D("0.044")
     assert rep.by_symbol["BTWUSDT"]["30d"] == D("0.08")
     assert rep.by_symbol["UAIUSDT"] == {"24h": 0, "7d": 0, "30d": D("0.2")}
+    # Связка — обе ноги символа по всем биржам вместе
+    btw = rep.pairs["BTWUSDT"]
+    assert btw["24h"].funding == D("0.04")
+    assert btw["7d"].realized == D("-7.3")
+    assert btw["7d"].commission == D("-0.03") + D("-0.014")
+    assert rep.pairs["UAIUSDT"]["7d"].net == 0
+    assert rep.pairs["UAIUSDT"]["30d"].net == D("0.2")
     assert len(rep.daily) == 30
     assert sum(t.funding for t in rep.daily.values()) == D("0.28")
 
