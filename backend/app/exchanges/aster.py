@@ -18,6 +18,9 @@ from typing import Any
 import httpx
 
 from .base import (
+    MARGIN_TYPE_ALREADY,
+    MARGIN_TYPE_ORDERS_OPEN,
+    MARGIN_TYPE_POSITION_OPEN,
     AccountSummary,
     ExchangeAdapter,
     DEFAULT_FEES,
@@ -37,6 +40,7 @@ from .base import (
     TimeInForce,
     parse_account,
     parse_balances,
+    margin_mode_of,
     parse_markets,
     valid_depth,
 )
@@ -278,6 +282,7 @@ class AsterFutures(ExchangeAdapter):
                     unrealized_pnl=Decimal(p.get("unRealizedProfit", "0")),
                     leverage=Decimal(p.get("leverage", "0")),
                     raw=p,
+                    margin_mode=margin_mode_of(p),
                 )
             )
         return out
@@ -372,7 +377,22 @@ class AsterFutures(ExchangeAdapter):
     async def cancel_all(self, symbol: str) -> None:
         await self._request("DELETE", "/fapi/v3/allOpenOrders", {"symbol": symbol}, signed=True)
 
-    async def set_leverage(self, symbol: str, leverage: int) -> None:
+    async def set_margin_mode(self, symbol: str, cross: bool) -> None:
+        try:
+            await self._request(
+                "POST", "/fapi/v3/marginType",
+                {"symbol": symbol, "marginType": "CROSSED" if cross else "ISOLATED"}, signed=True,
+            )
+        except ExchangeError as exc:
+            if exc.code == MARGIN_TYPE_ALREADY:
+                return   # уже стоит такой — это не ошибка
+            if exc.code in (MARGIN_TYPE_POSITION_OPEN, MARGIN_TYPE_ORDERS_OPEN):
+                raise ExchangeError(
+                    self.name, "режим маржи меняется только без позиции и ордеров по паре", exc.code
+                ) from exc
+            raise
+
+    async def set_leverage(self, symbol: str, leverage: int, cross: bool = True) -> None:
         await self._request(
             "POST", "/fapi/v3/leverage", {"symbol": symbol, "leverage": leverage}, signed=True
         )

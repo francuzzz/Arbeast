@@ -385,7 +385,7 @@ class BybitFutures(RestAdapter):
             if not cursor:
                 return out
 
-    async def set_leverage(self, symbol: str, leverage: int) -> None:
+    async def set_leverage(self, symbol: str, leverage: int, cross: bool = True) -> None:
         try:
             await self._request(
                 "POST", "/v5/position/set-leverage",

@@ -502,17 +502,24 @@ class HyperliquidFutures(RestAdapter):
                 leverage=dec(leverage.get("value")),
                 # Поля под имена Binance: их читает панель позиций
                 raw={**p, "liquidationPrice": p.get("liquidationPx"), "marginType": leverage.get("type")},
+                margin_mode=leverage.get("type"),
             ))
         return out
 
-    async def set_leverage(self, symbol: str, leverage: int) -> None:
+    async def set_leverage(self, symbol: str, leverage: int, cross: bool = True) -> None:
         index, item = await self._coin(symbol)
         await self._exchange({
             "type": "updateLeverage",
             "asset": index,
-            "isCross": not item.get("onlyIsolated", False),
+            "isCross": cross and not item.get("onlyIsolated", False),
             "leverage": leverage,
         })
+
+    async def set_margin_mode(self, symbol: str, cross: bool) -> None:
+        # Режим у Hyperliquid ставится вместе с плечом — берём текущее плечо позиции
+        held = await self.positions(symbol)
+        leverage = int(held[0].leverage) if held and held[0].leverage else 3
+        await self.set_leverage(symbol, leverage, cross)
 
     async def income(self, symbol: str | None = None, income_type: str | None = None,
                      start_time: int | None = None, limit: int = 100) -> list[Income]:

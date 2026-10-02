@@ -75,28 +75,46 @@ TRIGGER_MAX_BOOK_AGE_MS = 500
 STALE_CONFIRM_PAUSE_SEC = 1.0
 # Строки «ждём» пишутся в trade.log не чаще раза в столько секунд
 WAIT_LOG_PERSIST_SEC = 60.0
-_leverage_set: dict[tuple[str, str, str], tuple[int, float]] = {}
+_leverage_set: dict[tuple[str, str, str], tuple[int, bool, float]] = {}
 
 
-def leverage_is_set(exchange: str, symbol: str, leverage: int) -> bool:
+def leverage_is_set(exchange: str, symbol: str, leverage: int, cross: bool = True) -> bool:
     from .network import current
 
     cached = _leverage_set.get((current(), exchange, symbol))
-    return cached is not None and cached[0] == leverage and time.time() - cached[1] < LEVERAGE_CACHE_SEC
+    return (
+        cached is not None
+        and cached[:2] == (leverage, cross)
+        and time.time() - cached[2] < LEVERAGE_CACHE_SEC
+    )
 
 
-async def ensure_leverage(symbol: str, exchanges: tuple[str, ...], leverage: int) -> dict[str, str]:
-    """Выставляет плечо там, где оно ещё не выставлено, на всех биржах разом.
+async def ensure_leverage(
+    symbol: str, exchanges: tuple[str, ...], leverage: int, cross: bool = True
+) -> dict[str, str]:
+    """Выставляет режим маржи и плечо там, где они ещё не выставлены, на всех
+    биржах разом. По умолчанию — кросс-маржа: изолированная нога живёт только
+    на своей марже и ликвидируется проливом, при котором счёт её спас бы.
 
-    Возвращает ошибки по биржам; удачно выставленное запоминается.
+    Возвращает ошибки по биржам; удачно выставленное запоминается. Режим,
+    который биржа отказалась менять (Binance — при открытой позиции), тоже
+    запоминается: повтор упрётся в то же самое.
     """
     from .network import current
 
-    todo = [name for name in exchanges if not leverage_is_set(name, symbol, leverage)]
+    todo = [name for name in exchanges if not leverage_is_set(name, symbol, leverage, cross)]
 
     async def one(name: str) -> None:
-        await get_adapter(name).set_leverage(symbol, leverage)
-        _leverage_set[(current(), name, symbol)] = (leverage, time.time())
+        adapter = get_adapter(name)
+        problem = None
+        try:
+            await adapter.set_margin_mode(symbol, cross)
+        except ExchangeError as exc:
+            problem = f"режим маржи не сменён: {exc}"
+        await adapter.set_leverage(symbol, leverage, cross)
+        _leverage_set[(current(), name, symbol)] = (leverage, cross, time.time())
+        if problem:
+            raise ExchangeError(name, problem)
 
     results = await asyncio.gather(*(one(n) for n in todo), return_exceptions=True)
     errors = {}
@@ -177,6 +195,8 @@ class SpreadJobConfig:
     # для IOC: насколько отступаем от расчётной цены, чтобы заявка успела исполниться
     max_slippage_pct: Decimal = Decimal("0.02")
     leverage: int | None = None
+    # Кросс-маржа (по умолчанию) или изолированная
+    margin_cross: bool = True
     # Со стримом опрашиваем часто; на REST-откате шаг поднимается автоматически.
     poll_interval_sec: float = 0.05
     # сколько ждём триггер; None — пока не остановят руками
@@ -507,13 +527,16 @@ class SpreadExecutor:
         return (qty // step) * step
 
     async def _apply_leverage(self) -> None:
-        if not self.cfg.leverage:
+        # Закрытию плечо и режим маржи ни к чему: менять их на открытой
+        # позиции посреди выхода — лишний риск
+        if not self.cfg.leverage or self.cfg.reduce_only:
             return
         errors = await ensure_leverage(
-            self.cfg.symbol, (self.cfg.exchange_a, self.cfg.exchange_b), self.cfg.leverage
+            self.cfg.symbol, (self.cfg.exchange_a, self.cfg.exchange_b), self.cfg.leverage,
+            self.cfg.margin_cross,
         )
         for name, err in errors.items():
-            self.job.note(f"плечо на {name} не выставлено: {err}")
+            self.job.note(f"плечо или режим маржи на {name}: {err}")
         self._mark("плечо")
 
     def _mark(self, step: str) -> None:

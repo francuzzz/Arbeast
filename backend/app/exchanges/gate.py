@@ -376,14 +376,32 @@ class GateFutures(RestAdapter):
                 entry_price=dec(p.get("entry_price")),
                 mark_price=dec(p.get("mark_price")),
                 unrealized_pnl=dec(p.get("unrealised_pnl")),
-                leverage=dec(p.get("leverage")),
-                raw=p,
+                # У Gate плечо 0 — это кросс-маржа, само плечо тогда в
+                # cross_leverage_limit
+                leverage=dec(p.get("leverage")) or dec(p.get("cross_leverage_limit")),
+                raw={**p, "liquidationPrice": p.get("liq_price")},
+                margin_mode="cross" if dec(p.get("leverage")) == 0 else "isolated",
             ))
         return out
 
-    async def set_leverage(self, symbol: str, leverage: int) -> None:
+    async def set_leverage(self, symbol: str, leverage: int, cross: bool = True) -> None:
+        # Положительное leverage у Gate включает изолированную маржу: так
+        # 02.10.2026 ногу UAI на 12 USDT ликвидировало проливом на 33 %, хотя на
+        # счёте лежало 80 свободных. Кросс — leverage=0 и плечо в cross_leverage_limit
+        params = {"leverage": "0", "cross_leverage_limit": str(leverage)} if cross else {"leverage": str(leverage)}
         await self._request(
-            "POST", f"/futures/usdt/positions/{to_gate(symbol)}/leverage", {"leverage": str(leverage)}, signed=True
+            "POST", f"/futures/usdt/positions/{to_gate(symbol)}/leverage", params, signed=True
+        )
+
+    async def set_margin_mode(self, symbol: str, cross: bool) -> None:
+        held = await self.positions(symbol)
+        if not held:
+            return   # позиции нет — режим выставит set_leverage
+        if held[0].margin_mode == ("cross" if cross else "isolated"):
+            return
+        await self._request(
+            "POST", "/futures/usdt/positions/cross_mode", signed=True,
+            body={"mode": "CROSS" if cross else "ISOLATED", "contract": to_gate(symbol)},
         )
 
     async def income(self, symbol: str | None = None, income_type: str | None = None,

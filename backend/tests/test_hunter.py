@@ -699,6 +699,16 @@ async def test_leverage_is_set_once_per_pair():
     assert a.leverage_calls[-1] == ("BTCUSDT", 5), "другое плечо выставляется заново"
 
 
+async def test_margin_mode_goes_with_leverage_and_defaults_to_cross():
+    from app.executor import ensure_leverage
+
+    a, b = make_pair()
+    await ensure_leverage("BTCUSDT", ("binance", "aster"), 3)
+    assert a.margin_calls == [("BTCUSDT", True)] and b.margin_calls == [("BTCUSDT", True)]
+    await ensure_leverage("BTCUSDT", ("binance", "aster"), 3, cross=False)
+    assert a.margin_calls[-1] == ("BTCUSDT", False), "другой режим выставляется заново"
+
+
 async def test_fresh_position_snapshot_spares_the_rest_check(monkeypatch):
     from app import hunter as hunter_mod
 

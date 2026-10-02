@@ -62,6 +62,31 @@ def transport_error(exchange: str, method: str, exc: Exception) -> ExchangeError
     return ExchangeError(exchange, text)
 
 
+# Смена режима маржи у Binance и Aster (один и тот же API): «менять нечего»,
+# «есть позиция», «есть открытые ордера»
+MARGIN_TYPE_ALREADY = -4046
+MARGIN_TYPE_POSITION_OPEN = -4048
+MARGIN_TYPE_ORDERS_OPEN = -4047
+
+
+def margin_mode_of(raw: dict[str, Any]) -> str | None:
+    """Режим маржи позиции из ответа positionRisk Binance/Aster.
+
+    Aster и старый API Binance отдают marginType; в /fapi/v3 Binance его убрал —
+    тогда изолированную позицию выдаёт ненулевой изолированный кошелёк.
+    """
+    kind = str(raw.get("marginType") or "").lower()
+    if kind in ("cross", "crossed"):
+        return "cross"
+    if kind == "isolated":
+        return "isolated"
+    try:
+        wallet = Decimal(str(raw.get("isolatedWallet") or raw.get("isolatedMargin") or "0"))
+    except ArithmeticError:
+        return None
+    return "isolated" if wallet != 0 else "cross"
+
+
 def http_error(exchange: str, method: str, status: int, text: str, body: Any) -> ExchangeError:
     """Ошибка по HTTP-ответу. 5xx на меняющем запросе — результат неизвестен."""
     if isinstance(body, dict):
@@ -284,6 +309,8 @@ class Position:
     unrealized_pnl: Decimal
     leverage: Decimal
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+    # «cross» или «isolated»; None — биржа не сообщает
+    margin_mode: str | None = None
 
     @property
     def side(self) -> str:
@@ -494,7 +521,13 @@ class ExchangeAdapter(ABC):
     async def cancel_all(self, symbol: str) -> None: ...
 
     @abstractmethod
-    async def set_leverage(self, symbol: str, leverage: int) -> None: ...
+    async def set_leverage(self, symbol: str, leverage: int, cross: bool = True) -> None:
+        """Плечо. cross — в каком режиме маржи: у Gate плечо и режим ставятся
+        одним запросом, остальные биржи флаг игнорируют."""
+
+    async def set_margin_mode(self, symbol: str, cross: bool) -> None:
+        """Кросс- или изолированная маржа по символу."""
+        raise ExchangeError(self.name, "смена режима маржи не поддерживается")
 
     @abstractmethod
     async def close(self) -> None: ...

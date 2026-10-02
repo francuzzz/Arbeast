@@ -80,6 +80,7 @@ class FakeExchange(ExchangeAdapter):
         self.entry_override: Decimal | None = None
         self.orders: list[dict[str, Any]] = []
         self.leverage_calls: list[tuple[str, int]] = []
+        self.margin_calls: list[tuple[str, bool]] = []
         # Начисления биржи: реализованный PnL, комиссии, фандинг
         self.income_rows: list[Income] = []
         # Цены других инструментов — например курс токена, которым биржа
@@ -297,8 +298,11 @@ class FakeExchange(ExchangeAdapter):
 
     async def cancel_all(self, symbol: str) -> None: ...
 
-    async def set_leverage(self, symbol: str, leverage: int) -> None:
+    async def set_leverage(self, symbol: str, leverage: int, cross: bool = True) -> None:
         self.leverage_calls.append((symbol, leverage))
+
+    async def set_margin_mode(self, symbol: str, cross: bool) -> None:
+        self.margin_calls.append((symbol, cross))
 
     async def close(self) -> None: ...
 

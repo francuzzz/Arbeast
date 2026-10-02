@@ -8,6 +8,7 @@ import {
   type Guard,
   type CapitalReport,
   type Job,
+  type MarginMode,
   type OrderStyle,
   type SpreadDirection,
   type SpreadPosition,
@@ -61,6 +62,9 @@ export function EntryForm({
   // уйти из пары
   useEffect(() => setFirstLeg(defaultFirstLeg(exchangeA, exchangeB)), [exchangeA, exchangeB]);
   const [leverage, setLeverage] = useState("3");
+  // Только кросс по умолчанию: 02.10.2026 изолированную ногу UAI на Gate
+  // ликвидировало проливом на 33 %, хотя на счёте было 80 свободных USDT
+  const [marginMode, setMarginMode] = useState<MarginMode>("cross");
   const [makerExchange, setMakerExchange] = useState<string>("");
   const [makerTimeoutSec, setMakerTimeoutSec] = useState("30");
   const [repegTicks, setRepegTicks] = useState("1");
@@ -169,6 +173,7 @@ export function EntryForm({
         firstLeg: orderStyle === "MAKER" ? null : firstLeg,
         maxSlippagePct,
         leverage: leverage ? Number(leverage) : null,
+        marginMode,
         reduceOnly: mode === "close",
         makerExchange: orderStyle === "MAKER" && makerExchange ? makerExchange : null,
         makerTimeoutSec: Number(makerTimeoutSec) || 30,
@@ -343,6 +348,30 @@ export function EntryForm({
               </button>
             ))}
           </div>
+          {mode === "open" && (
+            <div className="flex gap-1.5 mt-1.5 text-xs">
+              {(["cross", "isolated"] as const).map((m) => (
+                <button
+                  key={m}
+                  onClick={() => setMarginMode(m)}
+                  className={`flex-1 rounded border px-2 py-1 ${
+                    marginMode === m
+                      ? m === "cross"
+                        ? "border-accent text-accent bg-accent/10"
+                        : "border-down/60 text-down bg-down/10"
+                      : "border-bg-border text-text-dim hover:border-text-faint"
+                  }`}
+                >
+                  {m === "cross" ? "Кросс-маржа" : "Изолированная"}
+                </button>
+              ))}
+            </div>
+          )}
+          {mode === "open" && marginMode === "isolated" && (
+            <div className="text-[11px] text-down mt-1">
+              ногу держит только её маржа: пролив, который счёт пережил бы, её ликвидирует
+            </div>
+          )}
         </div>
 
         {mode === "open" && !planDirection && quote && (

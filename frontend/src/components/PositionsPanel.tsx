@@ -182,12 +182,12 @@ function ExchangeCard({ f, onSymbol }: { f: Figures; onSymbol: (s: string) => vo
           </div>
         </div>
 
-        <div className="grid grid-cols-[200px_130px_100px] gap-x-4 gap-y-1 text-xs items-center">
+        <div className="grid grid-cols-[280px_130px_100px] gap-x-4 gap-y-1 text-xs items-center">
           <span className="text-[10px] text-text-faint uppercase">нога</span>
           <span className="text-[10px] text-text-faint uppercase text-right">PnL</span>
           <span className="text-[10px] text-text-faint uppercase text-right">фандинг</span>
           {f.legs.map((l) => (
-            <LegRow key={l.exchange} l={l} fromEntry={p.fundingFromEntry} />
+            <LegRow key={l.exchange} l={l} fromEntry={p.fundingFromEntry} symbol={p.symbol} />
           ))}
         </div>
 
@@ -268,7 +268,7 @@ function ExchangeCard({ f, onSymbol }: { f: Figures; onSymbol: (s: string) => vo
 // Плечо неизвестно (0) — не пишем «0×»; маржа тогда считается без плеча
 const lev = (l: PositionLeg) => ((num(l.leverage) ?? 0) > 0 ? ` ${n(l.leverage, 0)}×` : "");
 
-function LegRow({ l, fromEntry }: { l: PositionLeg; fromEntry: boolean }) {
+function LegRow({ l, fromEntry, symbol }: { l: PositionLeg; fromEntry: boolean; symbol: string }) {
   const long = l.side === "LONG";
   const margin = (Math.abs(num(l.qty) ?? 0) * (num(l.entryPrice) ?? 0)) / (num(l.leverage) || 1);
   const pnl = num(l.unrealizedPnl);
@@ -280,6 +280,8 @@ function LegRow({ l, fromEntry }: { l: PositionLeg; fromEntry: boolean }) {
         <span className="text-[10px] text-text-faint">
           {long ? "лонг" : "шорт"} · фьюч{lev(l)}
         </span>
+        <MarginChip l={l} symbol={symbol} />
+        <LiqChip l={l} />
       </span>
       <span className={`num text-right ${signColor(l.unrealizedPnl)}`} title="по марк-цене, как показывает биржа">
         {usd(l.unrealizedPnl)}{" "}
@@ -292,6 +294,65 @@ function LegRow({ l, fromEntry }: { l: PositionLeg; fromEntry: boolean }) {
         {usd(l.fundingPaid, 3)}
       </span>
     </>
+  );
+}
+
+/** Режим маржи ноги. Изолированная — красным и с кнопкой перевода в кросс:
+ * 02.10.2026 такую ногу UAI на Gate ликвидировало проливом на 33 %, хотя
+ * свободных денег на счёте хватило бы. */
+function MarginChip({ l, symbol }: { l: PositionLeg; symbol: string }) {
+  const [busy, setBusy] = useState(false);
+  // Переключили — показываем новый режим сразу, не дожидаясь опроса позиций
+  const [switched, setSwitched] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const shown = switched ?? l.marginType;
+  if (!shown) return null;
+  if (shown === "cross") {
+    return (
+      <span className="text-[9px] rounded border border-bg-border px-1 text-text-faint" title="кросс-маржа: ногу держит весь счёт биржи">
+        кросс
+      </span>
+    );
+  }
+  async function toCross(e: React.MouseEvent) {
+    e.stopPropagation();
+    if (!window.confirm(`Перевести ногу ${exLabel(l.exchange)} по ${symbol} в кросс-маржу?`)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await api.positionMarginMode(l.exchange, symbol, "cross");
+      setSwitched(res.mode ?? "cross");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "не получилось");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <button
+      onClick={toCross}
+      disabled={busy}
+      className="text-[9px] rounded border border-down/50 bg-down/10 px-1 text-down hover:bg-down/20 disabled:opacity-50"
+      title={error ?? "изолированная маржа: ногу держит только её маржа. Нажмите, чтобы перевести в кросс"}
+    >
+      {busy ? "…" : error ? "изол. ⚠" : "изол. → кросс"}
+    </button>
+  );
+}
+
+/** Сколько цене идти до ликвидации ноги. У Binance в кроссе её не видно:
+ * счёт покрывает позицию, биржа отдаёт ноль. */
+function LiqChip({ l }: { l: PositionLeg }) {
+  const dist = num(l.liquidationDistancePct);
+  if (dist === null) return null;
+  const tone = dist < 35 ? "text-down border-down/50" : dist < 60 ? "text-accent border-accent/40" : "text-text-faint border-bg-border";
+  return (
+    <span
+      className={`text-[9px] rounded border px-1 num ${tone}`}
+      title={`ликвидация по ${price(l.liquidationPrice ?? "0")}: цене идти ${dist.toFixed(1)}%`}
+    >
+      ликв {dist.toFixed(0)}%
+    </span>
   );
 }
 

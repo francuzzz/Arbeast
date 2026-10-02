@@ -190,7 +190,7 @@ function Card({ p, onEdit, onChanged }: { p: PortfolioPosition; onEdit: () => vo
           </div>
         </div>
 
-        <div className="grid grid-cols-[200px_130px_100px] gap-x-4 gap-y-1 text-xs items-center">
+        <div className="grid grid-cols-[280px_130px_100px] gap-x-4 gap-y-1 text-xs items-center">
           <span className="text-[10px] text-text-faint uppercase">нога</span>
           <span className="text-[10px] text-text-faint uppercase text-right">PnL</span>
           <span className="text-[10px] text-text-faint uppercase text-right">фандинг / доход</span>

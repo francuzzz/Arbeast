@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -27,6 +28,8 @@ class StartRequest(BaseModel):
     firstLeg: str | None = None
     maxSlippagePct: Decimal = Decimal("0.02")
     leverage: int | None = None
+    # «cross» или «isolated»
+    marginMode: Literal["cross", "isolated"] = "cross"
     pollIntervalSec: float = Field(default=0.05, gt=0)
     timeoutSec: float | None = None
     reduceOnly: bool = False
@@ -120,6 +123,7 @@ async def start(req: StartRequest) -> dict:
         first_leg=req.firstLeg or None,
         max_slippage_pct=req.maxSlippagePct,
         leverage=req.leverage,
+        margin_cross=req.marginMode == "cross",
         poll_interval_sec=req.pollIntervalSec,
         timeout_sec=req.timeoutSec,
         reduce_only=req.reduceOnly,

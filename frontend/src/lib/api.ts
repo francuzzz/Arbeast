@@ -213,6 +213,7 @@ export interface SpreadQuote {
 }
 
 export type OrderStyle = "IOC" | "MARKET" | "MAKER";
+export type MarginMode = "cross" | "isolated";
 export type JobStatus = "WAITING" | "FILLING" | "DONE" | "STOPPED" | "FAILED";
 
 export interface StartJobRequest {
@@ -229,6 +230,8 @@ export interface StartJobRequest {
   orderStyle?: OrderStyle;
   maxSlippagePct?: string;
   leverage?: number | null;
+  // Кросс по умолчанию: изолированная нога ликвидируется проливом, который счёт пережил бы
+  marginMode?: MarginMode;
   pollIntervalSec?: number;
   timeoutSec?: number | null;
   reduceOnly?: boolean;
@@ -1234,6 +1237,11 @@ export const api = {
       method: "POST",
     }),
 
+  positionMarginMode: (exchange: string, symbol: string, mode: MarginMode) =>
+    request<{ exchange: string; symbol: string; mode: MarginMode | null }>("/position/margin-mode", {
+      method: "POST",
+      body: JSON.stringify({ exchange, symbol, mode }),
+    }),
   positionList: (params: { a?: string; b?: string } = {}) =>
     request<PositionList>(params.a && params.b ? `/position/list?a=${params.a}&b=${params.b}` : `/position/list`),
   spreadPosition: (params: { symbol: string; a: string; b: string }) =>

@@ -84,7 +84,8 @@ class LegPosition:
 
     @property
     def margin_type(self) -> str | None:
-        return self.position.raw.get("marginType") if self.position else None
+        """«cross» или «isolated»; None — биржа не сообщает."""
+        return self.position.margin_mode if self.position else None
 
     @property
     def update_time(self) -> int:

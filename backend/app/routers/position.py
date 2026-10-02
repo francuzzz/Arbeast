@@ -153,3 +153,23 @@ async def spread(
     except ExchangeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return _json(pos)
+
+
+@router.post("/margin-mode")
+async def margin_mode(body: dict) -> dict:
+    """Перевести ногу открытой позиции в кросс или изолированную маржу."""
+    from ..exchanges import get_adapter
+
+    exchange = str(body.get("exchange") or "")
+    symbol = str(body.get("symbol") or "").upper()
+    mode = body.get("mode")
+    if not exchange or not symbol or mode not in ("cross", "isolated"):
+        raise HTTPException(status_code=400, detail="нужны exchange, symbol и mode: cross или isolated")
+    adapter = get_adapter(exchange)
+    try:
+        await adapter.set_margin_mode(symbol, mode == "cross")
+        held = await adapter.positions(symbol)
+    except ExchangeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"exchange": exchange, "symbol": symbol, "mode": held[0].margin_mode if held else mode}
+
