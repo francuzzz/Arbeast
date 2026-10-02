@@ -65,6 +65,10 @@ export function EntryForm({
   // Только кросс по умолчанию: 02.10.2026 изолированную ногу UAI на Gate
   // ликвидировало проливом на 33 %, хотя на счёте было 80 свободных USDT
   const [marginMode, setMarginMode] = useState<MarginMode>("cross");
+  // Коридор TP/SL на биржах после входа: пролив закрывает обе ноги разом,
+  // а не ликвидирует одну
+  const [protect, setProtect] = useState(true);
+  const [protectPct, setProtectPct] = useState("20");
   const [makerExchange, setMakerExchange] = useState<string>("");
   const [makerTimeoutSec, setMakerTimeoutSec] = useState("30");
   const [repegTicks, setRepegTicks] = useState("1");
@@ -174,6 +178,7 @@ export function EntryForm({
         maxSlippagePct,
         leverage: leverage ? Number(leverage) : null,
         marginMode,
+        protectPct: protect && protectPct.trim() ? protectPct.trim() : null,
         reduceOnly: mode === "close",
         makerExchange: orderStyle === "MAKER" && makerExchange ? makerExchange : null,
         makerTimeoutSec: Number(makerTimeoutSec) || 30,
@@ -366,6 +371,23 @@ export function EntryForm({
                 </button>
               ))}
             </div>
+          )}
+          {mode === "open" && (
+            <label className="flex items-center gap-2 mt-2 text-xs text-text-dim cursor-pointer">
+              <input type="checkbox" checked={protect} onChange={(e) => setProtect(e.target.checked)} />
+              коридор TP/SL на биржах ±
+              <input
+                value={protectPct}
+                onChange={(e) => setProtectPct(decimalInput(e.target.value))}
+                disabled={!protect}
+                className="w-12 bg-bg-raised border border-bg-border rounded px-1.5 py-0.5 num disabled:opacity-50"
+                inputMode="decimal"
+              />
+              %
+            </label>
+          )}
+          {mode === "open" && !protect && (
+            <div className="text-[11px] text-down mt-1">без коридора пролив может ликвидировать одну ногу</div>
           )}
           {mode === "open" && marginMode === "isolated" && (
             <div className="text-[11px] text-down mt-1">

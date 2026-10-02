@@ -42,6 +42,7 @@ from .executor import (
     leverage_is_set,
     start_job,
 )
+from .brackets import DEFAULT_PCT as DEFAULT_PROTECT_PCT
 from .pnl import pnl_report
 from .positions import spread_position
 from .protection import (
@@ -944,6 +945,7 @@ class HunterLoop:
                 first_leg=cfg.first_leg,
                 max_slippage_pct=cfg.max_slippage_pct,
                 leverage=cfg.leverage,
+                protect_pct=DEFAULT_PROTECT_PCT,
                 interval_sec=cfg.interval_sec,
                 # Спред живёт недолго: не дождались — отпускаем пару
                 timeout_sec=ENTRY_TIMEOUT_SEC,

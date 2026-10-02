@@ -9,6 +9,7 @@ from .base import (
     Market,
     Order,
     OrderBook,
+    CloseTrigger,
     Position,
     Ticker,
 )
@@ -27,6 +28,7 @@ __all__ = [
     "AccountSummary",
     "AsterFutures",
     "BinanceFutures",
+    "CloseTrigger",
     "ExchangeAdapter",
     "ExchangeError",
     "Fees",

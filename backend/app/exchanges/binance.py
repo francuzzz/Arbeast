@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import time
 import urllib.parse
+import uuid
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any
@@ -14,6 +15,8 @@ import httpx
 
 from .base import (
     MARGIN_TYPE_ALREADY,
+    CloseTrigger,
+    trigger_order,
     MARGIN_TYPE_ORDERS_OPEN,
     MARGIN_TYPE_POSITION_OPEN,
     AccountSummary,
@@ -319,6 +322,47 @@ class BinanceFutures(ExchangeAdapter):
 
     async def cancel_all(self, symbol: str) -> None:
         await self._request("DELETE", "/fapi/v1/allOpenOrders", {"symbol": symbol}, signed=True)
+
+    # С 09.12.2025 условные ордера Binance принимает только через Algo API:
+    # /fapi/v1/order отвечает на STOP_MARKET ошибкой -4120
+    async def place_close_trigger(
+        self, symbol: str, position_side: str, kind: str, trigger_price: Decimal
+    ) -> CloseTrigger:
+        side, order_type = trigger_order(position_side, kind)
+        price = (await self.market(symbol)).round_price(trigger_price)
+        data = await self._request(
+            "POST", "/fapi/v1/algoOrder",
+            {
+                "algoType": "CONDITIONAL",
+                "symbol": symbol,
+                "side": side,
+                "type": order_type,
+                "triggerPrice": format(price, "f"),
+                "workingType": "MARK_PRICE",
+                "closePosition": "true",
+                "clientAlgoId": f"arb-{kind}-{uuid.uuid4().hex[:16]}",
+            },
+            signed=True,
+        )
+        return CloseTrigger(self.name, symbol, str(data["algoId"]), kind, position_side, price)
+
+    async def close_triggers(self, symbol: str) -> list[CloseTrigger]:
+        data = await self._request("GET", "/fapi/v1/openAlgoOrders", {"symbol": symbol}, signed=True)
+        rows = data.get("orders", data) if isinstance(data, dict) else data
+        out = []
+        for o in rows or []:
+            if str(o.get("closePosition")).lower() != "true":
+                continue
+            out.append(CloseTrigger(
+                self.name, o["symbol"], str(o["algoId"]),
+                "sl" if o.get("orderType") == "STOP_MARKET" else "tp",
+                "LONG" if o.get("side") == "SELL" else "SHORT",
+                Decimal(str(o.get("triggerPrice") or "0")),
+            ))
+        return out
+
+    async def cancel_close_trigger(self, symbol: str, trigger_id: str) -> None:
+        await self._request("DELETE", "/fapi/v1/algoOrder", {"algoId": trigger_id}, signed=True)
 
     async def set_margin_mode(self, symbol: str, cross: bool) -> None:
         try:

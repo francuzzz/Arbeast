@@ -17,7 +17,7 @@ def isolated_journal(tmp_path, monkeypatch):
     теста блокировали бы пару в следующем, а сохранённые — попали бы в
     настоящий файл состояния.
     """
-    from app import executor, network, protection, state
+    from app import brackets, executor, network, protection, state
 
     journal.configure(tmp_path / "hunts.jsonl")
     # Состояние охот и задач в тестах на диск не пишем: иначе одна проверка
@@ -33,5 +33,8 @@ def isolated_journal(tmp_path, monkeypatch):
     monkeypatch.setattr(protection, "CLOSE_SETTLE_SEC", 0.0)
     # Плечо, выставленное в одном тесте, не должно считаться выставленным в другом
     executor._leverage_set.clear()
+    # Реестр коридоров TP/SL — тоже свой у каждого теста
+    brackets._brackets.clear()
+    monkeypatch.setattr(brackets, "_path", tmp_path / "brackets.json")
     yield
     protection.configure_store(None)

@@ -169,6 +169,7 @@ function ExchangeCard({ f, onSymbol }: { f: Figures; onSymbol: (s: string) => vo
             <span className="font-semibold">{f.base}</span>
             <Badge tone="up">OPEN</Badge>
             <Badge tone="dim">API</Badge>
+            <BracketBadge p={p} />
           </div>
           <div className="flex items-center gap-2 mt-0.5 text-[11px] text-text-faint whitespace-nowrap">
             <span className="num">
@@ -297,6 +298,112 @@ function LegRow({ l, fromEntry, symbol }: { l: PositionLeg; fromEntry: boolean; 
   );
 }
 
+/** Коридор TP/SL: есть — спокойный значок, нет — красная кнопка «поставить».
+ * Без коридора пролив ликвидирует одну ногу, а вторая остаётся висеть. */
+function BracketBadge({ p }: { p: SpreadPosition }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const br = p.bracket;
+  if (br && Object.keys(br.errors).length === 0) {
+    return (
+      <span
+        className="text-[9px] font-semibold rounded-full border px-1.5 py-0.5 text-up border-up/40"
+        title={bracketTitle(p)}
+      >
+        TP/SL ±{n(br.pct, 0)}%
+      </span>
+    );
+  }
+  async function place(e: React.MouseEvent) {
+    e.stopPropagation();
+    setBusy(true);
+    setError(null);
+    try {
+      await api.setBracket(p.symbol, p.legs.map((l) => l.exchange), "20");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "не получилось");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <button
+      onClick={place}
+      disabled={busy}
+      className="text-[9px] font-semibold rounded-full border px-1.5 py-0.5 text-down border-down/50 bg-down/10 hover:bg-down/20 disabled:opacity-50"
+      title={error ?? (br ? `коридор с ошибками: ${Object.values(br.errors).join("; ")}` : "коридора TP/SL нет — поставить ±20% от текущей цены")}
+    >
+      {busy ? "…" : br ? "TP/SL ⚠" : "без TP/SL"}
+    </button>
+  );
+}
+
+function bracketTitle(p: SpreadPosition): string {
+  const br = p.bracket;
+  if (!br) return "";
+  return (
+    `коридор ±${br.pct}% на биржах, по марк-цене\n` +
+    Object.entries(br.levels)
+      .map(([ex, lv]) => `${exLabel(ex)}: стоп ${lv.sl ? price(lv.sl) : "—"} · тейк ${lv.tp ? price(lv.tp) : "—"}`)
+      .join("\n")
+  );
+}
+
+/** Уровни коридора в подробностях и управление им. */
+function BracketLines({ p }: { p: SpreadPosition }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const br = p.bracket;
+  async function act(fn: () => Promise<unknown>) {
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "не получилось");
+    } finally {
+      setBusy(false);
+    }
+  }
+  const exchanges = p.legs.map((l) => l.exchange);
+  return (
+    <div className="mt-2 pt-2 border-t border-bg-border">
+      <div className="text-[11px] text-text-faint mb-1">Коридор TP/SL на биржах</div>
+      {br ? (
+        <>
+          {Object.entries(br.levels).map(([ex, lv]) => (
+            <Line key={ex} label={exLabel(ex)} value={`стоп ${lv.sl ? price(lv.sl) : "—"} · тейк ${lv.tp ? price(lv.tp) : "—"}`} />
+          ))}
+          {Object.entries(br.errors).map(([ex, err]) => (
+            <div key={ex} className="text-down">{exLabel(ex)}: {err}</div>
+          ))}
+        </>
+      ) : (
+        <div className="text-down">не стоит — пролив может ликвидировать одну ногу</div>
+      )}
+      <div className="flex gap-2 mt-1" onClick={(e) => e.stopPropagation()}>
+        <button
+          disabled={busy}
+          onClick={() => act(() => api.setBracket(p.symbol, exchanges, br?.pct ?? "20"))}
+          className="text-[11px] rounded-full border border-accent/40 text-accent px-2 py-0.5 hover:bg-accent/10 disabled:opacity-50"
+        >
+          {br ? "переставить от текущей цены" : "поставить ±20%"}
+        </button>
+        {br && (
+          <button
+            disabled={busy}
+            onClick={() => window.confirm(`Снять коридор TP/SL с ${p.symbol}?`) && act(() => api.dropBracket(p.symbol))}
+            className="text-[11px] rounded-full border border-bg-border text-text-dim px-2 py-0.5 hover:text-text disabled:opacity-50"
+          >
+            снять
+          </button>
+        )}
+      </div>
+      {error && <div className="text-down mt-1">{error}</div>}
+    </div>
+  );
+}
+
 /** Режим маржи ноги. Изолированная — красным и с кнопкой перевода в кросс:
  * 02.10.2026 такую ногу UAI на Gate ликвидировало проливом на 33 %, хотя
  * свободных денег на счёте хватило бы. */
@@ -412,6 +519,7 @@ function Details({ f, roundNow }: { f: Figures; roundNow: number }) {
           tone={signColor(p.funding24hForecast)}
         />
         {f.days !== null && <Line label="дней" value={f.days.toFixed(1)} />}
+        <BracketLines p={p} />
         {close?.slippageDominates && (
           <div className="text-down mt-1">позиция крупнее стакана: выход дороже комиссий</div>
         )}

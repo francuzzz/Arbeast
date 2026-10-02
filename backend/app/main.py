@@ -65,6 +65,11 @@ async def take_over() -> None:
     restored = restore_guards()
     if restored:
         logger.warning("восстановлено сторожей: %s", restored)
+    # Коридоры TP/SL стоят на биржах сами; сторож висящей ноги — здесь
+    from . import brackets
+
+    brackets.load()
+    brackets.watcher.start()
     # Охоты и задачи, прерванные остановкой процесса. После сторожей: позиции
     # должны быть под защитой раньше, чем охотник снова начнёт в них заходить.
     if get_settings().resume_on_start:
@@ -108,6 +113,9 @@ async def stand_down() -> None:
     await stop_hunters()
     await stop_alerts()
     await stop_guards()
+    from . import brackets
+
+    await brackets.watcher.stop()
     await stop_all()
 
 

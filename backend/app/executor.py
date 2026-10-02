@@ -197,6 +197,8 @@ class SpreadJobConfig:
     leverage: int | None = None
     # Кросс-маржа (по умолчанию) или изолированная
     margin_cross: bool = True
+    # Коридор TP/SL на биржах после входа, ±% от марка; None — не ставить
+    protect_pct: Decimal | None = None
     # Со стримом опрашиваем часто; на REST-откате шаг поднимается автоматически.
     poll_interval_sec: float = 0.05
     # сколько ждём триггер; None — пока не остановят руками
@@ -371,6 +373,7 @@ class SpreadExecutor:
             await self._run()
             if self._trouble:
                 await self._settle()
+            await self._protect()
         except asyncio.CancelledError:
             job.status = JobStatus.STOPPED
             job.note("отменено")
@@ -525,6 +528,24 @@ class SpreadExecutor:
         if step <= 0:
             return qty
         return (qty // step) * step
+
+    async def _protect(self) -> None:
+        """Коридор TP/SL на биржах после входа — ставится заново от текущих
+        марок, поэтому после долива он снова вокруг цены."""
+        cfg = self.cfg
+        if cfg.reduce_only or not cfg.protect_pct or self.job.filled_qty <= 0:
+            return
+        from . import brackets
+
+        try:
+            bracket = await brackets.protect(cfg.symbol, [cfg.exchange_a, cfg.exchange_b], cfg.protect_pct)
+        except ExchangeError as exc:
+            self.job.note(f"коридор TP/SL не поставлен: {exc}")
+            return
+        self.job.note(
+            f"коридор TP/SL ±{cfg.protect_pct}% поставлен"
+            + (f", ошибки: {bracket.errors}" if bracket.errors else "")
+        )
 
     async def _apply_leverage(self) -> None:
         # Закрытию плечо и режим маржи ни к чему: менять их на открытой

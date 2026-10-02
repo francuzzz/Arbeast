@@ -30,6 +30,8 @@ class StartRequest(BaseModel):
     leverage: int | None = None
     # «cross» или «isolated»
     marginMode: Literal["cross", "isolated"] = "cross"
+    # Коридор TP/SL на биржах после входа, ±%; null — не ставить
+    protectPct: Decimal | None = Field(default=Decimal("20"), gt=0, lt=100)
     pollIntervalSec: float = Field(default=0.05, gt=0)
     timeoutSec: float | None = None
     reduceOnly: bool = False
@@ -124,6 +126,7 @@ async def start(req: StartRequest) -> dict:
         max_slippage_pct=req.maxSlippagePct,
         leverage=req.leverage,
         margin_cross=req.marginMode == "cross",
+        protect_pct=req.protectPct,
         poll_interval_sec=req.pollIntervalSec,
         timeout_sec=req.timeoutSec,
         reduce_only=req.reduceOnly,

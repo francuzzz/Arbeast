@@ -158,6 +158,10 @@ async def switch(target: Network) -> Network:
         _funding_cache.clear()
         journal.configure(journal_path(target))
         configure_store(guards_path(target))
+        # Коридоры TP/SL — свои у каждой сети
+        from . import brackets
+
+        brackets.load()
         # Состояние охот и задач у каждой сети своё
         state.configure(Path(get_settings().journal_path).parent / f"state-{target}.sqlite")
     finally:

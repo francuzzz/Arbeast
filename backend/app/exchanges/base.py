@@ -321,6 +321,32 @@ class Position:
         return "FLAT"
 
 
+@dataclass(frozen=True)
+class CloseTrigger:
+    """Условный ордер на бирже, закрывающий позицию целиком по марк-цене.
+
+    kind: «sl» — стоп (цена ушла против ноги), «tp» — тейк (в пользу ноги).
+    position_side: какую позицию он закрывает, LONG или SHORT.
+    """
+
+    exchange: str
+    symbol: str
+    id: str
+    kind: str
+    position_side: str
+    trigger_price: Decimal
+
+
+def trigger_order(position_side: str, kind: str) -> tuple[Side, str]:
+    """Сторона и тип закрывающего триггера в словаре Binance.
+
+    Лонг закрывается продажей: стоп — при падении, тейк — при росте.
+    Шорт — покупкой: стоп при росте, тейк при падении.
+    """
+    side: Side = "SELL" if position_side == "LONG" else "BUY"
+    return side, "STOP_MARKET" if kind == "sl" else "TAKE_PROFIT_MARKET"
+
+
 class ExchangeAdapter(ABC):
     """Минимальный набор операций, которого хватает для набора и разгрузки позиции."""
 
@@ -528,6 +554,22 @@ class ExchangeAdapter(ABC):
     async def set_margin_mode(self, symbol: str, cross: bool) -> None:
         """Кросс- или изолированная маржа по символу."""
         raise ExchangeError(self.name, "смена режима маржи не поддерживается")
+
+    # --- закрывающие триггеры (коридор TP/SL) ---
+
+    async def place_close_trigger(
+        self, symbol: str, position_side: str, kind: str, trigger_price: Decimal
+    ) -> CloseTrigger:
+        """Поставить на бирже стоп или тейк, закрывающий позицию целиком
+        рыночным ордером, когда марк-цена дойдёт до trigger_price."""
+        raise ExchangeError(self.name, "закрывающие триггеры не поддерживаются")
+
+    async def close_triggers(self, symbol: str) -> list[CloseTrigger]:
+        """Открытые закрывающие триггеры по символу."""
+        raise ExchangeError(self.name, "закрывающие триггеры не поддерживаются")
+
+    async def cancel_close_trigger(self, symbol: str, trigger_id: str) -> None:
+        raise ExchangeError(self.name, "закрывающие триггеры не поддерживаются")
 
     @abstractmethod
     async def close(self) -> None: ...

@@ -232,6 +232,8 @@ export interface StartJobRequest {
   leverage?: number | null;
   // Кросс по умолчанию: изолированная нога ликвидируется проливом, который счёт пережил бы
   marginMode?: MarginMode;
+  // Коридор TP/SL на биржах после входа, ±%; null — не ставить
+  protectPct?: string | null;
   pollIntervalSec?: number;
   timeoutSec?: number | null;
   reduceOnly?: boolean;
@@ -333,8 +335,18 @@ export interface CloseEstimate {
   netPct: string;
 }
 
+export interface PositionBracket {
+  pct: string;
+  // биржа → цены стопа и тейка
+  levels: Record<string, { sl?: string; tp?: string }>;
+  errors: Record<string, string>;
+  updatedAt: number;
+}
+
 export interface SpreadPosition {
   symbol: string;
+  // Коридор TP/SL на биржах; null — не стоит
+  bracket: PositionBracket | null;
   isOpen: boolean;
   legs: PositionLeg[];
   netDelta: string;
@@ -1237,6 +1249,13 @@ export const api = {
       method: "POST",
     }),
 
+  setBracket: (symbol: string, exchanges: string[], pct: string) =>
+    request<PositionBracket>("/position/bracket", {
+      method: "POST",
+      body: JSON.stringify({ symbol, exchanges, pct }),
+    }),
+  dropBracket: (symbol: string) =>
+    request<{ removed: string }>(`/position/bracket/${encodeURIComponent(symbol)}`, { method: "DELETE" }),
   positionMarginMode: (exchange: string, symbol: string, mode: MarginMode) =>
     request<{ exchange: string; symbol: string; mode: MarginMode | null }>("/position/margin-mode", {
       method: "POST",

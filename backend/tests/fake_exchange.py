@@ -81,6 +81,8 @@ class FakeExchange(ExchangeAdapter):
         self.orders: list[dict[str, Any]] = []
         self.leverage_calls: list[tuple[str, int]] = []
         self.margin_calls: list[tuple[str, bool]] = []
+        self.triggers: dict = {}
+        self._trigger_seq = 0
         # Начисления биржи: реализованный PnL, комиссии, фандинг
         self.income_rows: list[Income] = []
         # Цены других инструментов — например курс токена, которым биржа
@@ -303,6 +305,21 @@ class FakeExchange(ExchangeAdapter):
 
     async def set_margin_mode(self, symbol: str, cross: bool) -> None:
         self.margin_calls.append((symbol, cross))
+
+    async def place_close_trigger(self, symbol, position_side, kind, trigger_price):
+        from app.exchanges.base import CloseTrigger
+
+        self._trigger_seq += 1
+        trigger = CloseTrigger(self.name, symbol, str(self._trigger_seq), kind, position_side, trigger_price)
+        self.triggers[trigger.id] = trigger
+        return trigger
+
+    async def close_triggers(self, symbol):
+        return list(self.triggers.values())
+
+    async def cancel_close_trigger(self, symbol, trigger_id):
+        if self.triggers.pop(trigger_id, None) is None:
+            raise ExchangeError(self.name, "Unknown order sent.")
 
     async def close(self) -> None: ...
 

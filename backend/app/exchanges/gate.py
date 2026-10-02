@@ -42,6 +42,7 @@ from typing import Any
 
 from .base import (
     AccountSummary,
+    CloseTrigger,
     DEFAULT_FEES,
     MUTATING_METHODS,
     ExchangeError,
@@ -392,6 +393,45 @@ class GateFutures(RestAdapter):
         await self._request(
             "POST", f"/futures/usdt/positions/{to_gate(symbol)}/leverage", params, signed=True
         )
+
+    async def place_close_trigger(
+        self, symbol: str, position_side: str, kind: str, trigger_price: Decimal
+    ) -> CloseTrigger:
+        price = (await self.market(symbol)).round_price(trigger_price)
+        # Правило 1 — сработать при цене ≥ триггера, 2 — при ≤. Стоп лонга и
+        # тейк шорта ждут падения, остальные — роста
+        falls = (position_side == "LONG") == (kind == "sl")
+        data = await self._request(
+            "POST", "/futures/usdt/price_orders", signed=True,
+            body={
+                # size=0 и close=true — закрыть позицию целиком, по рынку (price=0, ioc)
+                "initial": {"contract": to_gate(symbol), "size": 0, "price": "0", "tif": "ioc", "close": True},
+                "trigger": {"strategy_type": 0, "price_type": 1, "price": format(price, "f"), "rule": 2 if falls else 1},
+                "order_type": "close-long-position" if position_side == "LONG" else "close-short-position",
+            },
+        )
+        return CloseTrigger(self.name, symbol, str(data["id"]), kind, position_side, price)
+
+    async def close_triggers(self, symbol: str) -> list[CloseTrigger]:
+        data = await self._request(
+            "GET", "/futures/usdt/price_orders", {"status": "open", "contract": to_gate(symbol)}, signed=True
+        )
+        out = []
+        for o in data or []:
+            order_type = o.get("order_type") or ""
+            if order_type not in ("close-long-position", "close-short-position"):
+                continue
+            side = "LONG" if order_type == "close-long-position" else "SHORT"
+            falls = (o.get("trigger") or {}).get("rule") == 2
+            out.append(CloseTrigger(
+                self.name, symbol, str(o["id"]),
+                "sl" if falls == (side == "LONG") else "tp",
+                side, dec((o.get("trigger") or {}).get("price")),
+            ))
+        return out
+
+    async def cancel_close_trigger(self, symbol: str, trigger_id: str) -> None:
+        await self._request("DELETE", f"/futures/usdt/price_orders/{trigger_id}", signed=True)
 
     async def set_margin_mode(self, symbol: str, cross: bool) -> None:
         held = await self.positions(symbol)

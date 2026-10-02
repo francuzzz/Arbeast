@@ -11,6 +11,7 @@ from __future__ import annotations
 import threading
 import time
 import urllib.parse
+import uuid
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any
@@ -19,6 +20,8 @@ import httpx
 
 from .base import (
     MARGIN_TYPE_ALREADY,
+    CloseTrigger,
+    trigger_order,
     MARGIN_TYPE_ORDERS_OPEN,
     MARGIN_TYPE_POSITION_OPEN,
     AccountSummary,
@@ -376,6 +379,43 @@ class AsterFutures(ExchangeAdapter):
 
     async def cancel_all(self, symbol: str) -> None:
         await self._request("DELETE", "/fapi/v3/allOpenOrders", {"symbol": symbol}, signed=True)
+
+    async def place_close_trigger(
+        self, symbol: str, position_side: str, kind: str, trigger_price: Decimal
+    ) -> CloseTrigger:
+        side, order_type = trigger_order(position_side, kind)
+        price = (await self.market(symbol)).round_price(trigger_price)
+        data = await self._request(
+            "POST", "/fapi/v3/order",
+            {
+                "symbol": symbol,
+                "side": side,
+                "type": order_type,
+                "stopPrice": format(price, "f"),
+                "workingType": "MARK_PRICE",
+                "closePosition": "true",
+                "newClientOrderId": f"arb-{kind}-{uuid.uuid4().hex[:16]}",
+            },
+            signed=True,
+        )
+        return CloseTrigger(self.name, symbol, str(data["orderId"]), kind, position_side, price)
+
+    async def close_triggers(self, symbol: str) -> list[CloseTrigger]:
+        data = await self._request("GET", "/fapi/v3/openOrders", {"symbol": symbol}, signed=True)
+        out = []
+        for o in data or []:
+            if o.get("type") not in ("STOP_MARKET", "TAKE_PROFIT_MARKET") or not o.get("closePosition"):
+                continue
+            out.append(CloseTrigger(
+                self.name, o["symbol"], str(o["orderId"]),
+                "sl" if o["type"] == "STOP_MARKET" else "tp",
+                "LONG" if o.get("side") == "SELL" else "SHORT",
+                Decimal(str(o.get("stopPrice") or "0")),
+            ))
+        return out
+
+    async def cancel_close_trigger(self, symbol: str, trigger_id: str) -> None:
+        await self._request("DELETE", "/fapi/v3/order", {"symbol": symbol, "orderId": trigger_id}, signed=True)
 
     async def set_margin_mode(self, symbol: str, cross: bool) -> None:
         try:

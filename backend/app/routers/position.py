@@ -92,9 +92,19 @@ def _entry_fees(pos: SpreadPosition) -> tuple[str | None, bool]:
     return str(total), estimated
 
 
+def _bracket_json(symbol: str) -> dict | None:
+    from .. import brackets
+
+    br = brackets.get(symbol)
+    if br is None:
+        return None
+    return {"pct": br.pct, "levels": br.levels, "errors": br.errors, "updatedAt": br.updated_at}
+
+
 def _json(pos: SpreadPosition) -> dict:
     entry_fees, entry_fees_estimated = _entry_fees(pos)
     return {
+        "bracket": _bracket_json(pos.symbol),
         "symbol": pos.symbol,
         "isOpen": pos.is_open,
         "legs": [_leg_json(leg) for leg in pos.legs],
@@ -172,4 +182,33 @@ async def margin_mode(body: dict) -> dict:
     except ExchangeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"exchange": exchange, "symbol": symbol, "mode": held[0].margin_mode if held else mode}
+
+
+@router.post("/bracket")
+async def set_bracket(body: dict) -> dict:
+    """Поставить или переставить коридор TP/SL связки от текущих марок."""
+    from .. import brackets
+
+    symbol = str(body.get("symbol") or "").upper()
+    exchanges = [str(x) for x in body.get("exchanges") or []]
+    try:
+        pct = Decimal(str(body.get("pct") or brackets.DEFAULT_PCT))
+    except ArithmeticError as exc:
+        raise HTTPException(status_code=400, detail="pct — число") from exc
+    if not symbol or len(exchanges) != 2 or not 0 < pct < 100:
+        raise HTTPException(status_code=400, detail="нужны symbol, две биржи и pct от 0 до 100")
+    try:
+        await brackets.protect(symbol, exchanges, pct)
+    except ExchangeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return _bracket_json(symbol) or {}
+
+
+@router.delete("/bracket/{symbol}")
+async def drop_bracket(symbol: str) -> dict:
+    from .. import brackets
+
+    if not await brackets.unprotect(symbol.upper(), "снят вручную"):
+        raise HTTPException(status_code=404, detail="коридора нет")
+    return {"removed": symbol.upper()}
 
