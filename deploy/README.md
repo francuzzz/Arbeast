@@ -21,7 +21,7 @@ ssh vps-e7199df5.vps.ovh.ca 'sudo APP_USER=ubuntu bash -s' < deploy/bootstrap-vp
 | fail2ban на sshd | перебор ключей банится на час |
 | Docker с ротацией логов и `live-restore` | логи не забьют диск; контейнеры не падают при обновлении Docker |
 | swap 2 ГБ | сборка фронтенда не падает от нехватки памяти |
-| ежедневный бэкап тома `arbeast-data` в `/var/backups/arbeast`, 14 дней | журнал, сторожа и история фандинга переживут ошибку |
+| бэкап тома `arbeast-data` в `/var/backups/arbeast`: ежедневно ваши данные (30 дней), по воскресеньям полная копия с историей спредов и цен (две последние) | журналы, капитал, портфель и сторожа переживут ошибку, а история рынка не съедает диск |
 
 Порт приложения публикуется только на `127.0.0.1` (`WEB_BIND`). Docker обходит
 ufw для опубликованных портов, поэтому привязка к localhost здесь — основная
@@ -85,9 +85,10 @@ ssh vps-e7199df5.vps.ovh.ca arbeast-tunnel-url                      # текущ
 
 ```bash
 ssh vps-e7199df5.vps.ovh.ca 'ls -lh /var/backups/arbeast'
-# восстановить: остановить бэкенд, распаковать архив в том, запустить
+# восстановить: остановить бэкенд, распаковать в том сначала полную копию
+# (история рынка), поверх — свежую ежедневную (ваши данные), запустить
 ssh vps-e7199df5.vps.ovh.ca 'cd /opt/arbeast/current && docker compose -p arbeast stop backend &&
   docker run --rm -v arbeast-data:/data -v /var/backups/arbeast:/backup busybox \
-    sh -c "tar xzf /backup/arbeast-data-YYYY-MM-DD.tgz -C /data" &&
+    sh -c "tar xzf /backup/arbeast-full-YYYY-MM-DD.tgz -C /data && tar xzf /backup/arbeast-data-YYYY-MM-DD.tgz -C /data" &&
   docker compose -p arbeast up -d'
 ```

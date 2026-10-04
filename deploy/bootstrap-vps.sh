@@ -114,10 +114,14 @@ echo "== каталог приложения и бэкапы"
 install -d -o "$APP_USER" -g "$APP_USER" -m 750 "$APP_DIR"
 install -d -m 700 /var/backups/arbeast
 cat > /etc/cron.d/arbeast-backup <<'CONF'
-# Ежедневная копия тома данных Arbeast: журнал охоты, сторожа, история фандинга.
-# Хранится 14 дней.
+# Бэкап тома данных Arbeast.
+# Ежедневно — ваши данные (журналы, капитал, портфель, сторожа, коридоры), 30 дней.
+# История спредов, цен и фандинга — рыночные данные на сотни мегабайт: только в
+# еженедельной полной копии по воскресеньям, хранятся две последние. Полная
+# копия каждый день съела 1.7 ГБ диска за две недели (04.10.2026).
 SHELL=/bin/sh
-30 3 * * * root docker run --rm -v arbeast-data:/data:ro -v /var/backups/arbeast:/backup busybox sh -c 'tar czf /backup/arbeast-data-$(date +\%F).tgz -C /data .' >/dev/null 2>&1 && find /var/backups/arbeast -name 'arbeast-data-*.tgz' -mtime +14 -delete
+30 3 * * * root docker run --rm -v arbeast-data:/data:ro -v /var/backups/arbeast:/backup busybox sh -c 'tar czf /backup/arbeast-data-$(date +\%F).tgz -C /data --exclude=./basis-* --exclude=./prices-* --exclude=./funding .' >/dev/null 2>&1 && find /var/backups/arbeast -name 'arbeast-data-*.tgz' -mtime +30 -delete
+0 4 * * 0 root docker run --rm -v arbeast-data:/data:ro -v /var/backups/arbeast:/backup busybox sh -c 'tar czf /backup/arbeast-full-$(date +\%F).tgz -C /data .' >/dev/null 2>&1 && find /var/backups/arbeast -name 'arbeast-full-*.tgz' -mtime +13 -delete
 CONF
 chmod 644 /etc/cron.d/arbeast-backup
 
