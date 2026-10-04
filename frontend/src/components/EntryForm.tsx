@@ -68,7 +68,7 @@ export function EntryForm({
   // Коридор TP/SL на биржах после входа: пролив закрывает обе ноги разом,
   // а не ликвидирует одну
   const [protect, setProtect] = useState(true);
-  const [protectPct, setProtectPct] = useState("20");
+  const [protectPct, setProtectPct] = useState("35");
   const [makerExchange, setMakerExchange] = useState<string>("");
   const [makerTimeoutSec, setMakerTimeoutSec] = useState("30");
   const [repegTicks, setRepegTicks] = useState("1");

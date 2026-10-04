@@ -98,7 +98,7 @@ def _bracket_json(symbol: str) -> dict | None:
     br = brackets.get(symbol)
     if br is None:
         return None
-    return {"pct": br.pct, "levels": br.levels, "errors": br.errors, "updatedAt": br.updated_at}
+    return {"pct": br.pct, "base": br.base, "levels": br.levels, "errors": br.errors, "updatedAt": br.updated_at}
 
 
 def _json(pos: SpreadPosition) -> dict:
@@ -186,7 +186,7 @@ async def margin_mode(body: dict) -> dict:
 
 @router.post("/bracket")
 async def set_bracket(body: dict) -> dict:
-    """Поставить или переставить коридор TP/SL связки от текущих марок."""
+    """Поставить или переставить коридор TP/SL связки — от цен входа ног."""
     from .. import brackets
 
     symbol = str(body.get("symbol") or "").upper()

@@ -530,8 +530,8 @@ class SpreadExecutor:
         return (qty // step) * step
 
     async def _protect(self) -> None:
-        """Коридор TP/SL на биржах после входа — ставится заново от текущих
-        марок, поэтому после долива он снова вокруг цены."""
+        """Коридор TP/SL на биржах после входа — ставится заново от цен входа
+        ног, поэтому после долива он вокруг новой средней."""
         cfg = self.cfg
         if cfg.reduce_only or not cfg.protect_pct or self.job.filled_qty <= 0:
             return

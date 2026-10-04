@@ -337,6 +337,8 @@ export interface CloseEstimate {
 
 export interface PositionBracket {
   pct: string;
+  // От чего отсчитан: «entry» — цены входа ног, «mark» — текущие марки
+  base: "entry" | "mark";
   // биржа → цены стопа и тейка
   levels: Record<string, { sl?: string; tp?: string }>;
   errors: Record<string, string>;

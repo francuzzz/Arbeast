@@ -31,7 +31,7 @@ class StartRequest(BaseModel):
     # «cross» или «isolated»
     marginMode: Literal["cross", "isolated"] = "cross"
     # Коридор TP/SL на биржах после входа, ±%; null — не ставить
-    protectPct: Decimal | None = Field(default=Decimal("20"), gt=0, lt=100)
+    protectPct: Decimal | None = Field(default=Decimal("35"), gt=0, lt=100)
     pollIntervalSec: float = Field(default=0.05, gt=0)
     timeoutSec: float | None = None
     reduceOnly: bool = False

@@ -6,7 +6,7 @@ Aster осталась висеть, связка закрылась в −3.4 U
 итог почти не двигается — пока одну из них не ликвидирует.
 
 Поэтому каждой ноге ставится пара закрывающих ордеров на её бирже, по
-марк-цене, на обеих границах коридора ±pct от цены в момент постановки:
+марк-цене, на обеих границах коридора ±pct от цены входа ноги:
 
 * лонг: стоп снизу, тейк сверху;
 * шорт: стоп сверху, тейк снизу.
@@ -35,11 +35,18 @@ from .exchanges import ExchangeError, get_adapter
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_PCT = Decimal("20")
-# Сторож висящей ноги: шаг проверки и сколько проверок подряд нога должна
-# висеть одна. Одной мало: залив ставит ноги по очереди
-WATCH_SEC = 15.0
-ORPHAN_STRIKES = 2
+# ±20 % закрывали живые связки обычными колебаниями: 龙虾 02.10 — разгоном
+# на 20 % за полчаса, US 03.10 — откатом к цене входа. Пролив UAI был 33 %
+DEFAULT_PCT = Decimal("35")
+# Если марк уже ближе к границе, чем столько процентов от неё, коридор от
+# входа бессмыслен (сработал бы сразу) — тогда отсчёт от текущих марок
+NEAR_EDGE_PCT = Decimal("5")
+# Сторож висящей ноги: шаг проверки и сколько нога должна висеть одна.
+# Залив ставит ноги по очереди, а тейк второй ноги срабатывает на своей
+# бирже чуть позже — US 03.10: сторож через 16 с закрыл шорт по рынку на
+# 0.64 хуже, чем закрыл бы его тейк
+WATCH_SEC = 10.0
+ORPHAN_GRACE_SEC = 30.0
 
 
 @dataclass
@@ -53,6 +60,8 @@ class Bracket:
     orders: dict[str, list[str]] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
     updated_at: float = 0.0
+    # От чего отсчитан коридор: «entry» — цены входа ног, «mark» — текущие марки
+    base: str = "entry"
 
 
 _brackets: dict[str, Bracket] = {}
@@ -98,11 +107,19 @@ def all_brackets() -> list[Bracket]:
     return list(_brackets.values())
 
 
-def levels_for(position_side: str, mark: Decimal, pct: Decimal) -> dict[str, Decimal]:
-    """Цены стопа и тейка ноги: коридор ±pct от марка."""
-    lower = mark * (1 - pct / 100)
-    upper = mark * (1 + pct / 100)
+def levels_for(position_side: str, ref: Decimal, pct: Decimal) -> dict[str, Decimal]:
+    """Цены стопа и тейка ноги: коридор ±pct от опорной цены."""
+    lower = ref * (1 - pct / 100)
+    upper = ref * (1 + pct / 100)
     return {"sl": lower, "tp": upper} if position_side == "LONG" else {"sl": upper, "tp": lower}
+
+
+def near_edge(mark: Decimal, ref: Decimal, pct: Decimal) -> bool:
+    """Марк уже у границы коридора от ref или за ней."""
+    lower = ref * (1 - pct / 100)
+    upper = ref * (1 + pct / 100)
+    margin = NEAR_EDGE_PCT / 100
+    return mark <= lower * (1 + margin) or mark >= upper * (1 - margin)
 
 
 async def _cancel(exchange: str, symbol: str, ids: list[str]) -> None:
@@ -116,7 +133,7 @@ async def _cancel(exchange: str, symbol: str, ids: list[str]) -> None:
 
 
 async def protect(symbol: str, exchanges: list[str], pct: Decimal = DEFAULT_PCT) -> Bracket:
-    """Поставить (или переставить) коридор связки от текущих марок.
+    """Поставить (или переставить) коридор связки от цен входа ног.
 
     Старые триггеры коридора по этой связке снимаются. Нога, которой нет,
     — ошибка: коридор ставится только на обе ноги сразу.
@@ -129,7 +146,16 @@ async def protect(symbol: str, exchanges: list[str], pct: Decimal = DEFAULT_PCT)
             raise ExchangeError(missing[0], f"нет позиции по {symbol} — коридор ставится на обе ноги")
 
         old = _brackets.get(symbol)
-        bracket = Bracket(symbol=symbol, exchanges=list(exchanges), pct=str(pct), updated_at=time.time())
+        # От цены входа: тогда коридор ловит уход от входа, а не откат после
+        # роста. Если цена уже у границы (позиция давно открыта и ушла), от
+        # входа он сработал бы сразу — тогда от текущих марок, у обеих ног
+        from_entry = all(
+            p.entry_price > 0 and not near_edge(p.mark_price, p.entry_price, pct) for p in legs.values()
+        )
+        bracket = Bracket(
+            symbol=symbol, exchanges=list(exchanges), pct=str(pct), updated_at=time.time(),
+            base="entry" if from_entry else "mark",
+        )
 
         async def one(ex: str) -> None:
             position = legs[ex]
@@ -137,7 +163,8 @@ async def protect(symbol: str, exchanges: list[str], pct: Decimal = DEFAULT_PCT)
                 await _cancel(ex, symbol, old.orders[ex])
             adapter = get_adapter(ex)
             placed = []
-            levels = levels_for(position.side, position.mark_price, pct)
+            ref = position.entry_price if from_entry else position.mark_price
+            levels = levels_for(position.side, ref, pct)
             try:
                 for kind in ("sl", "tp"):
                     trigger = await adapter.place_close_trigger(symbol, position.side, kind, levels[kind])
@@ -157,7 +184,8 @@ async def protect(symbol: str, exchanges: list[str], pct: Decimal = DEFAULT_PCT)
         summary = "; ".join(
             f"{ex} стоп {lv.get('sl', '—')} тейк {lv.get('tp', '—')}" for ex, lv in bracket.levels.items()
         )
-        tradelog.write("bracket", symbol, f"коридор ±{pct}%: {summary}"
+        base = "от входа" if from_entry else "от текущей цены"
+        tradelog.write("bracket", symbol, f"коридор ±{pct}% {base}: {summary}"
                        + (f"; ошибки: {bracket.errors}" if bracket.errors else ""))
         return bracket
 
@@ -189,7 +217,8 @@ class BracketWatcher:
 
     def __init__(self) -> None:
         self._task: asyncio.Task | None = None
-        self._strikes: dict[str, int] = {}
+        # Когда нога впервые замечена висящей
+        self._orphan_since: dict[str, float] = {}
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -216,21 +245,22 @@ class BracketWatcher:
     async def check(self, bracket: Bracket) -> None:
         symbol = bracket.symbol
         if _busy(symbol):
-            self._strikes.pop(symbol, None)
+            self._orphan_since.pop(symbol, None)
             return
         held = await asyncio.gather(*(get_adapter(ex).positions(symbol) for ex in bracket.exchanges))
         open_legs = {ex: p for ex, ps in zip(bracket.exchanges, held) for p in ps if p.qty != 0}
         if not open_legs:
-            self._strikes.pop(symbol, None)
+            self._orphan_since.pop(symbol, None)
             await unprotect(symbol, "снят: позиция закрыта")
             return
         if len(open_legs) == len(bracket.exchanges):
-            self._strikes.pop(symbol, None)
+            self._orphan_since.pop(symbol, None)
             return
-        self._strikes[symbol] = self._strikes.get(symbol, 0) + 1
-        if self._strikes[symbol] < ORPHAN_STRIKES:
+        # Дать второй ноге закрыться своим триггером на своей бирже
+        since = self._orphan_since.setdefault(symbol, time.time())
+        if time.time() - since < ORPHAN_GRACE_SEC:
             return
-        self._strikes.pop(symbol, None)
+        self._orphan_since.pop(symbol, None)
         for ex, position in open_legs.items():
             side = "SELL" if position.qty > 0 else "BUY"
             try:

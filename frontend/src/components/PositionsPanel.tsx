@@ -298,6 +298,9 @@ function LegRow({ l, fromEntry, symbol }: { l: PositionLeg; fromEntry: boolean; 
   );
 }
 
+// Ширина коридора по умолчанию — та же, что у бэкенда (brackets.DEFAULT_PCT)
+const DEFAULT_BRACKET_PCT = "35";
+
 /** Коридор TP/SL: есть — спокойный значок, нет — красная кнопка «поставить».
  * Без коридора пролив ликвидирует одну ногу, а вторая остаётся висеть. */
 function BracketBadge({ p }: { p: SpreadPosition }) {
@@ -319,7 +322,7 @@ function BracketBadge({ p }: { p: SpreadPosition }) {
     setBusy(true);
     setError(null);
     try {
-      await api.setBracket(p.symbol, p.legs.map((l) => l.exchange), "20");
+      await api.setBracket(p.symbol, p.legs.map((l) => l.exchange), DEFAULT_BRACKET_PCT);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "не получилось");
     } finally {
@@ -331,7 +334,7 @@ function BracketBadge({ p }: { p: SpreadPosition }) {
       onClick={place}
       disabled={busy}
       className="text-[9px] font-semibold rounded-full border px-1.5 py-0.5 text-down border-down/50 bg-down/10 hover:bg-down/20 disabled:opacity-50"
-      title={error ?? (br ? `коридор с ошибками: ${Object.values(br.errors).join("; ")}` : "коридора TP/SL нет — поставить ±20% от текущей цены")}
+      title={error ?? (br ? `коридор с ошибками: ${Object.values(br.errors).join("; ")}` : `коридора TP/SL нет — поставить ±${DEFAULT_BRACKET_PCT}% от цены входа`)}
     >
       {busy ? "…" : br ? "TP/SL ⚠" : "без TP/SL"}
     </button>
@@ -342,7 +345,7 @@ function bracketTitle(p: SpreadPosition): string {
   const br = p.bracket;
   if (!br) return "";
   return (
-    `коридор ±${br.pct}% на биржах, по марк-цене\n` +
+    `коридор ±${br.pct}% ${br.base === "mark" ? "от текущей цены" : "от цены входа"}, на биржах, по марк-цене\n` +
     Object.entries(br.levels)
       .map(([ex, lv]) => `${exLabel(ex)}: стоп ${lv.sl ? price(lv.sl) : "—"} · тейк ${lv.tp ? price(lv.tp) : "—"}`)
       .join("\n")
@@ -368,7 +371,10 @@ function BracketLines({ p }: { p: SpreadPosition }) {
   const exchanges = p.legs.map((l) => l.exchange);
   return (
     <div className="mt-2 pt-2 border-t border-bg-border">
-      <div className="text-[11px] text-text-faint mb-1">Коридор TP/SL на биржах</div>
+      <div className="text-[11px] text-text-faint mb-1">
+        Коридор TP/SL на биржах
+        {br && ` ±${n(br.pct, 0)}% ${br.base === "mark" ? "от текущей цены — цена уже далеко от входа" : "от цены входа"}`}
+      </div>
       {br ? (
         <>
           {Object.entries(br.levels).map(([ex, lv]) => (
@@ -384,10 +390,10 @@ function BracketLines({ p }: { p: SpreadPosition }) {
       <div className="flex gap-2 mt-1" onClick={(e) => e.stopPropagation()}>
         <button
           disabled={busy}
-          onClick={() => act(() => api.setBracket(p.symbol, exchanges, br?.pct ?? "20"))}
+          onClick={() => act(() => api.setBracket(p.symbol, exchanges, br?.pct ?? DEFAULT_BRACKET_PCT))}
           className="text-[11px] rounded-full border border-accent/40 text-accent px-2 py-0.5 hover:bg-accent/10 disabled:opacity-50"
         >
-          {br ? "переставить от текущей цены" : "поставить ±20%"}
+          {br ? "переставить" : `поставить ±${DEFAULT_BRACKET_PCT}%`}
         </button>
         {br && (
           <button
