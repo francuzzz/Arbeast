@@ -32,11 +32,23 @@ class _UtcFormatter(logging.Formatter):
     converter = time.gmtime
 
 
+_path: Path | None = None
+
+
+def paths() -> list[Path]:
+    """Файлы журнала, от старого к новому: ротация держит предыдущий в .1."""
+    if _path is None:
+        return []
+    return [p for p in (_path.with_name(_path.name + ".1"), _path) if p.exists()]
+
+
 def configure(path: str | Path) -> None:
+    global _path
     for handler in list(_logger.handlers):
         _logger.removeHandler(handler)
         handler.close()
     path = Path(path)
+    _path = path
     path.parent.mkdir(parents=True, exist_ok=True)
     handler = logging.handlers.RotatingFileHandler(
         path, maxBytes=MAX_BYTES, backupCount=BACKUP_COUNT, encoding="utf-8"

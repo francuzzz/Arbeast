@@ -249,6 +249,20 @@ class Income:
 
 
 @dataclass(frozen=True)
+class UserTrade:
+    """Своя сделка из истории биржи — по ним восстанавливаются закрытые связки."""
+
+    exchange: str
+    symbol: str
+    time: int              # мс
+    qty: Decimal           # >0 покупка, <0 продажа, в монетах
+    price: Decimal
+    # Кто закрыл, если биржа это сообщает: «liq» — ликвидация, «trigger» —
+    # условный ордер (стоп/тейк). Пусто — обычная заявка или биржа не говорит
+    kind: str = ""
+
+
+@dataclass(frozen=True)
 class Order:
     exchange: str
     symbol: str
@@ -570,6 +584,16 @@ class ExchangeAdapter(ABC):
 
     async def cancel_close_trigger(self, symbol: str, trigger_id: str) -> None:
         raise ExchangeError(self.name, "закрывающие триггеры не поддерживаются")
+
+    # --- история: свои сделки и ликвидации ---
+
+    async def user_trades(self, symbol: str, start_ms: int, end_ms: int) -> list[UserTrade]:
+        """Свои сделки по символу за период, по возрастанию времени."""
+        raise ExchangeError(self.name, "история сделок не поддерживается")
+
+    async def liquidations(self, symbol: str, start_ms: int, end_ms: int) -> list[int]:
+        """Моменты (мс) принудительных закрытий позиции биржей за период."""
+        return []
 
     @abstractmethod
     async def close(self) -> None: ...

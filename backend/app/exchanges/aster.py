@@ -20,6 +20,7 @@ import httpx
 
 from .base import (
     MARGIN_TYPE_ALREADY,
+    UserTrade,
     CloseTrigger,
     trigger_order,
     MARGIN_TYPE_ORDERS_OPEN,
@@ -416,6 +417,38 @@ class AsterFutures(ExchangeAdapter):
 
     async def cancel_close_trigger(self, symbol: str, trigger_id: str) -> None:
         await self._request("DELETE", "/fapi/v3/order", {"symbol": symbol, "orderId": trigger_id}, signed=True)
+
+    async def user_trades(self, symbol: str, start_ms: int, end_ms: int) -> list[UserTrade]:
+        # Биржа отдаёт не больше семи дней за запрос и не больше 1000 сделок
+        out: list[UserTrade] = []
+        week = 7 * 86_400_000 - 1
+        start = start_ms
+        while start < end_ms:
+            stop = min(end_ms, start + week)
+            rows = await self._request(
+                "GET", "/fapi/v3/userTrades",
+                {"symbol": symbol, "startTime": start, "endTime": stop, "limit": 1000}, signed=True,
+            )
+            for r in rows:
+                qty = Decimal(str(r["qty"]))
+                out.append(UserTrade(self.name, symbol, int(r["time"]),
+                                     qty if r.get("side") == "BUY" else -qty, Decimal(str(r["price"]))))
+            if len(rows) >= 1000:
+                start = int(rows[-1]["time"]) + 1
+            else:
+                start = stop + 1
+        out.sort(key=lambda t: t.time)
+        return out
+
+    async def liquidations(self, symbol: str, start_ms: int, end_ms: int) -> list[int]:
+        try:
+            rows = await self._request(
+                "GET", "/fapi/v3/forceOrders",
+                {"symbol": symbol, "startTime": start_ms, "endTime": end_ms, "limit": 100}, signed=True,
+            )
+        except ExchangeError:
+            return []
+        return [int(r.get("updateTime") or r.get("time") or 0) for r in rows or []]
 
     async def set_margin_mode(self, symbol: str, cross: bool) -> None:
         try:

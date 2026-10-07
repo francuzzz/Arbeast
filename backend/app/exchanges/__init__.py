@@ -11,6 +11,7 @@ from .base import (
     OrderBook,
     CloseTrigger,
     Position,
+    UserTrade,
     Ticker,
 )
 from .binance import BinanceFutures
@@ -29,6 +30,7 @@ __all__ = [
     "AsterFutures",
     "BinanceFutures",
     "CloseTrigger",
+    "UserTrade",
     "ExchangeAdapter",
     "ExchangeError",
     "Fees",

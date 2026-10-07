@@ -335,6 +335,50 @@ export interface CloseEstimate {
   netPct: string;
 }
 
+export type RoundExit = "liquidation" | "terminal" | "orphan" | "stop" | "take" | "manual";
+
+export interface ClosedRoundLeg {
+  exchange: string;
+  side: "LONG" | "SHORT";
+  qty: string;
+  entryPrice: string;
+  exitPrice: string;
+  openedMs: number;
+  closedMs: number;
+  // Открыта раньше окна истории — вход неполный
+  beforeWindow: boolean;
+  realized: string;
+  funding: string;
+  fees: string;
+  net: string;
+  exit: RoundExit;
+  exitNote: string;
+}
+
+export interface ClosedRound {
+  symbol: string;
+  openedMs: number;
+  closedMs: number;
+  days: number;
+  legs: ClosedRoundLeg[];
+  realized: string;
+  funding: string;
+  fees: string;
+  net: string;
+  // Спред, взятый на входе и на выходе; null — входы и выходы шли волнами
+  entrySpread: string | null;
+  exitSpread: string | null;
+  notional: string;
+  pct: string | null;
+  aprPct: string | null;
+}
+
+export interface ClosedRoundsReport {
+  windowDays: number;
+  rounds: ClosedRound[];
+  errors: Record<string, string>;
+}
+
 export interface PositionBracket {
   pct: string;
   // От чего отсчитан: «entry» — цены входа ног, «mark» — текущие марки
@@ -1251,6 +1295,8 @@ export const api = {
       method: "POST",
     }),
 
+  closedRounds: (refresh = false) =>
+    request<ClosedRoundsReport>(`/position/closed${refresh ? "?refresh=true" : ""}`),
   setBracket: (symbol: string, exchanges: string[], pct: string) =>
     request<PositionBracket>("/position/bracket", {
       method: "POST",

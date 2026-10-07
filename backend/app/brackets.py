@@ -91,6 +91,38 @@ def load() -> None:
             continue
 
 
+def _events_path() -> Path:
+    """Рядом с реестром коридоров (в тестах — во временной папке)."""
+    from .network import current
+
+    return (_path or _store_path()).with_name(f"bracket-events-{current()}.jsonl")
+
+
+def record(kind: str, symbol: str, **data) -> None:
+    """Событие коридора в журнал на диске — по нему вкладка закрытых связок
+    узнаёт, чем закрылась нога: коридором, сторожем висящей ноги."""
+    row = {"ts": time.time(), "kind": kind, "symbol": symbol, **data}
+    try:
+        with _events_path().open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        logger.warning("событие коридора не записано: %s", exc)
+
+
+def events() -> list[dict]:
+    try:
+        lines = _events_path().read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
 def _save() -> None:
     path = _path or _store_path()
     try:
@@ -185,6 +217,7 @@ async def protect(symbol: str, exchanges: list[str], pct: Decimal = DEFAULT_PCT)
             f"{ex} стоп {lv.get('sl', '—')} тейк {lv.get('tp', '—')}" for ex, lv in bracket.levels.items()
         )
         base = "от входа" if from_entry else "от текущей цены"
+        record("set", symbol, pct=str(pct), base=bracket.base, levels=bracket.levels)
         tradelog.write("bracket", symbol, f"коридор ±{pct}% {base}: {summary}"
                        + (f"; ошибки: {bracket.errors}" if bracket.errors else ""))
         return bracket
@@ -198,6 +231,7 @@ async def unprotect(symbol: str, reason: str = "снят") -> bool:
             return False
         await asyncio.gather(*(_cancel(ex, symbol, ids) for ex, ids in bracket.orders.items()))
         _save()
+        record("removed", symbol, reason=reason, levels=bracket.levels)
         tradelog.write("bracket", symbol, f"коридор {reason}")
         return True
 
@@ -265,6 +299,7 @@ class BracketWatcher:
             side = "SELL" if position.qty > 0 else "BUY"
             try:
                 await get_adapter(ex).place_order(symbol, side, abs(position.qty), "MARKET", reduce_only=True)
+                record("orphan", symbol, exchange=ex, qty=str(position.qty))
                 tradelog.write("bracket", symbol, f"висящая нога {ex} {position.qty} закрыта по рынку")
             except ExchangeError as exc:
                 tradelog.write("bracket", symbol, f"висящую ногу {ex} {position.qty} закрыть не удалось: {exc}")

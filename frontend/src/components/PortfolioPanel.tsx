@@ -11,6 +11,7 @@ import {
 } from "../lib/api";
 import { usePolling } from "../hooks/usePolling";
 import { PositionsPanel } from "./PositionsPanel";
+import { ClosedRoundsPanel } from "./ClosedRoundsPanel";
 import {
   AprBox,
   Badge,
@@ -80,11 +81,6 @@ export function PortfolioPanel({ onSymbol }: { onSymbol: (symbol: string) => voi
             </button>
           ))}
         </div>
-        {status === "closed" && (
-          <span className="text-[11px] text-text-faint">
-            закрытые связки с бирж — во вкладке «Балансы», по связкам
-          </span>
-        )}
         <button
           onClick={() => setEditing("new")}
           className="ml-auto rounded-full bg-accent/15 border border-accent/40 text-accent px-3 py-1.5 text-xs hover:bg-accent/25"
@@ -93,9 +89,7 @@ export function PortfolioPanel({ onSymbol }: { onSymbol: (symbol: string) => voi
         </button>
       </div>
 
-      {/* Закрытые связки с бирж живут в «Балансах» (по связкам), поэтому здесь
-          биржевой раздел только у открытых */}
-      {status === "open" && <PositionsPanel onSymbol={onSymbol} />}
+      {status === "open" ? <PositionsPanel onSymbol={onSymbol} /> : <ClosedRoundsPanel />}
 
       <SectionTitle title="Ручные" hint="спот, стейкинг, Variational">
         <Totals rows={rows} status={status} />

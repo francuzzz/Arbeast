@@ -43,6 +43,7 @@ from typing import Any
 from .base import (
     AccountSummary,
     CloseTrigger,
+    UserTrade,
     DEFAULT_FEES,
     MUTATING_METHODS,
     ExchangeError,
@@ -432,6 +433,29 @@ class GateFutures(RestAdapter):
 
     async def cancel_close_trigger(self, symbol: str, trigger_id: str) -> None:
         await self._request("DELETE", f"/futures/usdt/price_orders/{trigger_id}", signed=True)
+
+    async def user_trades(self, symbol: str, start_ms: int, end_ms: int) -> list[UserTrade]:
+        mult = await self._multiplier(symbol)
+        out: list[UserTrade] = []
+        offset = 0
+        while True:
+            rows = await self._request(
+                "GET", "/futures/usdt/my_trades_timerange",
+                {"contract": to_gate(symbol), "from": start_ms // 1000, "to": end_ms // 1000 + 1,
+                 "limit": 1000, "offset": offset},
+                signed=True,
+            )
+            for r in rows or []:
+                # text сделки: «liq-…» — ликвидация, «ao-…» — сработавший условный ордер
+                text = str(r.get("text") or "")
+                kind = "liq" if text.startswith("liq") else "trigger" if text.startswith("ao-") else ""
+                out.append(UserTrade(self.name, symbol, int(float(r["create_time"]) * 1000),
+                                     Decimal(int(r["size"])) * mult, dec(r.get("price")), kind))
+            if not rows or len(rows) < 1000:
+                break
+            offset += len(rows)
+        out.sort(key=lambda t: t.time)
+        return out
 
     async def set_margin_mode(self, symbol: str, cross: bool) -> None:
         held = await self.positions(symbol)

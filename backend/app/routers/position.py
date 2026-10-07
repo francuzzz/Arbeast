@@ -212,3 +212,58 @@ async def drop_bracket(symbol: str) -> dict:
         raise HTTPException(status_code=404, detail="коридора нет")
     return {"removed": symbol.upper()}
 
+
+
+def _round_json(r) -> dict:
+    days = r.days
+    net = r.net
+    notional = r.notional
+    pct = net / notional * 100 if notional else None
+    return {
+        "symbol": r.symbol,
+        "openedMs": r.opened_ms,
+        "closedMs": r.closed_ms,
+        "days": days,
+        "legs": [
+            {
+                "exchange": leg.exchange,
+                "side": leg.side,
+                "qty": str(leg.qty),
+                "entryPrice": str(leg.entry_price),
+                "exitPrice": str(leg.exit_price),
+                "openedMs": leg.opened_ms,
+                "closedMs": leg.closed_ms,
+                "beforeWindow": leg.before_window,
+                "realized": str(leg.realized),
+                "funding": str(leg.funding),
+                "fees": str(leg.fees),
+                "net": str(leg.net),
+                "exit": leg.exit,
+                "exitNote": leg.exit_note,
+            }
+            for leg in r.legs
+        ],
+        "realized": str(r.realized),
+        "funding": str(r.funding),
+        "fees": str(r.fees),
+        "net": str(net),
+        "entrySpread": _opt(r.entry_spread),
+        "exitSpread": _opt(r.exit_spread),
+        "notional": str(notional),
+        "pct": _opt(pct),
+        # Годовые — только от суток: итог за час, растянутый на год, бессмыслен
+        "aprPct": _opt(pct * Decimal(365) / Decimal(str(days))) if pct is not None and days >= 1 else None,
+    }
+
+
+@router.get("/closed")
+async def closed(refresh: bool = False) -> dict:
+    """Закрытые связки за 30 дней с раскладом — по истории сделок и начислений бирж."""
+    from ..rounds import WINDOW_DAYS, closed_rounds
+
+    result = await closed_rounds(force=refresh)
+    return {
+        "windowDays": WINDOW_DAYS,
+        "rounds": [_round_json(r) for r in result["rounds"]],
+        "errors": result["errors"],
+    }
