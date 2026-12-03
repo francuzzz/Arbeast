@@ -1,14 +1,18 @@
 # Прод на VPS
 
 Тестовая сеть и разработка — локально (Docker на машине разработчика). Прод —
-на VPS в Сингапуре: `vps-e7199df5.vps.ovh.ca`, Ubuntu 26.04, IPv4
-`51.79.240.228`. Биржи из Сингапура отвечают по IPv4 без ограничений региона;
-у Binance и Aster нет IPv6, поэтому IPv4 на сервере обязателен.
+на VPS с Ubuntu (проверено на 24.04/26.04). Ниже `$HOST` — ваш сервер в виде
+`user@host`, тот же, что в `ARBEAST_HOST` для выкладки.
+
+Где ставить: ближе к серверам бирж. Из Токио (AWS ap-northeast-1) стрим
+Binance приходит за 2–3 мс, Aster — за 8–10 мс; из Сингапура было 33 и до
+240 мс. У Binance и Aster нет IPv6, поэтому IPv4 на сервере обязателен.
+Регион не должен попадать под ограничения бирж (США и др.).
 
 ## Подготовка сервера
 
 ```bash
-ssh vps-e7199df5.vps.ovh.ca 'sudo APP_USER=ubuntu bash -s' < deploy/bootstrap-vps.sh
+ssh $HOST 'sudo APP_USER=ubuntu bash -s' < deploy/bootstrap-vps.sh
 ```
 
 Скрипт идемпотентный. Что он настраивает:
@@ -44,9 +48,9 @@ deploy/deploy.sh
 дописываются в этот файл руками на сервере — через git они не ходят.
 
 ```bash
-ssh vps-e7199df5.vps.ovh.ca 'grep WEB_TOKEN /opt/arbeast/.env'   # токен интерфейса
-ssh vps-e7199df5.vps.ovh.ca 'nano /opt/arbeast/.env'             # ключи; затем:
-ssh vps-e7199df5.vps.ovh.ca 'cp /opt/arbeast/.env /opt/arbeast/current/.env && cd /opt/arbeast/current && docker compose -p arbeast up -d'
+ssh $HOST 'grep WEB_TOKEN /opt/arbeast/.env'   # токен интерфейса
+ssh $HOST 'nano /opt/arbeast/.env'             # ключи; затем:
+ssh $HOST 'cp /opt/arbeast/.env /opt/arbeast/current/.env && cd /opt/arbeast/current && docker compose -p arbeast up -d'
 ```
 
 Перезапуск бэкенда останавливает охотников и следопытов: они живут в памяти.
@@ -57,7 +61,7 @@ ssh vps-e7199df5.vps.ovh.ca 'cp /opt/arbeast/.env /opt/arbeast/current/.env && c
 Наружу приложение не открыто. Интерфейс — через SSH-туннель:
 
 ```bash
-ssh -N -L 14460:127.0.0.1:4460 vps-e7199df5.vps.ovh.ca
+ssh -N -L 14460:127.0.0.1:4460 $HOST
 ```
 
 и `http://localhost:14460/?token=<WEB_TOKEN>`. Порт 14460, а не 4460: на 4460
@@ -66,8 +70,8 @@ ssh -N -L 14460:127.0.0.1:4460 vps-e7199df5.vps.ovh.ca
 ### Публичная ссылка
 
 ```bash
-ssh vps-e7199df5.vps.ovh.ca 'sudo bash -s' < deploy/tunnel-vps.sh   # один раз
-ssh vps-e7199df5.vps.ovh.ca arbeast-tunnel-url                      # текущая ссылка
+ssh $HOST 'sudo bash -s' < deploy/tunnel-vps.sh   # один раз
+ssh $HOST arbeast-tunnel-url                      # текущая ссылка
 ```
 
 Быстрый туннель Cloudflare работает службой `arbeast-tunnel`: переживает
@@ -79,15 +83,15 @@ ssh vps-e7199df5.vps.ovh.ca arbeast-tunnel-url                      # текущ
 Через туннель интерфейс публичный: его защищает `WEB_TOKEN` (скрипт не поднимет
 туннель без него), а торговлю на бою — `ALLOW_MAINNET=false`. cloudflared
 работает под временным пользователем без прав, обновляется через apt.
-Остановить: `ssh vps-e7199df5.vps.ovh.ca 'sudo systemctl disable --now arbeast-tunnel'`.
+Остановить: `ssh $HOST 'sudo systemctl disable --now arbeast-tunnel'`.
 
 ## Бэкап и восстановление
 
 ```bash
-ssh vps-e7199df5.vps.ovh.ca 'ls -lh /var/backups/arbeast'
+ssh $HOST 'ls -lh /var/backups/arbeast'
 # восстановить: остановить бэкенд, распаковать в том сначала полную копию
 # (история рынка), поверх — свежую ежедневную (ваши данные), запустить
-ssh vps-e7199df5.vps.ovh.ca 'cd /opt/arbeast/current && docker compose -p arbeast stop backend &&
+ssh $HOST 'cd /opt/arbeast/current && docker compose -p arbeast stop backend &&
   docker run --rm -v arbeast-data:/data -v /var/backups/arbeast:/backup busybox \
     sh -c "tar xzf /backup/arbeast-full-YYYY-MM-DD.tgz -C /data && tar xzf /backup/arbeast-data-YYYY-MM-DD.tgz -C /data" &&
   docker compose -p arbeast up -d'

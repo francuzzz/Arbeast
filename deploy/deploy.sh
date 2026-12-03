@@ -2,7 +2,7 @@
 # Выкладка прода: закоммиченный код → VPS, пересборка, проверка.
 #
 # Запуск из репозитория:
-#   deploy/deploy.sh [host]        # по умолчанию vps-e7199df5.vps.ovh.ca
+#   deploy/deploy.sh user@host     # или ARBEAST_HOST=user@host deploy/deploy.sh
 #
 # Выкладывается HEAD, а не рабочая копия: на проде должно быть ровно то, что
 # лежит в истории git. Охоты, задачи и сторожа переживают выкладку: они лежат
@@ -18,7 +18,11 @@
 #   /opt/arbeast/current            ссылка на текущую версию
 set -euo pipefail
 
-HOST="${1:-${ARBEAST_HOST:-vps-e7199df5.vps.ovh.ca}}"
+HOST="${1:-${ARBEAST_HOST:-}}"
+if [ -z "$HOST" ]; then
+  echo "укажите сервер: deploy/deploy.sh user@host или ARBEAST_HOST=user@host" >&2
+  exit 2
+fi
 BASE="${APP_DIR:-/opt/arbeast}"
 KEEP_RELEASES=3
 # Соединение с сервером дважды (21.09.2026) замирало на середине: удалённая
